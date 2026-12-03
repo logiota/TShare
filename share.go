@@ -184,7 +184,7 @@ func cmdShare(args []string) {
 	if err := parseArgs(args, c); err != nil {
 		os.Exit(2)
 	}
-	if c.WebWiz { // optional front end: present only when webwiz.go is built in
+	if c.WebWiz { // optional front end: present only when tui.go is built in
 		if run := commands["webwiz"]; run != nil {
 			run(args)
 			return

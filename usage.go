@@ -22,7 +22,9 @@ USAGE
   tshare -i                           blackhole inbox: accept & count uploads, keep nothing
   tshare --hub [dir]                  homescreen-style 2-way remote: upload + grab URLs + browse
   tshare run [--port N] -- <cmd…>     launch any server (auto-detect its port) & expose it
-  tshare --webwiz [path]              checklist wizard: every option explained → command
+  tshare tui [path]                   terminal UI: every share (click an emoji to copy its
+                                      link), every option to tick, the command built live
+  tshare --webwiz [path]              the same, opened at the full option list
   tshare gui                          point-and-click in your browser: pick, tick, share, manage
   tshare mcp [--allow dir]            MCP server so AI agents can share and manage (see AI.md)
   tshare host [dir]                   auto-detect the stack in a folder & host it
@@ -261,8 +263,8 @@ OUTPUT & LIFECYCLE
       --template <name>   apply a saved template (== a profile; see: tshare template)
       --no-config         ignore the config file
       --inline            display in browser instead of forcing download
-      --webwiz            interactive checklist of every option, explained —
-                          builds the command as you tick, then runs it
+      --webwiz            open tshare tui at the full option list: tick, see the
+                          command, then share it
       --no-repl           don't read option changes typed at a foreground share
       --filename <name>   public file name (stdin shares & single-file renames)
   -q, --qr                QR code — ON by default when qrencode is installed

@@ -42,6 +42,9 @@ func (s *share) saveState(port int) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.lastPort = port
+	if s.id == "" { // a share with no id has no record (only tests build one)
+		return nil
+	}
 	err := writeJSON(stateFile(s.id), s.stateRec(port))
 	s.lastStateWrite = time.Now()
 	s.stateDirty = false
@@ -62,7 +65,7 @@ func (s *share) updateState() {
 
 // flushStateLocked writes the state file; caller must hold stateMu.
 func (s *share) flushStateLocked() {
-	if !s.stateDirty {
+	if !s.stateDirty || s.id == "" {
 		return
 	}
 	writeJSON(stateFile(s.id), s.stateRec(s.lastPort))

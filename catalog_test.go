@@ -119,3 +119,33 @@ func TestBuilderComposesTheCommand(t *testing.T) {
 		t.Errorf("argv = %q", got)
 	}
 }
+
+// Every front end asks one list which shares need no path. A flag missing from
+// it can be ticked but never started ("set a target first").
+func TestSharesThatNeedNoTarget(t *testing.T) {
+	for _, name := range noTargetFlags {
+		b := newBuilder(nil)
+		if b.find(name) == nil {
+			t.Fatalf("--%s is listed as needing no target but isn't an option", name)
+		}
+		if b.needsNoTarget() {
+			t.Fatal("nothing ticked: a target is needed")
+		}
+		if err := b.set(name, true); err != nil {
+			t.Fatalf("--%s: %v", name, err)
+		}
+		if !b.needsNoTarget() {
+			t.Errorf("--%s ticked should need no target", name)
+		}
+	}
+	for _, args := range [][]string{{"-u"}, {"-i"}, {"--ollama"}, {"-p", "x", "--hub"}, {"--room=standup"}} {
+		if !argsNeedNoTarget(args) {
+			t.Errorf("%v should need no target", args)
+		}
+	}
+	for _, args := range [][]string{nil, {"-p", "x"}, {"--ollama-models", "small"}, {"-e", "1d", "--persist"}} {
+		if argsNeedNoTarget(args) {
+			t.Errorf("%v still needs a target", args)
+		}
+	}
+}

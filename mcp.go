@@ -434,7 +434,7 @@ func (m *mcpServer) argv(a mcpCreate) ([]string, error) {
 			return nil, err
 		}
 	}
-	if b.target == "" && !b.needsNoTarget() && !hasFlag(a.ExtraArgs, "hub", "room", "call", "kuma", "dashboard", "blackhole", "i") {
+	if b.target == "" && !b.needsNoTarget() && !argsNeedNoTarget(a.ExtraArgs) {
 		return nil, errors.New("give a path to share (a file, folder or URL)")
 	}
 	return append(b.argv(), a.ExtraArgs...), nil

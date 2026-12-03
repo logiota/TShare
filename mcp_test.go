@@ -111,6 +111,7 @@ func TestMCPCreateFences(t *testing.T) {
 		"internal marker":         {Path: site, ExtraArgs: []string{"--__token", "x"}},
 		"reserved launch flag":    {Path: site, ExtraArgs: []string{"--quiet"}},
 		"positional smuggling":    {Path: site, ExtraArgs: []string{"/etc"}},
+		"an option, but no path":  {ExtraArgs: []string{"--ollama-models", "small"}},
 	}
 	for name, req := range refuse {
 		if argv, err := m.argv(req); err == nil {
@@ -125,6 +126,15 @@ func TestMCPCreateFences(t *testing.T) {
 	got := strings.Join(argv, " ")
 	if !strings.HasPrefix(got, "host "+site) || !strings.Contains(got, "--expires 1d") || !strings.Contains(got, "--password pw") {
 		t.Errorf("static site argv = %q (want tshare host, a default 1d expiry, the password)", got)
+	}
+
+	// a share that takes no path needs none, however its flag is spelled
+	for _, extra := range [][]string{{"--ollama", "--ollama-models", "small"}, {"-u"}, {"--hub"}} {
+		if argv, err := m.argv(mcpCreate{Password: "k", ExtraArgs: extra}); err != nil {
+			t.Errorf("%v without a path: %v", extra, err)
+		} else if got := strings.Join(argv, " "); !strings.Contains(got, extra[0]) || !strings.Contains(got, "--expires 1d") {
+			t.Errorf("%v: argv = %q", extra, got)
+		}
 	}
 
 	m.tailnetOnly, m.allowRun = true, true

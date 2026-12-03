@@ -30,6 +30,8 @@ tshare --p2p big.iso                   # ⚡ direct browser-to-browser transfer 
 tshare --rar --p2p movie.mkv           # split into 1.4 GB RAR volumes → per-part ⚡ P2P (iPhone-sized)
 tshare --hub                           # 📱 homescreen-style 2-way remote (upload · grab URLs · browse)
 tshare dash                            # 📲 iOS-home-screen web UI of ALL your shares (auto-password)
+tshare ollama -p key                   # 🦙 your local Ollama: API + chat page, the password is the API key
+tshare tui                             # everything at a glance in the terminal: shares, links, options
 tshare --allow-upload -p pw ~/proj     # collaboration: browse + upload, password-gated
 tshare -g game.html                    # 🎮 host a GIGA-NET/1-L multiplayer game over the internet:
                                        #    auto-opens as host, join link printed + on your clipboard
@@ -123,11 +125,13 @@ claude mcp add tshare -- /usr/local/bin/tshare mcp --allow ~/Shared
 
 **[AI.md](AI.md)** covers setup for each client, every tool, the safety model, and the plain command-line interface for agents that run shell commands instead.
 
-## Not sure which flags? `--webwiz`
+## Everything at a glance: `tshare tui`
 
-`tshare --webwiz [path]` opens an interactive checklist of **every** option, grouped and explained, with the command it adds up to shown live underneath. Tick with space, type values with ⏎, `/` to filter, `tab` to jump sections; then `r` runs it, `p` prints it, `c` copies it. Point it at a folder and it starts in website mode (`tshare host`), with what it detected shown — so publishing a site or an app is a few keystrokes. Flags you already typed come pre-ticked (`tshare --webwiz -p pw ~/blog`), passwords stay masked on screen, and with no terminal (`tshare --webwiz | less`) it prints the same checklist as plain text.
+`tshare tui` is tshare in the terminal, by keyboard or mouse. At the top, every running share on one line: an emoji for each address it answers on (the link itself, shown by what it shares: 📄 📁 🎬 🌐 📥 🦙…; then 🏠 the LAN address, 💾 the direct download, 🎮 a join link), **click an emoji to copy that link**, plus its expiry and open / QR / stop. Below, a new share built by ticking boxes: the target (type it, or drop a file onto the window), the options people reach for, and, expanded, every option tshare has, each explained, with the command it adds up to shown live. The dashboard and the reboot-restore agent are switches in the header.
 
-The wizard keeps no list of its own: the rows come from tshare's real flag set and the explanations from `--help`, so it can't fall out of date, and a test fails if an option ever ships without an explanation.
+`s` shares, `/` filters the options, `?` lists the keys, `q` quits. Flags you type after it come pre-ticked (`tshare tui -p pw ~/blog`), passwords stay masked, and shares it starts run in the background, so quitting takes nothing down. Over SSH, copying goes through your terminal (OSC 52), so it lands on the machine you're sitting at. With no terminal (`tshare tui | less`) it prints the same information as text. `tshare --webwiz [path]` is the same screen with the full option list already open; point it at a folder and it starts in website mode.
+
+The option list keeps no copy of its own: the rows come from tshare's real flag set and the explanations from `--help`, so it can't fall out of date, and a test fails if an option ever ships without an explanation. A faster keyboard design, where each option's key is its flag (`p` is `-p`, `-pe` is `--persist`), is planned in [docs/wizard-plan.md](docs/wizard-plan.md).
 
 ## Share a running server (`-s`)
 
@@ -201,6 +205,25 @@ The landing page has a **Join call** button and an optional display-name field; 
 
 `--mirotalk-url https://meet.mycorp.com` points at a remote self-hosted instance instead; `tshare room status` shows what's installed/running. Caveats: MiroTalk needs the funnel **root** path (it's mounted at `/`, coexisting with token-path shares), and expiry/revocation gates *new* visitors — people already in the room hold the room URL.
 
+## Share your Ollama (`tshare ollama`)
+
+`tshare ollama` puts the [Ollama](https://ollama.com) on this machine behind a tshare link, so someone else can use your models without an account, a port forward or anything installed:
+
+```sh
+tshare ollama -p key                              # API + chat page; "key" is the API key
+tshare ollama -p key --ollama-models gemma4       # only this model can be used or seen
+tshare ollama -p key --ollama-max-tokens 50000 -e 1d   # stops after ~50k generated tokens, or a day
+```
+
+- **Forwarding.** Ollama's whole API passes through tshare's gate (secret path, password, expiry), streaming included. If Ollama isn't running, tshare starts it and stops it again with the share. `--ollama-url` (or `$OLLAMA_HOST`) points at an Ollama somewhere else.
+- **The password is the API key.** It's accepted as `Authorization: Bearer`, `X-Api-Key` or a browser login, so OpenAI-style clients need only `<link>/v1` and the key, and Anthropic-style clients `<link>` and the key.
+- **Safe by default.** Asking questions and listing models pass; pulling, creating, copying, pushing and deleting models are refused unless you add `--ollama-admin`, and so is any endpoint tshare doesn't recognise.
+- **A model allow-list.** `--ollama-models a,b` limits which models can be used, and the model lists only show those.
+- **A chat page.** Opening the link in a browser gives a small streaming chat, so the other person needs nothing at all.
+- **A token budget.** `--ollama-max-tokens` stops the share once about that many tokens have been generated; `<link>/__usage` shows what each model has used so far.
+
+Browsers' cross-site headers are stripped before Ollama sees them, so Ollama's own origin check never gets in the way, and the key is never passed on to it. `go build -tags noollama` leaves the module out.
+
 ## Uptime Kuma monitor (`tshare kuma`)
 
 Expose your [Uptime Kuma](https://github.com/louislam/uptime-kuma) status monitor over the funnel with one command:
@@ -264,7 +287,7 @@ tshare --site ~/blog/index.html      # a lone .html uses its folder as root
 tshare --name blog --site ~/blog     # stable path: https://<host>.ts.net/blog/
 tshare --site -p hunter2 ~/blog      # password-gated site
 tshare --site --allow-upload ~/app   # site whose pages can ALSO POST files to __upload
-tshare --webwiz ~/blog               # not sure which options? tick them in a checklist
+tshare --webwiz ~/blog               # not sure which options? tick them in the terminal UI
 ```
 
 What a request gets:
@@ -403,11 +426,26 @@ Every other file is a module that registers what it adds when it's built in. The
 |---|---|---|
 | the browser GUI | `-tags nogui` | `tshare gui` |
 | the MCP server | `-tags nomcp` | `tshare mcp` |
-| the terminal wizard | `-tags nowebwiz` | `tshare --webwiz` |
+| the terminal UI | `-tags notui` | `tshare tui`, `tshare --webwiz` |
+| Ollama sharing | `-tags noollama` | `tshare ollama`, `--ollama` |
 | cleanup | `-tags nocleanup` | `tshare cleanup` |
 | the login agent | `-tags noagent` | `tshare agent`, and `--persist` installing it for you |
 
 Deleting the file works too. Every combination builds and passes its tests, and the core alone passes its own.
+
+## Testing
+
+```sh
+make test     # gofmt, go vet, unit tests with the race detector (seconds)
+make check    # all of that, then end to end and the build matrix (about 90 s)
+```
+
+`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, Ollama, the GUI, the MCP server, and the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard and yt-dlp, so it touches nothing on your machine (not your shares, your Funnel mounts or your login agent) and needs no network. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
+
+## Plans
+
+- [docs/wizard-plan.md](docs/wizard-plan.md): the terminal UI's keys become the flags, so any option is one to four keys away.
+- [docs/reticulum-plan.md](docs/reticulum-plan.md): an optional module that puts tshare on a [Reticulum](https://reticulum.network) mesh, compatible with microReticulum, for text messages, alerts and remote control off-grid.
 
 ## Security model
 

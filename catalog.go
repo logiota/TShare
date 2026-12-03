@@ -454,11 +454,33 @@ func (b *builder) set(name string, v any) error {
 	return nil
 }
 
-// needsNoTarget: some shares take no path (-u inbox, --hub, --room, --call…).
+// noTargetFlags are the shares that take no path: an inbox, the hub, a room or
+// call, and the services tshare fronts. Every front end reads this one list.
+var noTargetFlags = []string{"upload", "blackhole", "hub", "room", "call", "kuma", "dashboard", "ollama"}
+
+// needsNoTarget: the options ticked so far make a share that needs no path.
 func (b *builder) needsNoTarget() bool {
-	for _, name := range []string{"upload", "hub", "room", "call", "blackhole", "kuma", "dashboard"} {
+	for _, name := range noTargetFlags {
 		if o := b.find(name); o != nil && o.on {
 			return true
+		}
+	}
+	return false
+}
+
+// argsNeedNoTarget is the same question for raw arguments, by any spelling of
+// the flag (-u and --upload are one option).
+func argsNeedNoTarget(args []string) bool {
+	b := newBuilder(nil)
+	for _, a := range args {
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		o := b.find(flagName(a))
+		for _, name := range noTargetFlags {
+			if o != nil && hasName(o.names, name) {
+				return true
+			}
 		}
 	}
 	return false

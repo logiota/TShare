@@ -45,10 +45,17 @@ var (
 	e2eSelf string // this test binary, which doubles as every fake tool
 )
 
-func TestMain(m *testing.M) {
+func init() {
+	// This test binary doubles as the fake tools: run as one, be that and exit.
 	if role := os.Getenv("TSHARE_FAKE"); role != "" {
 		os.Exit(fakeTool(role, os.Args[1:]))
 	}
+	testSetup = append(testSetup, buildE2EBinary) // main_test.go's TestMain runs it
+}
+
+// buildE2EBinary builds the tshare these tests drive, with the race detector
+// when there's a C toolchain for it.
+func buildE2EBinary() (teardown func()) {
 	dir, err := os.MkdirTemp("", "tshare-e2e-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -63,9 +70,7 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	}
-	code := m.Run()
-	os.RemoveAll(dir)
-	os.Exit(code)
+	return func() { os.RemoveAll(dir) }
 }
 
 // ---------------------------------------------------------------------------
@@ -928,6 +933,19 @@ func TestE2EGUI(t *testing.T) {
 	if _, running := e.state(started.Share.ID); running {
 		t.Error("the GUI's stop should stop the share")
 	}
+	// a share that takes no path: ticking Ollama is enough
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"version":"fake"}`)
+	}))
+	defer upstream.Close()
+	_, body, _ = fetch("POST", base+"/api/start", `{"Target":"","Opts":{"ollama":true,"local":true,"ollama-url":"`+upstream.URL+`"}}`, api...)
+	started.Share.URL = ""
+	if json.Unmarshal([]byte(body), &started) != nil || started.Share.URL == "" {
+		t.Fatalf("an Ollama share needs no target: %s", body)
+	}
+	_, answer := httpGet(strings.TrimSuffix(started.Share.URL, "/") + "/api/version")
+	expect(t, "Ollama through a share the GUI started", answer, `{"version":"fake"}`)
+
 	// quitting the GUI leaves shares running
 	kept := e.share("-l", f)
 	p.kill()

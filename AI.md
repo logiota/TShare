@@ -53,7 +53,7 @@ These are set by **you**, in the client's configuration — the agent can't chan
 | Tool | What it does | Changes anything |
 |---|---|---|
 | `share_create` | Share a file or folder, publish a website, or open an upload inbox. Returns the link. | yes |
-| `share_list` | The shares running on this machine: id, link, mode, expiry, password, downloads. | no |
+| `share_list` | The shares running on this machine: id, link, mode, expiry, password, downloads, and `links`: every address each one answers on (LAN, direct download, join…). | no |
 | `share_info` | Live details of one share: uptime, viewers, bytes served. | no |
 | `share_update` | Change a running share's password, expiry or download limit, without restarting it. | yes |
 | `share_stop` | Stop one share; its link stops working at once. | yes |
@@ -76,7 +76,7 @@ These are set by **you**, in the client's configuration — the agent can't chan
 | `allow_upload` | A shared folder that also accepts uploads. |
 | `once` | The link stops working after one download. |
 | `name` | A readable path instead of a random secret one (less secret). |
-| `extra_args` | Any other tshare flags, e.g. `["--max-rate", "2M"]`. `tshare_options` lists them. |
+| `extra_args` | Any other tshare flags, e.g. `["--max-rate", "2M"]`. `tshare_options` lists them. Flags that make a share with no path (`--ollama`, `-u`, `--hub`, `--room`…) work without `path`. |
 
 Things to try once it's connected:
 
@@ -84,6 +84,7 @@ Things to try once it's connected:
 - *Publish `~/Shared/blog` as a website at the root of my node.*
 - *What am I sharing right now? Stop anything that's been downloaded.*
 - *Give me a link where Sam can upload the photos into `~/Shared/inbox`, for one day.*
+- *Share my Ollama with a password, only the `gemma4` model, for a day.* (`extra_args: ["--ollama", "--ollama-models", "gemma4"]`)
 
 ## Safety
 
@@ -113,7 +114,7 @@ Everything the MCP server does is a plain tshare command, and each one has machi
 | One share's live stats | `tshare info <id>` | JSON |
 | Change a running share | `tshare set <id> -p <pw> -e <dur> -n <N>` | a confirmation line |
 | Stop a share | `tshare rm <id>` | a confirmation line |
-| Every option, explained | `tshare --webwiz \| cat` | the full checklist as text |
+| Every option, explained | `tshare --webwiz \| cat` | the full option list as text |
 
 Errors go to stderr prefixed `tshare:`, with a non-zero exit (1 for a failed share, 2 for bad flags). Always pass `-b`: without it a share runs in the foreground until the process is killed.
 

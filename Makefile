@@ -18,10 +18,12 @@ cross:
 #   unit tests        with the race detector
 #   end to end        the real binary over real HTTP: every kind of share, the
 #                     GUI, the MCP server and the terminal UI in a real terminal
-#                     — against fake tailscale/launchctl/yt-dlp in a throwaway
-#                     home, so nothing on this machine is touched
+#                     — against fake tailscale/launchctl/yt-dlp
 #   build matrix      every optional module left out, Linux, and main.go alone
-# About two minutes. `make test` is the first two steps only.
+# Every step runs in a throwaway home with stand-ins for tailscale, launchctl,
+# notifications and the clipboard (main_test.go), so nothing on this machine is
+# touched: not your shares, your Funnel mounts or your login agent.
+# About 90 seconds. `make test` is the first two steps only.
 test:
 	@test -z "$$(gofmt -l *.go)" || { echo "gofmt needed:"; gofmt -l *.go; exit 1; }
 	go vet .

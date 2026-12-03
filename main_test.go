@@ -6,13 +6,96 @@ package main
 // works in a main.go-only build too.
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+// testSetup runs before any test, after HOME is swapped; what each returns
+// runs after them all. The end-to-end tests use it to build the binary.
+var testSetup []func() (teardown func())
+
+// standIns replace the system tools a test could otherwise reach for real:
+// launchctl would load or unload the user's actual login agent (a fake HOME
+// doesn't fence off launchd), tailscale would change their real Funnel mounts,
+// and the rest pop notifications, windows or the clipboard. Each records its
+// arguments in $HOME/.calls/<tool> and succeeds; tailscale fails, because a
+// unit test has no tailnet. The end-to-end tests put their own fakes first.
+var standIns = map[string]string{
+	"launchctl": "0", "osascript": "0", "notify-send": "0", "open": "0", "xdg-open": "0",
+	"pbcopy": "0", "xclip": "0", "wl-copy": "0", "tailscale": "1",
+}
+
+// TestMain gives every test run its own throwaway HOME, so no test can read or
+// write the real ~/.tshare, and the stand-ins above in front of the real tools.
+// Go's own folders default to places under HOME, so they're pinned first:
+// builds made during tests keep the real cache.
+func TestMain(m *testing.M) {
+	if os.Getenv("GOCACHE") == "" {
+		if d, err := os.UserCacheDir(); err == nil {
+			os.Setenv("GOCACHE", filepath.Join(d, "go-build"))
+		}
+	}
+	if os.Getenv("GOENV") == "" {
+		if d, err := os.UserConfigDir(); err == nil {
+			os.Setenv("GOENV", filepath.Join(d, "go", "env"))
+		}
+	}
+	if os.Getenv("GOPATH") == "" {
+		if d, err := os.UserHomeDir(); err == nil {
+			os.Setenv("GOPATH", filepath.Join(d, "go"))
+		}
+	}
+	home, err := os.MkdirTemp("", "tshare-test-home-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Setenv("HOME", home)
+	bin := filepath.Join(home, ".bin")
+	os.MkdirAll(filepath.Join(home, ".calls"), 0o700)
+	os.MkdirAll(bin, 0o700)
+	for tool, code := range standIns {
+		script := "#!/bin/sh\necho \"$*\" >> \"" + filepath.Join(home, ".calls", tool) + "\"\nexit " + code + "\n"
+		os.WriteFile(filepath.Join(bin, tool), []byte(script), 0o700)
+	}
+	os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	os.Setenv("TAILSCALE", filepath.Join(bin, "tailscale"))
+	var teardowns []func()
+	for _, setup := range testSetup {
+		teardowns = append(teardowns, setup())
+	}
+	code := m.Run()
+	if dir := os.Getenv("TSHARE_TEST_CALLS"); dir != "" { // to see which tools tests use
+		os.RemoveAll(dir)
+		os.Rename(filepath.Join(home, ".calls"), dir)
+	}
+	for _, teardown := range teardowns {
+		teardown()
+	}
+	os.RemoveAll(home)
+	os.Exit(code)
+}
+
+func TestTestsNeverTouchTheRealMachine(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	if !strings.Contains(filepath.Base(home), "tshare-test-home-") || !strings.HasPrefix(stateDir(), home) {
+		t.Fatalf("tests must not use the real home: HOME=%s, state in %s", home, stateDir())
+	}
+	for tool := range standIns {
+		if p, err := exec.LookPath(tool); err != nil || !strings.HasPrefix(p, home) {
+			t.Errorf("%s resolves to %q, not the stand-in", tool, p)
+		}
+	}
+	if ts, _ := tailscaleBin(""); !strings.HasPrefix(ts, home) {
+		t.Errorf("tailscale resolves to %q, not the stand-in", ts)
+	}
+}
 
 func TestBuiltinEngine(t *testing.T) {
 	root := t.TempDir()
