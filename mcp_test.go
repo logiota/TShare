@@ -62,7 +62,7 @@ func TestMCPProtocol(t *testing.T) {
 	if !strings.Contains(text(got["5"]), "--persist") {
 		t.Errorf("tshare_options(persist) = %s", text(got["5"]))
 	}
-	if r := got["6"]["result"].(map[string]any); r["isError"] != true || !strings.Contains(text(got["6"]), "not a share id") {
+	if r := got["6"]["result"].(map[string]any); r["isError"] != true || !strings.Contains(text(got["6"]), `"--all"`) {
 		t.Errorf(`share_stop("--all") must be refused, got %v`, r)
 	}
 	if got["null"]["error"].(map[string]any)["code"].(float64) != -32700 {

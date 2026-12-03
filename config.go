@@ -110,6 +110,13 @@ type config struct {
 	KumaPort int    // default 7702
 	KumaDir  string // local Uptime Kuma checkout (default ~/.tshare/kuma)
 
+	// --ollama: share a local Ollama behind the link (ollama.go).
+	Ollama          bool
+	OllamaURL       string // where Ollama listens (default: $OLLAMA_HOST, else http://127.0.0.1:11434)
+	OllamaModels    string // comma-separated allow-list ("" = every installed model)
+	OllamaAdmin     bool   // also allow pull / create / copy / delete / push
+	OllamaMaxTokens int64  // stop the share after ~this many generated tokens (0 = no limit)
+
 	// --rar: split the share into RAR volumes before serving (transfer
 	// chunking — e.g. so each part fits an iPhone's in-memory P2P receive)
 	Rar     bool
@@ -169,6 +176,10 @@ type config struct {
 
 // defaultConfig is the base config (defaults) shared by the top-level share
 // path and the run/host subcommands, so there's one source of truth.
+// ollamaTitle is what an Ollama share is called in listings (and how the
+// dashboard knows to give it its own icon).
+const ollamaTitle = "Ollama"
+
 func defaultConfig() *config {
 	return &config{TokenLen: 16, HTTPSPort: 443, MaxUpload: "5G", MinFree: "32G", CQ: 50,
 		RarSize:      "1400M",
@@ -259,6 +270,11 @@ func registerFlags(fs *flag.FlagSet, c *config) {
 	fs.BoolVar(&c.Hub, "hub", c.Hub, "")
 	fs.BoolVar(&c.Tmux, "tmux", c.Tmux, "")
 	fs.BoolVar(&c.Kuma, "kuma", c.Kuma, "")
+	fs.BoolVar(&c.Ollama, "ollama", c.Ollama, "")
+	fs.StringVar(&c.OllamaURL, "ollama-url", c.OllamaURL, "")
+	fs.StringVar(&c.OllamaModels, "ollama-models", c.OllamaModels, "")
+	fs.BoolVar(&c.OllamaAdmin, "ollama-admin", c.OllamaAdmin, "")
+	fs.Int64Var(&c.OllamaMaxTokens, "ollama-max-tokens", c.OllamaMaxTokens, "")
 	fs.IntVar(&c.KumaPort, "kuma-port", c.KumaPort, "")
 	fs.StringVar(&c.KumaDir, "kuma-dir", c.KumaDir, "")
 	fs.BoolVar(&c.Dashboard, "dashboard", c.Dashboard, "")

@@ -33,6 +33,7 @@ USAGE
   tshare --room [name]                video-room link (local MiroTalk, auto-started)
   tshare room install                 one-time: install MiroTalk locally from GitHub
   tshare dash                         iOS-home-screen webui of all your shares (auto-password)
+  tshare ollama                       share your local Ollama: its API + a chat page, behind a link
   tshare kuma                         expose your Uptime Kuma monitor at the funnel root
   tshare kuma install                 one-time: install Uptime Kuma natively (git + npm)
   tshare --call                       the link IS a 1:1 video call (built-in WebRTC)
@@ -123,6 +124,19 @@ MODES
       --kuma-dir/-port <x>  where the native install lives / its port (7702)
       --dashboard         an iOS-home-screen web UI tiling all your shares, on its
                           own password-gated link (same as: tshare dash)
+      --ollama            share the Ollama on this machine: its API, plus a chat
+                          page for browsers, behind the link (same as: tshare
+                          ollama). The password doubles as the API key, so
+                          OpenAI-style clients need only the link + /v1 and that
+                          key. Ollama is started if it isn't running. Visitors
+                          can ask questions; they can't change your models.
+      --ollama-models <list>
+                          only these models (comma-separated) can be used or seen
+      --ollama-max-tokens <n>
+                          stop the share after about n generated tokens
+      --ollama-admin      also let visitors pull, create, copy and delete models
+      --ollama-url <u>    where Ollama listens (default: $OLLAMA_HOST, else
+                          http://127.0.0.1:11434)
       --call              the secret link IS a built-in 1:1 WebRTC video call —
                           no MiroTalk needed. Two participants, mute/cam/leave.
       --p2p               file OR folder share also offers ⚡ DIRECT browser-to-

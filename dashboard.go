@@ -52,6 +52,9 @@ func dashIcon(mode, name string) string {
 	case "dir", "multi":
 		return "📁"
 	case "server":
+		if name == ollamaTitle {
+			return "🦙"
+		}
 		return "🖥"
 	case "site":
 		return "🌐"

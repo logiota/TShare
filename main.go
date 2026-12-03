@@ -380,7 +380,9 @@ func liveShares() []stateRec {
 
 func isPersisted(id string) bool { return fileExists(persistFile(id)) }
 
-var shareIDRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$`)
+// Ids minted before randID existed can start with a dash, and must stay
+// stoppable; what keeps "--all" out is the exact match against a live share.
+var shareIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
 // requireLive insists on the EXACT id of a running share. `tshare rm` also
 // accepts prefixes and "all"/"--all", which a person types on purpose but a
@@ -537,7 +539,7 @@ func builtinShare(args []string) {
 		link += url.PathEscape(fi.Name())
 	}
 
-	id := randToken(6)
+	id := randID()
 	mode := "dir"
 	if !fi.IsDir() {
 		mode = "file"
@@ -705,8 +707,19 @@ func builtinList(w http.ResponseWriter, rel, dir string) {
 	w.Write([]byte(b.String()))
 }
 
-// randToken returns n random URL-safe characters (6 bits each): share ids,
-// secret paths, minted passwords.
+// randID mints a share id: six random characters, never starting with "-".
+// An id is something people type after `tshare rm` or `tshare set`, where a
+// leading dash reads as a flag — and one id in 64 used to have one.
+func randID() string {
+	for {
+		if id := randToken(6); id[0] != '-' {
+			return id
+		}
+	}
+}
+
+// randToken returns n random URL-safe characters (6 bits each): secret paths,
+// minted passwords, and (through randID) share ids.
 func randToken(n int) string {
 	const cs = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 	b := make([]byte, n)

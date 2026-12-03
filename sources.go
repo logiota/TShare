@@ -432,6 +432,7 @@ func ytDownload(c *config, s *share) {
 	// lock rather than written into s.roots, which requests and the state
 	// writer read without one. s.file() is how they see it.
 	s.ytPend.finish(roots[0], nil)
+	s.updateState() // the record now describes the real file, not "(downloading…)"
 	if !c.Quiet {
 		fmt.Fprintf(os.Stderr, "  ✓ downloaded %s (%s)\n", roots[0].Name, humanSize(roots[0].Size))
 	}

@@ -13,7 +13,26 @@ cross:
 	GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/$(BIN)-linux-amd64 .
 	GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/$(BIN)-linux-arm64 .
 
+# The whole test suite, fastest first, stopping at the first failure:
+#   format + vet      seconds
+#   unit tests        with the race detector
+#   end to end        the real binary over real HTTP: every kind of share, the
+#                     GUI, the MCP server and the terminal UI in a real terminal
+#                     — against fake tailscale/launchctl/yt-dlp in a throwaway
+#                     home, so nothing on this machine is touched
+#   build matrix      every optional module left out, Linux, and main.go alone
+# About two minutes. `make test` is the first two steps only.
+test:
+	@test -z "$$(gofmt -l *.go)" || { echo "gofmt needed:"; gofmt -l *.go; exit 1; }
+	go vet .
+	go test -race .
+
+check: test
+	go vet -tags e2e .
+	go test -tags e2e -count=1 -run 'E2E|BuildMatrix' .
+	@echo "check: all good"
+
 clean:
 	rm -rf $(BIN) dist
 
-.PHONY: build install cross clean
+.PHONY: build install cross test check clean

@@ -315,6 +315,9 @@ func (u *tui) buildHead() []row {
 		}
 	}
 	right = append(right, u.text("", " "))
+	if rowWidth(left)+rowWidth(right) > u.W {
+		left = left[:1] // tight: the switches matter more than the version
+	}
 	return []row{spread(u.W, left, right), {u.text("2", strings.Repeat("─", u.W))}}
 }
 
@@ -337,7 +340,7 @@ func (u *tui) buildBody() []row {
 		if u.stack != "" {
 			label += " (" + u.stack + ")"
 		}
-		mode = []cell{u.widget("host", onStyle(u.host), label, displayWidth(label),
+		mode = []cell{u.widget("host", onStyle(u.host), label, min(displayWidth(label), u.W/2),
 			"Serve the folder as a website, or run it as an app if it is one (tshare host). Untick to share it as files.",
 			func() { u.host = !u.host }, nil), u.text("", " ")}
 	}
@@ -363,7 +366,7 @@ func (u *tui) buildBody() []row {
 		if u.filter != "" {
 			label = "/ " + u.filter
 		}
-		filt = []cell{u.widget("filter", "33", label, max(12, displayWidth(label)),
+		filt = []cell{u.widget("filter", "33", label, min(max(12, displayWidth(label)), W-28),
 			"Type to narrow the option list.", u.editFilter, nil), u.text("", " ")}
 	}
 	rows = append(rows, spread(W, all, filt))
@@ -420,19 +423,22 @@ func (u *tui) visibleOpts(filter string) []*option {
 
 func (u *tui) shareRow(r stateRec) row {
 	id := "s:" + r.ID
-	left := []cell{u.text("", " ")}
+	icons := []cell{u.text("", " ")}
 	for i, l := range shareLinks(r) {
-		left = append(left, u.widget(id+":"+strconv.Itoa(i), "", l.Icon, 3,
+		icons = append(icons, u.widget(id+":"+strconv.Itoa(i), "", l.Icon, 3,
 			"copy the "+l.Label+" · "+l.URL, func() { u.copy(l.URL, l.Label) }, nil))
 	}
-	left = append(left, u.textW("1", " "+dashName(r), 22))
-
-	var right []cell
+	buttons := []cell{
+		u.widget(id+":open", "", "[open]", 6, "open it in your browser · "+r.URL, func() { u.open(r.URL) }, nil), u.text("", " "),
+		u.widget(id+":qr", "", "[qr]", 4, "show a QR code for the link", func() { u.showQR(r) }, nil), u.text("", " "),
+		u.widget(id+":stop", "31", "[stop]", 6, "stop sharing — the link stops working", func() { u.askStop(r) }, nil), u.text("", " "),
+	}
+	var badges []cell
 	if r.Password {
-		right = append(right, cell{text: "🔒", w: 3})
+		badges = append(badges, cell{text: "🔒", w: 3})
 	}
 	if isPersisted(r.ID) {
-		right = append(right, cell{text: "🔁", w: 3})
+		badges = append(badges, cell{text: "🔁", w: 3})
 	}
 	when := "never"
 	if !r.Expires.IsZero() {
@@ -441,10 +447,20 @@ func (u *tui) shareRow(r stateRec) row {
 	if r.Downloads > 0 {
 		when += fmt.Sprintf(" · %d↓", r.Downloads)
 	}
-	right = append(right, u.textW("2", when, 17),
-		u.widget(id+":open", "", "[open]", 6, "open it in your browser · "+r.URL, func() { u.open(r.URL) }, nil), u.text("", " "),
-		u.widget(id+":qr", "", "[qr]", 4, "show a QR code for the link", func() { u.showQR(r) }, nil), u.text("", " "),
-		u.widget(id+":stop", "31", "[stop]", 6, "stop sharing — the link stops working", func() { u.askStop(r) }, nil), u.text("", " "))
+	// The icons and the buttons are what the row is for. Everything between
+	// them is given up, in this order, as the window narrows: the link text,
+	// then the expiry, then the badges; the name shrinks last.
+	room := u.W - rowWidth(icons) - rowWidth(buttons)
+	nameW := min(22, max(8, room-17-rowWidth(badges)))
+	left := append(icons, u.textW("1", " "+dashName(r), nameW))
+	var right []cell
+	if room-nameW >= rowWidth(badges) {
+		right = append(right, badges...)
+	}
+	if room-nameW-rowWidth(right) >= 17 {
+		right = append(right, u.textW("2", when, 17))
+	}
+	right = append(right, buttons...)
 	if urlW := u.W - rowWidth(left) - rowWidth(right) - 1; urlW >= 14 {
 		left = append(left, u.widget(id+":url", "36", midTrunc(r.URL, urlW), urlW,
 			"copy the link · "+r.URL, func() { u.copy(r.URL, "link") }, nil))
@@ -515,6 +531,17 @@ func (u *tui) buildFoot(bodyH int) []row {
 	}
 	cmd := spread(W, []cell{u.text("1;32", " $ "), u.textW("", u.commandLine(true), max(0, W-rowWidth(buttons)-4))}, buttons)
 
+	// The line being typed shows its END when it's longer than the window:
+	// that's where the cursor is.
+	typing := func(label, value string) row {
+		const tail = "   ⏎ ok · esc cancel"
+		room := W - displayWidth(label) - 2
+		cells := row{u.text("1;33", label), u.text("", tailW(value, max(1, room))), u.text("7", " ")}
+		if rowWidth(cells)+displayWidth(tail) <= W {
+			cells = append(cells, u.text("2", tail))
+		}
+		return cells
+	}
 	var line row
 	switch {
 	case u.mode == "edit":
@@ -525,13 +552,13 @@ func (u *tui) buildFoot(bodyH int) []row {
 				shown = strings.Repeat("•", utf8.RuneCountInString(shown))
 			}
 		}
-		line = row{u.text("1;33", " "+what+": "), u.text("", shown), u.text("7", " "), u.text("2", "   ⏎ ok · esc cancel")}
+		line = typing(" "+what+": ", shown)
 	case u.mode == "filter":
-		line = row{u.text("1;33", " / "), u.text("", u.editBuf), u.text("7", " "), u.text("2", "   ⏎ keep · esc clear")}
+		line = typing(" / ", u.editBuf)
 	case u.mode == "confirm":
-		line = row{u.text("1;33", " "+u.prompt)}
+		line = row{u.textW("1;33", " "+u.prompt, W)}
 	case u.busy != "":
-		line = row{u.text("33", " ⏳ "+u.busy)}
+		line = row{u.textW("33", " ⏳ "+u.busy, W)}
 	default:
 		line = row{u.textW("", " "+u.status, W)}
 	}
@@ -1266,6 +1293,20 @@ func fitW(s string, w int) string {
 		s = b.String() + "…"
 	}
 	return s + strings.Repeat(" ", max(0, w-displayWidth(s)))
+}
+
+// tailW keeps the last w columns of s, marking what was cut with an ellipsis.
+func tailW(s string, w int) string {
+	if displayWidth(s) <= w {
+		return s
+	}
+	rs := []rune(s)
+	cols, i := 1, len(rs) // 1 for the ellipsis
+	for i > 0 && cols+displayWidth(string(rs[i-1])) <= w {
+		i--
+		cols += displayWidth(string(rs[i]))
+	}
+	return "…" + string(rs[i:])
 }
 
 // midTrunc shortens a link in the middle, keeping the host and the end — the

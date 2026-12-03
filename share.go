@@ -91,8 +91,8 @@ type share struct {
 
 	cpProxy *httputil.ReverseProxy // reverse proxy to copyparty on loopback (its proc is in procs)
 
-	srvProxy *httputil.ReverseProxy // -s: reverse proxy to a user-run server
-	srvURL   string                 // its target URL (for display)
+	srvProxy http.Handler // -s / run / host: the upstream this share fronts (a reverse proxy, or a module's gate around one)
+	srvURL   string       // its target URL (for display)
 
 	roomName       string // --room: MiroTalk room id
 	roomURL        string // --room: full MiroTalk join URL (with sealed JWT token)
@@ -361,7 +361,7 @@ func newShare(c *config) (*share, error) {
 	// identity (needed before stdin buffering names its temp file)
 	s.id = c.daemonID
 	if s.id == "" {
-		s.id = randToken(6)
+		s.id = randID()
 	}
 	switch {
 	case c.tokenSeed != "":
@@ -380,8 +380,20 @@ func newShare(c *config) (*share, error) {
 }
 
 // resolveTarget works out what this share serves and sets its mode and roots.
+// shareKinds lets optional modules add kinds of share. Each is offered a new
+// share before the built-in kinds and reports whether it claimed it.
+var shareKinds []func(c *config, s *share) (claimed bool, err error)
+
 func (s *share) resolveTarget() error {
 	c := s.cfg
+	for _, claim := range shareKinds {
+		if claimed, err := claim(c, s); claimed || err != nil {
+			return err
+		}
+	}
+	if c.Ollama {
+		return errors.New("this build has no Ollama module (built with -tags noollama)")
+	}
 	// resolve targets
 	oneInput := !c.Upload && !c.Blackhole && !c.Room && !c.Call && !c.Hub && !c.Kuma && !c.Dashboard && len(c.RunCmd) == 0 && len(c.Paths) == 1
 	// -s, or a localhost URL ("automatically if it is not a website"), means

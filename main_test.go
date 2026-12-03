@@ -74,6 +74,14 @@ func TestCoreShareControl(t *testing.T) {
 			t.Errorf("stopShare(%q) must refuse", id)
 		}
 	}
+	for i := 0; i < 2000; i++ { // 1 id in 64 used to start with "-"
+		if id := randID(); len(id) != 6 || id[0] == '-' || !shareIDRe.MatchString(id) {
+			t.Fatalf("randID() = %q: ids must be 6 characters, never dash-first, and stoppable", id)
+		}
+	}
+	if !shareIDRe.MatchString("-vpw1X") {
+		t.Error("an id minted before randID (dash-first) must still be accepted, so it can be stopped")
+	}
 	got := strings.Join(insertArgs([]string{"-p", "x", "file"}, "-b"), " ")
 	if got != "-b -p x file" {
 		t.Errorf("insertArgs on a bare share = %q", got)

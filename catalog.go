@@ -578,7 +578,7 @@ func (d *dashboardCtl) set(on bool) error {
 	case !on:
 		return stopShare(rec.ID)
 	}
-	pw := randToken(6)
+	pw := randID() // typed by hand into a browser prompt: no leading dash either
 	rec, err := launchShare([]string{"dash", "-p", pw})
 	if err != nil {
 		return err

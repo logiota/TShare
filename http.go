@@ -74,6 +74,22 @@ func (r *respRec) ReadFrom(src io.Reader) (int64, error) {
 	return n, err
 }
 
+// presentedPassword is the password a request carries: HTTP Basic with any
+// username (what browsers and `curl -u :pw` send), or — for API clients that
+// can only be given a key — a Bearer token or an X-Api-Key header.
+func presentedPassword(r *http.Request) (string, bool) {
+	if _, pw, ok := r.BasicAuth(); ok {
+		return pw, true
+	}
+	if tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && tok != "" {
+		return strings.TrimSpace(tok), true
+	}
+	if key := r.Header.Get("X-Api-Key"); key != "" {
+		return key, true
+	}
+	return "", false
+}
+
 // caller says who is making a request, believing only what can't be forged.
 // tailscaled reaches us over loopback, sets X-Forwarded-For and the
 // Tailscale-User-* identity headers itself, and strips any a client sent — so
@@ -175,11 +191,11 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// optional password (HTTP Basic, any username). The --p2p sender tab
-	// authenticates with its own per-share secret key instead (it is opened
-	// locally and can't carry Basic-Auth creds through the auto-open).
+	// optional password. The --p2p sender tab authenticates with its own
+	// per-share secret key instead (it is opened locally and can't carry
+	// credentials through the auto-open).
 	if want := s.getPassword(); want != "" && !s.senderReq(r) {
-		_, pw, ok := r.BasicAuth()
+		pw, ok := presentedPassword(r)
 		if !ok || subtle.ConstantTimeCompare([]byte(pw), []byte(want)) != 1 {
 			rec.Header().Set("WWW-Authenticate", `Basic realm="tshare"`)
 			http.Error(rec, "401 password required", http.StatusUnauthorized)
