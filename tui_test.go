@@ -467,6 +467,23 @@ func TestTUIFilterNarrowsTheOptions(t *testing.T) {
 	}
 }
 
+// w is -w: the key that shows every option is the flag that opens with them.
+func TestTUIWShowsEveryOption(t *testing.T) {
+	r := newRig(t, 30, 100)
+	if !strings.Contains(r.frame().all(), "all 93 options w") {
+		t.Error("the option list should show its key")
+	}
+	r.key("w")
+	scr := r.frame()
+	if !r.expand || !strings.Contains(scr.all(), "▾ all") || r.index("o:persist") < 0 {
+		t.Fatalf("w should show every option: expand=%v", r.expand)
+	}
+	r.key("w")
+	if r.frame(); r.expand || r.index("o:persist") >= 0 {
+		t.Error("w again should fold them")
+	}
+}
+
 // Dropping a file on a terminal pastes its path, quoted or backslash-escaped.
 func TestTUIDropAFileToSetTheTarget(t *testing.T) {
 	dir := t.TempDir()

@@ -229,8 +229,8 @@ func TestE2ETUI(t *testing.T) {
 
 func TestE2EWizardAndNoTerminal(t *testing.T) {
 	e := newEnv(t)
-	// --webwiz is the same screen with every option listed
-	tm := e.startTerm(40, 120, "--webwiz", e.file("hello.txt", "hello"))
+	// -w is the same screen with every option listed
+	tm := e.startTerm(40, 120, e.file("hello.txt", "hello"), "-w")
 	tm.waitText("WEBSITES & APPS")
 	tm.send("/ollama\r")
 	tm.waitText("--ollama-max-tokens")
@@ -247,8 +247,8 @@ func TestE2EWizardAndNoTerminal(t *testing.T) {
 		t.Fatal("esc didn't quit the wizard")
 	}
 	// with no terminal, both print what they would have shown
-	if out := e.ok("--webwiz"); !strings.Contains(out, "--ollama") || !strings.Contains(out, "$ tshare") {
-		t.Errorf("--webwiz without a terminal should print the checklist:\n%.300s", out)
+	if out := e.ok("--webwiz"); !strings.Contains(out, "--ollama") || !strings.Contains(out, "$ tshare") || strings.Contains(out, "-w,") {
+		t.Errorf("--webwiz without a terminal should print the checklist (and not offer itself):\n%.300s", out)
 	}
 	r := e.share("-l", e.file("a.txt", "a"))
 	if out := e.ok("tui"); !strings.Contains(out, r.URL) || !strings.Contains(out, "download") {

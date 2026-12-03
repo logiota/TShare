@@ -24,7 +24,7 @@ USAGE
   tshare run [--port N] -- <cmd…>     launch any server (auto-detect its port) & expose it
   tshare tui [path]                   terminal UI: every share (click an emoji to copy its
                                       link), every option to tick, the command built live
-  tshare --webwiz [path]              the same, opened at the full option list
+  tshare -w [path]                    the same, opened at the full option list
   tshare gui                          point-and-click in your browser: pick, tick, share, manage
   tshare mcp [--allow dir]            MCP server so AI agents can share and manage (see AI.md)
   tshare host [dir]                   auto-detect the stack in a folder & host it
@@ -265,7 +265,7 @@ OUTPUT & LIFECYCLE
       --template <name>   apply a saved template (== a profile; see: tshare template)
       --no-config         ignore the config file
       --inline            display in browser instead of forcing download
-      --webwiz            open tshare tui at the full option list: tick, see the
+  -w, --webwiz            open tshare tui at the full option list: tick, see the
                           command, then share it
       --no-repl           don't read option changes typed at a foreground share
       --filename <name>   public file name (stdin shares & single-file renames)

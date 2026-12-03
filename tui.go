@@ -10,7 +10,7 @@ package main
 //     for, and — expanded — every option tshare has, each explained;
 //   - the dashboard and the reboot-restore agent as switches in the header.
 //
-// `tshare --webwiz` opens the same screen with the full option list expanded.
+// `tshare -w` (--webwiz) opens the same screen with the full option list expanded.
 //
 // A frame is rows of cells placed at explicit columns. A cell with an id is a
 // widget: keyboard focus, mouse hit-testing and drawing all read that one
@@ -107,12 +107,12 @@ func printGlance(out io.Writer) {
 func (b *builder) printChecklist(out io.Writer) {
 	var shown []*option
 	for _, o := range b.opts {
-		if !reservedFlags[o.primary] && !hasName(o.names, "webwiz") {
+		if !reservedFlags[o.primary] && !wizardFlag(o.primary) {
 			shown = append(shown, o)
 		}
 	}
 	keys := shortcuts(shown)
-	fmt.Fprintf(out, "tshare --webwiz — every option, explained (%d)\n", len(shown))
+	fmt.Fprintf(out, "tshare -w — every option, explained (%d)\n", len(shown))
 	fmt.Fprintln(out, "Run it in a terminal for the interactive checklist. The key after each option is what to press there.")
 	for _, sec := range b.sections {
 		fmt.Fprintf(out, "\n%s\n", sec)
@@ -509,8 +509,9 @@ func (u *tui) buildBody() []row {
 	if u.expand {
 		arrow = "▾"
 	}
-	all := []cell{u.text("", "  "), u.widget("all", "", fmt.Sprintf("%s all %d options", arrow, len(u.visibleOpts(""))), 22,
-		"Show every option tshare has, each explained.", func() { u.expand = !u.expand }, nil)}
+	allLabel := fmt.Sprintf("%s all %d options", arrow, len(u.visibleOpts("")))
+	all := []cell{u.text("", "  "), u.widget("all", "", allLabel, displayWidth(allLabel),
+		"Show every option tshare has, each explained.", func() { u.expand = !u.expand }, nil), u.text("2", " w")}
 	var filt []cell
 	if u.expand {
 		label := "/ filter"
@@ -1022,6 +1023,9 @@ func (u *tui) key(k string) {
 	case "/":
 		u.expand = true
 		u.editFilter()
+	case "w": // -w on the command line opens the screen with the list out
+		u.expand = !u.expand
+		u.status = map[bool]string{true: "every option, each explained · w again folds them", false: "options folded · w shows them"}[u.expand]
 	case "!":
 		u.action = "run"
 	case "?":
@@ -1663,6 +1667,7 @@ func (u *tui) help() {
 		"DO       ⏎ share it in the background     ! run it in this terminal instead",
 		"         1-9 copy share 1-9's link, again for its next one (LAN, download, join)",
 		"         space ticks or presses what's focused · ↑ ↓ ← → tab move · / filter",
+		"         w shows or hides every option (tshare -w opens with it shown)",
 		"         the $ line at the bottom is editable: type or paste a whole command",
 		"MOUSE    click any box, chip, button or link; click an emoji to copy that link",
 		"         drop a file on the window to set the target · esc quits", "",

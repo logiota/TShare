@@ -10,7 +10,7 @@ Goal: build any share from `tshare tui` in as few keystrokes or clicks as the te
 
 ## What was wrong before
 
-`tshare tui` (and `--webwiz`, which opens it with the option list expanded) lists all 93 options it offers and builds the command live. Two things cost keystrokes:
+`tshare tui` (and `tshare -w`, which opens it with the option list expanded; `w` does the same inside it) lists all 93 options it offers and builds the command live. Two things cost keystrokes:
 
 - **Options are reached by moving.** To tick `--persist` by keyboard you arrow to it or filter for it. Ticking the fifth option in a section is five keys of travel.
 - **The hotkeys fight the flags.** Today `s` shares, `p` prints, `c` copies, `e` edits the target, `a` and `d` toggle the agent and dashboard, `q` quits, and `x` resets every option without asking. On the command line those same letters mean `--server`, `--password`, `--copy`, `--expires`, `--yt-audio`, `--qr`. Nothing transfers, and two single keys (`x`, `q`) throw work away.
@@ -44,7 +44,7 @@ Measured against the 93 options on the screen:
 | 4 | 21 |
 | 5 or more | 5 |
 
-That's an average of 3.1 keys and 88 of 93 options in four keys or fewer. The slow ones are flags whose whole name begins another flag's (`--root`/`--room`, `--copyparty`, `--no-copyparty`). Six of the four-key ones end in ⏎ (`-la⏎` for `--lan`, `-ol⏎` for `--ollama`): the letters put them at the top of the list. Each row on screen shows its keys, `?` lists them all, and `tshare --webwiz | cat` prints them beside each option.
+That's an average of 3.1 keys and 88 of 93 options in four keys or fewer. The slow ones are flags whose whole name begins another flag's (`--root`/`--room`, `--copyparty`, `--no-copyparty`). Six of the four-key ones end in ⏎ (`-la⏎` for `--lan`, `-ol⏎` for `--ollama`): the letters put them at the top of the list. Each row on screen shows its keys, `?` lists them all, and `tshare -w | cat` prints them beside each option.
 
 A new flag can make older ones slower, and the test pins these numbers so that's a decision. The Reticulum flags were one: `--notify-rns` shares `-nr` with `--no-repl` and `--rns-to` shares `-rn` with `--room-name`, so those two went from three keys to four (`-nre`, `-rna`) rather than give the new flags less readable names.
 

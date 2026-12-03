@@ -68,7 +68,7 @@ func TestCatalogCoversEveryOption(t *testing.T) {
 	fs.SetOutput(io.Discard)
 	registerFlags(fs, defaultConfig())
 	fs.VisitAll(func(f *flag.Flag) {
-		if !strings.HasPrefix(f.Name, "__") && f.Name != "webwiz" && owner[f.Name] == nil {
+		if !strings.HasPrefix(f.Name, "__") && !wizardFlag(f.Name) && owner[f.Name] == nil {
 			t.Errorf("--%s is missing from the catalogue", f.Name)
 		}
 	})
@@ -100,6 +100,9 @@ func TestBuilderComposesTheCommand(t *testing.T) {
 	}
 	if line := w.commandLine(false); !strings.Contains(line, "hunter2") {
 		t.Errorf("the printed command must work: %q", line)
+	}
+	if got := strings.Join(newBuilder([]string{site, "-w", "-p", "x"}).argv(), " "); got != "host "+site+" --password x" {
+		t.Errorf("-w should open the wizard, not be an option in it: %q", got)
 	}
 
 	// a file is a plain share; an option that's ON by default emits =false

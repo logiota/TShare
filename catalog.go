@@ -3,7 +3,7 @@
 package main
 
 // The option catalogue and the command builder: the model behind every
-// point-and-click front end (the --webwiz terminal checklist, `tshare gui`,
+// point-and-click front end (the -w/--webwiz terminal checklist, `tshare gui`,
 // the MCP server for AI agents).
 //
 // None of it is a second copy of the options. Rows come from registerFlags
@@ -189,7 +189,7 @@ func catalogOptions() []*option {
 	// fresh flag.Value each, so pointers alone miss them).
 	var flags []*flag.Flag
 	fs.VisitAll(func(f *flag.Flag) {
-		if !strings.HasPrefix(f.Name, "__") && f.Name != "webwiz" {
+		if !strings.HasPrefix(f.Name, "__") && !wizardFlag(f.Name) {
 			flags = append(flags, f)
 		}
 	})
@@ -286,6 +286,9 @@ func catalogOptions() []*option {
 	return opts
 }
 
+// wizardFlag is -w/--webwiz: it opens the option list rather than being one.
+func wizardFlag(name string) bool { return name == "w" || name == "webwiz" }
+
 func hasName(names []string, n string) bool {
 	for _, x := range names {
 		if x == n {
@@ -308,7 +311,7 @@ type builder struct {
 	stack    string
 }
 
-// newBuilder prefills from a command line, so `tshare --webwiz -p pw ./blog`
+// newBuilder prefills from a command line, so `tshare -w -p pw ./blog`
 // opens with -p ticked and the target set. Anything it can't read is left out.
 func newBuilder(args []string) *builder {
 	b := emptyBuilder()
@@ -353,7 +356,7 @@ func emptyBuilder() *builder {
 func (b *builder) load(args []string, exact bool) error {
 	var clean []string
 	for _, a := range args {
-		if a != "--webwiz" && a != "-webwiz" {
+		if !wizardFlag(flagName(a)) {
 			clean = append(clean, a)
 		}
 	}
@@ -532,7 +535,7 @@ func (b *builder) set(name string, v any) error {
 	if o == nil {
 		return fmt.Errorf("--%s isn't a tshare option", strings.TrimLeft(name, "-"))
 	}
-	if strings.HasPrefix(o.primary, "__") || hasName(o.names, "webwiz") || reservedFlags[o.primary] {
+	if strings.HasPrefix(o.primary, "__") || wizardFlag(o.primary) || reservedFlags[o.primary] {
 		return fmt.Errorf("%s can't be set here", o.flag())
 	}
 	switch x := v.(type) {

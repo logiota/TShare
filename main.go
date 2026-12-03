@@ -308,7 +308,7 @@ var launchFlags = []string{"-b", "--json", "--no-qr", "--no-copy", "--no-open"}
 // reservedFlags are the ones front ends set themselves; a caller passing them
 // would break the launch (--quiet turns the JSON report into a bare URL).
 var reservedFlags = map[string]bool{
-	"b": true, "bg": true, "json": true, "quiet": true, "webwiz": true,
+	"b": true, "bg": true, "json": true, "quiet": true, "w": true, "webwiz": true,
 }
 
 // launchShare starts a share in the background and returns its published state.
