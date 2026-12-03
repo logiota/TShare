@@ -66,6 +66,10 @@ func TestMain(m *testing.M) {
 	}
 	os.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	os.Setenv("TAILSCALE", filepath.Join(bin, "tailscale"))
+	// Reticulum: never this machine's rnsd, never a broadcast on the LAN —
+	// a test names its interfaces or gets an error.
+	os.Setenv("TSHARE_RNS_SHARED", "127.0.0.1:1")
+	os.Setenv("TSHARE_RNS_NO_DEFAULTS", "1")
 	var teardowns []func()
 	for _, setup := range testSetup {
 		teardowns = append(teardowns, setup())

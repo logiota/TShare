@@ -18,11 +18,13 @@ cross:
 #   unit tests        with the race detector
 #   end to end        the real binary over real HTTP: every kind of share, the
 #                     GUI, the MCP server and the terminal UI in a real terminal
-#                     — against fake tailscale/launchctl/yt-dlp
+#                     — against fake tailscale/launchctl/yt-dlp; and two tshare
+#                     installs talking Reticulum over loopback UDP
 #   build matrix      every optional module left out, Linux, and main.go alone
 # Every step runs in a throwaway home with stand-ins for tailscale, launchctl,
 # notifications and the clipboard (main_test.go), so nothing on this machine is
-# touched: not your shares, your Funnel mounts or your login agent.
+# touched: not your shares, your Funnel mounts, your login agent, your rnsd or
+# the LAN (no test broadcasts).
 # About 90 seconds. `make test` is the first two steps only.
 test:
 	@test -z "$$(gofmt -l *.go)" || { echo "gofmt needed:"; gofmt -l *.go; exit 1; }
@@ -30,11 +32,27 @@ test:
 	go test -race .
 
 check: test
-	go vet -tags e2e .
+	go vet -tags 'e2e interop' .
 	go test -tags e2e -count=1 -run 'E2E|BuildMatrix' .
 	@echo "check: all good"
+
+# Reticulum against the reference implementation (Python RNS and LXMF), both
+# ways, on a loopback UDP pair in a throwaway config directory: packets and
+# proofs, a Link's whole life, requests, Resources, and LXMF every way it
+# travels, with stamps and ratchets enforced. Needs `pip install rns lxmf`;
+# TSHARE_PYTHON picks the interpreter. About 40 seconds.
+PYTHON ?= $(or $(TSHARE_PYTHON),python3)
+
+interop:
+	go vet -tags interop .
+	TSHARE_PYTHON=$(PYTHON) TSHARE_INTEROP_REQUIRED=1 go test -tags interop -count=1 -run Interop -v .
+
+# Remake testdata/rns/vectors.json from the reference: same input, same bytes.
+vectors:
+	$(PYTHON) -I testdata/rns/gen_vectors.py > testdata/rns/vectors.json.new
+	mv testdata/rns/vectors.json.new testdata/rns/vectors.json
 
 clean:
 	rm -rf $(BIN) dist
 
-.PHONY: build install cross test check clean
+.PHONY: build install cross test check interop vectors clean

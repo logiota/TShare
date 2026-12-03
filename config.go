@@ -117,6 +117,10 @@ type config struct {
 	OllamaAdmin     bool   // also allow pull / create / copy / delete / push
 	OllamaMaxTokens int64  // stop the share after ~this many generated tokens (0 = no limit)
 
+	// Reticulum (rns.go): alerts and the link, as LXMF messages to an address.
+	NotifyRNS string
+	RNSTo     string
+
 	// --rar: split the share into RAR volumes before serving (transfer
 	// chunking — e.g. so each part fits an iPhone's in-memory P2P receive)
 	Rar     bool
@@ -275,6 +279,8 @@ func registerFlags(fs *flag.FlagSet, c *config) {
 	fs.StringVar(&c.OllamaModels, "ollama-models", c.OllamaModels, "")
 	fs.BoolVar(&c.OllamaAdmin, "ollama-admin", c.OllamaAdmin, "")
 	fs.Int64Var(&c.OllamaMaxTokens, "ollama-max-tokens", c.OllamaMaxTokens, "")
+	fs.StringVar(&c.NotifyRNS, "notify-rns", c.NotifyRNS, "")
+	fs.StringVar(&c.RNSTo, "rns-to", c.RNSTo, "")
 	fs.IntVar(&c.KumaPort, "kuma-port", c.KumaPort, "")
 	fs.StringVar(&c.KumaDir, "kuma-dir", c.KumaDir, "")
 	fs.BoolVar(&c.Dashboard, "dashboard", c.Dashboard, "")

@@ -191,8 +191,8 @@ func (s *share) startGrab(rawURL string) (*hubJob, error) {
 			}
 			finalName = x.Name
 		})
-		if derr == nil && !s.cfg.NoNotify {
-			go notify("tshare hub", "grabbed "+finalName)
+		if derr == nil {
+			s.alert("tshare hub", "grabbed "+finalName, true)
 		}
 	}()
 	return j, nil

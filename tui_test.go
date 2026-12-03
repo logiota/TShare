@@ -628,3 +628,39 @@ func TestTextHelpers(t *testing.T) {
 		t.Error("cleanPath should undo a terminal's quoting")
 	}
 }
+
+// "Incoming messages become … a pane in tshare tui": the last few, newest
+// first, one row each, with nothing a stranger typed reaching the terminal.
+func TestTUIShowsMeshMessages(t *testing.T) {
+	r := newRig(t, 30, 110)
+	if len(recentMesh(3)) != 0 || strings.Contains(r.frame().all(), "MESH") {
+		t.Fatal("no messages: no pane")
+	}
+	dir := filepath.Join(os.Getenv("HOME"), ".tshare", "rns")
+	os.MkdirAll(dir, 0o700)
+	now := time.Now().Format(time.RFC3339)
+	var log strings.Builder
+	log.WriteString(`{"time":"` + now + `","from":"` + strings.Repeat("a", 32) + `","name":"old","text":"first","verified":true}` + "\n")
+	log.WriteString("not json\n")
+	log.WriteString(`{"time":"` + now + `","from":"` + strings.Repeat("b", 32) + `","name":"Alice","title":"hi","text":"evil \u001b[2J\u202ehere\nsecond line","verified":true}` + "\n")
+	log.WriteString(`{"time":"2020-01-02T12:00:00Z","from":"` + strings.Repeat("c", 32) + `","text":"who?"}` + "\n")
+	os.WriteFile(filepath.Join(dir, "messages.jsonl"), []byte(log.String()), 0o600)
+
+	r.mesh = recentMesh(2)
+	if len(r.mesh) != 2 || r.mesh[0].From[0] != 'c' || r.mesh[1].Name != "Alice" {
+		t.Fatalf("recentMesh(2) = %+v", r.mesh)
+	}
+	scr := r.frame().all()
+	for _, want := range []string{"MESH", "Jan 2  <cccccccc…> (unverified): who?", "  Alice: hi — evil [2J here second line"} {
+		if !strings.Contains(scr, want) {
+			t.Errorf("the pane should show %q:\n%s", want, scr)
+		}
+	}
+	if strings.Contains(r.out.String(), "\x1b[2J") || strings.Contains(r.out.String(), "\u202e") {
+		t.Error("a control sequence from a message reached the terminal")
+	}
+	r.click("mesh:1")
+	if len(r.copied) != 1 || r.copied[0] != strings.Repeat("b", 32) {
+		t.Errorf("clicking a message copied %q, want the sender's address", r.copied)
+	}
+}

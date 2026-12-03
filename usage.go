@@ -36,6 +36,8 @@ USAGE
   tshare room install                 one-time: install MiroTalk locally from GitHub
   tshare dash                         iOS-home-screen webui of all your shares (auto-password)
   tshare ollama                       share your local Ollama: its API + a chat page, behind a link
+  tshare rns [listen|send|put|peers]  Reticulum: text, alerts and small files over a mesh
+                                      (LoRa through rnsd, UDP on the LAN) — tshare rns help
   tshare kuma                         expose your Uptime Kuma monitor at the funnel root
   tshare kuma install                 one-time: install Uptime Kuma natively (git + npm)
   tshare --call                       the link IS a 1:1 video call (built-in WebRTC)
@@ -274,6 +276,11 @@ OUTPUT & LIFECYCLE
       --no-open           don't auto-open pages (--p2p sender tab: URL printed instead)
       --no-notify         disable desktop notifications (uploads received;
                           invalid/unauthorized access attempts with IP + URL)
+      --notify-rns <addr> also send this share's alerts (files received,
+                          downloads, invalid attempts) as Reticulum messages to
+                          this LXMF address: a phone or handheld off the grid
+      --rns-to <addr>     message the link, and the password if there is one,
+                          to this LXMF address over Reticulum
       --open              also open the link in your browser
       --quiet             print only the URL (also mutes QR auto-display)
       --json              print share metadata as JSON

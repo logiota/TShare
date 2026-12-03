@@ -1,6 +1,17 @@
 # Plan: Reticulum in tshare
 
-**Status: a plan. Nothing in it is built yet.**
+**Status: built, except an RNode on USB and routing for others (phase 5), and microReticulum's own test programs haven't been run against it yet.**
+
+What exists, in four files under `-tags norns`:
+
+| File | What's in it |
+|---|---|
+| `rns_wire.go` | the formats: crypto (Token, HKDF, identities), packets, announces, IFAC, HDLC, MsgPack, LXMF messages and stamps, Resource adverts |
+| `rns_node.go` | the stack: interfaces (UDP, TCP, rnsd's shared instance), paths and path requests, proofs, Links with requests and Resources |
+| `rns.go` | the part that reads as tshare: `tshare rns …`, the listener, LXMF delivery, alerts, send-a-link, remote control, the NomadNet page |
+| `rns_sys*.go` | one socket option, per OS |
+
+Every item under "What it does" below is built, including small files (7). How it's tested is under "How it's proven", marked with what ran.
 
 Goal: an optional module, `rns.go`, that puts tshare on a [Reticulum](https://reticulum.network) network, wire-compatible with [microReticulum](https://github.com/attermann/microReticulum), so tshare can exchange text with Reticulum devices and use the mesh for a few things it is good at. Standard library only, like the rest of tshare.
 
@@ -24,7 +35,7 @@ microReticulum is the C++ port of Reticulum for microcontrollers. Parity is meas
 
 Two things microReticulum does **not** have, so parity doesn't need them:
 
-- **Ratchets** (forward secrecy for single packets). tshare will read announces that carry one, as microReticulum does, and not use it. The cost is the same as on a microReticulum device: a stolen identity key can decrypt single-packet messages captured earlier. Links are unaffected, since each has its own keys.
+- **Ratchets** (forward secrecy for single packets). *Built differently from planned:* tshare encrypts to a peer's ratchet key when the peer announces one, because an LXMF peer can be set to refuse anything else (the interop test runs the reference that way). It doesn't rotate ratchets of its own, as microReticulum doesn't: a stolen tshare identity key could decrypt single-packet messages to it captured earlier. Links are unaffected, since each has its own keys.
 - **Channel and Buffer.**
 
 **Text.** microReticulum is a network stack; it has no messaging of its own. Text on Reticulum is LXMF, and microReticulum devices get it from firmware built on top, such as [pyxis](https://github.com/torlando-tech/pyxis) for the T-Deck. So "text comms compatible with microReticulum" means: LXMF messages that pyxis, Sideband, NomadNet and MeshChat can read and answer.
@@ -39,7 +50,7 @@ Everything Reticulum needs is in Go's standard library or small enough to write:
 | Ed25519 signatures | `crypto/ed25519` |
 | SHA-256, SHA-512, HMAC | `crypto/sha256`, `crypto/sha512`, `crypto/hmac` |
 | AES-256-CBC | `crypto/aes`, `crypto/cipher`, plus PKCS7 padding (10 lines) |
-| HKDF | `crypto/hkdf` needs Go 1.24; tshare is on 1.22, so either raise that or write it over HMAC (15 lines) |
+| HKDF | `crypto/hkdf` needs Go 1.24; tshare is on 1.22, so it's written over HMAC (15 lines) |
 | MsgPack (LXMF's encoding) | a small codec for the handful of types LXMF uses, about 200 lines |
 | bzip2 | Resources may arrive compressed: `compress/bzip2` reads it. The standard library can't write bzip2, so tshare sends Resources uncompressed, which the protocol allows. |
 
@@ -59,10 +70,10 @@ These are checked against microReticulum's source (`Type.h`, `Packet.cpp`, `Dest
 Text first, then the features that make the mesh worth having in a file-sharing tool.
 
 1. **An address.** `tshare rns` creates an identity (kept in `~/.tshare/rns/`, readable only by you), shows the address, and announces it.
-2. **Text.** `tshare rns send <address> "message"` and `tshare rns listen`. Incoming messages become desktop notifications and a pane in `tshare tui`.
+2. **Text.** `tshare rns send <address> "message"` and `tshare rns listen`. Incoming messages become desktop notifications and a pane in `tshare tui` (the last three, read from `~/.tshare/rns/messages.jsonl`).
 3. **Alerts over the mesh.** `--notify-rns <address>` sends what tshare already notifies about (a file arrived, someone opened the link, an invalid attempt, a download failed) to your handheld. Off-grid, this is the only way those alerts can reach you.
 4. **Send a link as a message.** `tshare --rns-to <address> report.pdf` starts the share and messages the link, and the password if there is one.
-5. **Remote control, off by default.** Addresses you list in `--rns-control` can text `ls`, `stop <id>` and `extend <id> 1d`, and get the answer back. It calls the same start, list, change and stop code the GUI and MCP server use, with the same exact-id rule.
+5. **Remote control, off by default.** Addresses you list in `tshare rns listen --control` (or `--rns-control`) can text `ls`, `stop <id>` and `extend <id> 1d`, and get the answer back. It calls the same start, list, change and stop code the GUI and MCP server use, with the same exact-id rule.
 6. **A page for the mesh.** A NomadNet page listing your shares by name and link, for people browsing from a Reticulum client. microReticulum ships a NomadNet example to test against.
 7. **Small files over a Link** (stretch). `tshare rns put <address> file`, received into an inbox folder, using Resources. Sized for LoRa: kilobytes, not movies.
 
@@ -72,11 +83,12 @@ Text first, then the features that make the mesh worth having in a file-sharing 
 
 - **UDP**, first. It is what microReticulum's interop tests use, and it works on any LAN.
 - **TCP client**, second: a connection to any Reticulum node (`rnsd`), which is how tshare reaches LoRa without owning a radio. Frames are HDLC-delimited.
-- **RNode over serial**, later: a LoRa radio plugged into the Mac. Needs serial-port setup through system calls, which is possible without dependencies on macOS and Linux.
+- **rnsd's shared instance**, the default when `rnsd` is running: whatever radios and nodes it has, tshare reaches. Without it, UDP port 4242 on the LAN.
+- **RNode over serial**, later (not built): a LoRa radio plugged into the Mac. Needs serial-port setup through system calls, which is possible without dependencies on macOS and Linux. Until then, `rnsd` with an RNode interface does the job.
 
 ## How it sits in the code
 
-- **One optional module**, `rns.go`, registered from `init()` like the GUI or Ollama, left out with `-tags norns`. An estimate of its size is 2,500 to 3,000 lines: twice tshare's largest file. If it passes about 1,500, the protocol itself (packets, links, resources) moves to `rns_wire.go` under the same tag, and `rns.go` stays the part that reads as tshare: commands, alerts, remote control.
+- **One optional module**, `rns.go`, registered from `init()` like the GUI or Ollama, left out with `-tags norns`. An estimate of its size was 2,500 to 3,000 lines; it came to about 4,500, so the formats went to `rns_wire.go` and the stack to `rns_node.go`, under the same tag, and `rns.go` stays the part that reads as tshare: commands, alerts, remote control.
 - **One new hook in the engine:** notifications fan out to registered sinks, so alerts can go to LXMF as well as the desktop. Everything else the module needs exists: the command registry, and share control in `main.go`.
 - **Its own state**, under `~/.tshare/rns/`: the identity, known destinations and paths.
 
@@ -92,11 +104,11 @@ Text first, then the features that make the mesh worth having in a file-sharing 
 
 This is where "complete parity" stops being a claim. It builds on the test suite tshare now has (`make check`).
 
-1. **Vectors from the reference.** A script (test tooling only, never shipped) uses the Python reference to produce identities, announces, encrypted packets, a Link handshake and LXMF messages, saved as files in `testdata/rns/`. Go unit tests must reproduce them byte for byte and decode them back.
-2. **microReticulum's own interop tests, pointed at tshare.** Its repository builds four native test programs that talk over UDP: packets both ways, a Link's whole life, a request and response, and a Resource transfer. Upstream runs them against the Python reference. `make interop` builds them with CMake and runs the same four against tshare. **Parity is done when all four pass in both directions.**
-3. **LXMF against the reference.** Messages both ways with `lxmd`, single-packet and over a Link.
-4. **End to end.** Two tshare instances in the existing e2e harness, over UDP on loopback: a message round trip, an alert delivered, a remote `stop`.
-5. **By hand, once:** a message to and from pyxis on a T-Deck, and to Sideband on a phone.
+1. **Vectors from the reference.** *Done.* `testdata/rns/gen_vectors.py` (test tooling only, never shipped) uses the Python reference (RNS 0.9.6, LXMF 0.7.1) to produce HKDF and Token outputs, identities, announces, encrypted packets (with and without a ratchet), a Link handshake, IFAC, LXMF messages and stamps, MsgPack, a Resource advert and HDLC frames, in `testdata/rns/vectors.json`. Go unit tests reproduce them byte for byte and decode them back; `make vectors` remakes the file, identically. Every parser is fuzzed.
+2. **microReticulum's own interop tests, pointed at tshare.** *Not run yet.* Its repository builds four native test programs that talk over UDP: packets both ways, a Link's whole life, a request and response, and a Resource transfer. Running them needs a clone of microReticulum and CMake; that's a download, so it waits for a yes. Until then, the same four areas are covered against the Python reference (3), which is what microReticulum itself is tested against.
+3. **Against the reference.** *Done:* `make interop`, both directions over loopback UDP. Go to Python: a packet and its proof, a Link, requests answered in a packet and as a Resource (100 KB), Resources sent both ways, identify, teardown, and LXMF opportunistic, direct and with a file to a reference router that enforces stamps and ratchets. Python to Go: the same, plus a bzip2-compressed Resource, `/whoami` after identify, and LXMF all three ways with tshare enforcing a stamp. It uses the reference's `LXMRouter`, which is what `lxmd` runs.
+4. **End to end.** *Done:* two tshare installs in the e2e harness, over UDP on loopback: a message, a file into the inbox, remote `ls` and `stop` of a real share, a share messaging its link and password, a download alert, and `rns peers` after both stop. In memory, two nodes also run the stack over a medium that drops 8% of packets.
+5. **By hand, once:** a message to and from pyxis on a T-Deck, and to Sideband on a phone. *Not done: needs the devices.*
 
 ## Order of work
 
@@ -107,13 +119,13 @@ This is where "complete parity" stops being a claim. It builds on the test suite
 | 2 | Paths and proofs; single-packet LXMF; `send` and `listen` | a message reaches `lxmd` and one comes back |
 | 3 | Links, requests; LXMF over a Link; alerts and send-a-link | microReticulum's link and request tests pass |
 | 4 | Resources; TCP interface; remote control; the mesh page | the resource test passes; all four are green |
-| 5 | RNode serial; small-file transfer; transport node | by demand |
+| 5 | RNode serial; small-file transfer; transport node | by demand: small files are built; the other two are not |
 
-Phases 0 to 2 are the first useful release: tshare can text and be texted.
+Phases 0 to 4 are built. Their "done when" column names microReticulum's tests; the reference's stand in for them until those run.
 
-## Open questions
+## Open questions, as settled
 
-- **Peers that insist on ratchets.** LXMF turns ratchets on by default but, as far as I can tell, doesn't refuse messages without them unless told to. If a common client does refuse, phase 2 has to grow ratchets, which goes beyond microReticulum. Phase 0 settles this with a test.
-- **One file or two.** You asked for a separate `.go`; the size estimate above suggests two under one tag. Your call.
-- **Which link to the radio first:** TCP to an existing node (planned second), or an RNode on USB if you have one on the desk.
-- **The ecosystem.** Reticulum's founder has stepped back and implementations differ in maturity. Pinning to microReticulum 0.5.0 and to vectors, not to "latest", keeps tshare's target fixed.
+- **Peers that insist on ratchets.** LXMF can be set to refuse messages that aren't encrypted to a ratchet, so tshare encrypts to one whenever it's announced. The interop test runs the reference with that setting on.
+- **One file or two.** Four, under one tag (the table at the top).
+- **Which link to the radio first.** `rnsd`'s shared instance, then TCP: both reach an RNode through `rnsd` today. A direct RNode on USB is still to do.
+- **The ecosystem.** Pinned to RNS 0.9.6 and LXMF 0.7.1 for the vectors and interop, and to microReticulum 0.5.0 for its tests when they run.

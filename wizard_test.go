@@ -53,7 +53,7 @@ func TestShortcutsAreTheFlags(t *testing.T) {
 			}
 		}
 	}
-	want := map[int]int{1: 14, 2: 1, 3: 53, 4: 18, 5: 3, 7: 2} // 86 of 91 in ≤4
+	want := map[int]int{1: 14, 2: 1, 3: 52, 4: 21, 5: 3, 7: 2} // 88 of 93 in ≤4
 	if !reflect.DeepEqual(hist, want) {
 		t.Errorf("keystrokes per option = %v, want %v (update docs/wizard-plan.md too)", hist, want)
 	}

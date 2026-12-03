@@ -99,6 +99,21 @@ func openBrowser(link string) {
 	}
 }
 
+// alertSinks receive every alert a share raises (rns.go sends them over
+// Reticulum). A sink must not block: it queues and returns.
+var alertSinks []func(title, body string)
+
+// alert tells the owner something happened: as a desktop notification when
+// desktop is set (and --no-notify isn't), and to every alert sink.
+func (s *share) alert(title, body string, desktop bool) {
+	if desktop && !s.cfg.NoNotify {
+		go notify(title, body)
+	}
+	for _, sink := range alertSinks {
+		sink(title, body)
+	}
+}
+
 // notify sends a desktop notification; silently a no-op when unsupported.
 func notify(title, body string) {
 	switch runtime.GOOS {

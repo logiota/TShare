@@ -25,6 +25,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -91,6 +92,12 @@ func printGlance(out io.Writer) {
 		fmt.Fprintf(out, "\n%s (%s, %s) · id %s\n", dashName(r), r.Mode, expiryText(r), r.ID)
 		for _, l := range shareLinks(r) {
 			fmt.Fprintf(out, "  %s %-9s %s\n", l.Icon, l.Label, l.URL)
+		}
+	}
+	if mesh := recentMesh(3); len(mesh) > 0 {
+		fmt.Fprintln(out, "\nmesh messages (tshare rns listen):")
+		for _, m := range mesh {
+			fmt.Fprintf(out, "  %s\n", m.line(time.Now()))
 		}
 	}
 	fmt.Fprintln(out, "\nRun `tshare tui` in a terminal for the interactive view.")
@@ -187,6 +194,7 @@ type tui struct {
 	wizard  bool
 	findWas bool // the option list's state before the finder opened it
 	shares  []stateRec
+	mesh    []meshMsg // the last messages tshare rns listen received, newest first
 	dash    dashboardCtl
 	dashOn  bool
 	dashAt  stateRec
@@ -232,6 +240,7 @@ type tui struct {
 	openFn   func(link string)
 	launchFn func(argv []string) (stateRec, error)
 	liveFn   func() []stateRec
+	meshFn   func() []meshMsg
 
 	// the last frame: what is where
 	W, H             int
@@ -245,7 +254,7 @@ func newTUI(b *builder, wizard bool) *tui {
 		color: os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb",
 		osc52: os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CONNECTION") != "",
 		out:   os.Stdout, size: termSize, copyFn: copyClipboard, openFn: openBrowser, launchFn: launchShare, liveFn: liveShares,
-		hinted: map[string]bool{}}
+		meshFn: func() []meshMsg { return recentMesh(3) }, hinted: map[string]bool{}}
 	u.useBuilder(b)
 	return u
 }
@@ -282,6 +291,83 @@ func (u *tui) reload() {
 		}
 	}
 	u.dashAt, u.dashPW, u.dashOn = u.dash.running()
+	u.mesh = u.meshFn()
+}
+
+// meshMsg is one line of ~/.tshare/rns/messages.jsonl, where tshare rns
+// listen keeps what it received. Reading the file, not the module, keeps the
+// terminal UI whole in a build without Reticulum.
+type meshMsg struct {
+	Time     string `json:"time"`
+	From     string `json:"from"`
+	Name     string `json:"name"`
+	Title    string `json:"title"`
+	Text     string `json:"text"`
+	Verified bool   `json:"verified"`
+}
+
+// recentMesh is the last n messages, newest first, from the end of the file.
+func recentMesh(n int) []meshMsg {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	f, err := os.Open(filepath.Join(home, ".tshare", "rns", "messages.jsonl"))
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	const tail = 32 << 10
+	if fi, err := f.Stat(); err == nil && fi.Size() > tail {
+		f.Seek(fi.Size()-tail, io.SeekStart) // a cut first line fails to parse and is skipped
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, tail))
+	lines := strings.Split(string(b), "\n")
+	var out []meshMsg
+	for i := len(lines) - 1; i >= 0 && len(out) < n; i-- {
+		var m meshMsg
+		if json.Unmarshal([]byte(lines[i]), &m) == nil && m.From != "" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// line is the message as one row: when, who, what — with nothing in it a
+// terminal would act on.
+func (m meshMsg) line(now time.Time) string {
+	when := ""
+	if t, err := time.Parse(time.RFC3339, m.Time); err == nil {
+		t = t.Local()
+		when = t.Format("Jan 2")
+		if y, d := t.YearDay(), now.YearDay(); y == d && t.Year() == now.Year() {
+			when = t.Format("15:04")
+		}
+	}
+	who := m.Name
+	if who == "" && len(m.From) >= 8 {
+		who = "<" + m.From[:8] + "…>"
+	}
+	if !m.Verified {
+		who += " (unverified)"
+	}
+	text := m.Text
+	if m.Title != "" {
+		text = m.Title + " — " + text
+	}
+	return when + "  " + plainLine(who+": "+text)
+}
+
+// plainLine drops control and bidi characters and folds every run of space
+// into one: text from a stranger, shown on one row.
+func plainLine(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) || r == utf8.RuneError {
+			return ' '
+		}
+		return r
+	}, s)
+	return strings.Join(strings.Fields(s), " ")
 }
 
 // ---------------------------------------------------------------------------
@@ -386,6 +472,16 @@ func (u *tui) buildBody() []row {
 	}
 	if len(u.shares) == 0 {
 		rows = append(rows, row{u.text("2", "   nothing shared yet — set a target below, then press ⏎")})
+	}
+	if len(u.mesh) > 0 {
+		rows = append(rows, row{}, spread(W,
+			[]cell{u.text("1;35", " MESH"), u.text("2", " · received by tshare rns listen")},
+			[]cell{u.text("2", "click one to copy who sent it ")}))
+		now := time.Now()
+		for i, m := range u.mesh {
+			rows = append(rows, row{u.text("", "   "), u.widget(fmt.Sprintf("mesh:%d", i), "", m.line(now), max(1, W-4),
+				"reply with: tshare rns send "+m.From+" …", func() { u.copy(m.From, "address") }, nil)})
+		}
 	}
 
 	rows = append(rows, row{}, row{u.text("1;35", " NEW SHARE")})

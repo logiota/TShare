@@ -286,6 +286,9 @@ func runShare(c *config) error {
 	if s.afterAnnounce != nil {
 		s.afterAnnounce()
 	}
+	for _, started := range shareStarted {
+		started(s)
+	}
 
 	stopReason, err = s.serve(ep.ln)
 	return err
@@ -295,6 +298,14 @@ func runShare(c *config) error {
 func prepareConfig(c *config) error {
 	if c.HTTPSPort != 443 && c.HTTPSPort != 8443 && c.HTTPSPort != 10000 {
 		return errors.New("--https-port must be 443, 8443 or 10000")
+	}
+	if c.NotifyRNS != "" || c.RNSTo != "" {
+		if rnsCheck == nil {
+			return errors.New("this build has no Reticulum module (built with -tags norns)")
+		}
+		if err := rnsCheck(c); err != nil {
+			return err
+		}
 	}
 	if c.Name != "" && !validSlug(c.Name) {
 		return errors.New("--name may contain only letters, digits, dot, dash, underscore")
@@ -383,6 +394,13 @@ func newShare(c *config) (*share, error) {
 // shareKinds lets optional modules add kinds of share. Each is offered a new
 // share before the built-in kinds and reports whether it claimed it.
 var shareKinds []func(c *config, s *share) (claimed bool, err error)
+
+// shareStarted runs in the process serving a share, once its link is out;
+// rnsCheck vets the Reticulum flags. Both come from rns.go.
+var (
+	shareStarted []func(s *share)
+	rnsCheck     func(c *config) error
+)
 
 func (s *share) resolveTarget() error {
 	c := s.cfg
@@ -1648,9 +1666,7 @@ func (s *share) watchDir() {
 			if !s.cfg.Quiet {
 				log.Printf("  ＋ new file in share: %s", n)
 			}
-			if !s.cfg.NoNotify {
-				go notify("tshare", "new file shared: "+n)
-			}
+			s.alert("tshare", "new file shared: "+n, true)
 		}
 	}
 }

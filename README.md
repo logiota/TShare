@@ -224,6 +224,29 @@ tshare ollama -p key --ollama-max-tokens 50000 -e 1d   # stops after ~50k genera
 
 Browsers' cross-site headers are stripped before Ollama sees them, so Ollama's own origin check never gets in the way, and the key is never passed on to it. `go build -tags noollama` leaves the module out.
 
+## Off-grid: messages over Reticulum (`tshare rns`)
+
+`tshare rns` puts tshare on a [Reticulum](https://reticulum.network) mesh: LoRa radios through `rnsd`, or UDP on the LAN, with no internet. It speaks LXMF, the messaging format of Sideband, NomadNet, MeshChat and pyxis, so you can text those apps and they can text you.
+
+```sh
+tshare rns                                  # your address (made on first use), announced
+tshare rns listen -b                        # receive in the background: printed, notified, logged
+tshare rns send <addr> "on my way"          # a message
+tshare rns put <addr> notes.txt             # a small file (up to 1 MB) as an attachment
+tshare --rns-to <addr> -p pw report.pdf     # share, and message the link and password
+tshare --notify-rns <addr> --allow-upload ~/drop   # its alerts (uploads, downloads, bad passwords) as messages
+tshare rns listen --control <addr>          # that address may text: ls, stop <id>, extend <id> 1d
+tshare rns listen --page --page-allow <addr>   # your shares as a NomadNet page
+```
+
+- **Where it connects.** A running `rnsd`'s shared instance by default, so tshare reaches whatever radios and nodes `rnsd` has. Without one it uses UDP port 4242 on the LAN. `--udp`, `--tcp host:port`, and `--network-name`/`--passphrase` (interface access codes) pick explicitly; the same keys can go in `~/.tshare/rns/config`.
+- **Everything a peer may ask for.** Messages travel as one encrypted packet, over a Link, or as a Resource when they're large, whichever fits. tshare pays the proof-of-work stamp a peer asks for, encrypts to a peer's announced ratchet key, and can ask for stamps itself (`--stamp-cost`, `--enforce-stamps`).
+- **Off by default, and narrow.** Remote control answers only the addresses in `--control`, only with `ls`, `stop` and `extend`, through the same exact-id checks as the GUI and MCP server. Anyone else's text is just a message. The page shows only titles and links, and with `--page-allow` only to those identities.
+- **Airtime is rationed.** `--notify-rns` sends the first alert at once, then gathers the rest for a minute into one message, and sends at most 20 an hour.
+- **What it isn't:** a way to open a share over the mesh. No browser speaks Reticulum; the links still go over Tailscale, and Reticulum carries messages about them.
+
+Received messages go to `~/.tshare/rns/messages.jsonl` and the last few appear in `tshare tui`; files land in `~/.tshare/rns/inbox`. The identity key (`~/.tshare/rns/identity`) is readable only by you and never leaves the machine. It's standard library Go like the rest, checked byte for byte against the reference implementation (see Testing). `go build -tags norns` leaves it out.
+
 ## Uptime Kuma monitor (`tshare kuma`)
 
 Expose your [Uptime Kuma](https://github.com/louislam/uptime-kuma) status monitor over the funnel with one command:
@@ -428,6 +451,7 @@ Every other file is a module that registers what it adds when it's built in. The
 | the MCP server | `-tags nomcp` | `tshare mcp` |
 | the terminal UI | `-tags notui` | `tshare tui`, `tshare --webwiz` |
 | Ollama sharing | `-tags noollama` | `tshare ollama`, `--ollama` |
+| Reticulum | `-tags norns` | `tshare rns`, `--notify-rns`, `--rns-to` |
 | cleanup | `-tags nocleanup` | `tshare cleanup` |
 | the login agent | `-tags noagent` | `tshare agent`, and `--persist` installing it for you |
 
@@ -436,16 +460,20 @@ Deleting the file works too. Every combination builds and passes its tests, and 
 ## Testing
 
 ```sh
-make test     # gofmt, go vet, unit tests with the race detector (seconds)
-make check    # all of that, then end to end and the build matrix (about 90 s)
+make test      # gofmt, go vet, unit tests with the race detector (seconds)
+make check     # all of that, then end to end and the build matrix (about two minutes)
+make interop   # Reticulum against the Python reference, both ways (pip install rns lxmf)
+make vectors   # remake the Reticulum test vectors from the reference
 ```
 
-`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, Ollama, the GUI, the MCP server, and the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard and yt-dlp, so it touches nothing on your machine (not your shares, your Funnel mounts or your login agent) and needs no network. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
+`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, Ollama, the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), and two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard and yt-dlp, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
+
+Reticulum is held to the reference implementation three ways. Unit tests reproduce vectors made by the Python reference byte for byte (keys, announces, packets, a Link handshake, interface access codes, LXMF messages and stamps), and fuzz every parser. Two tshare nodes run the whole stack against each other in memory, including a medium that drops 8% of packets. `make interop` runs tshare against the reference itself over UDP, in both directions: packets and proofs, a Link's whole life, requests, Resources (compressed too), and LXMF as a packet, over a Link and as a Resource with a file, with the reference demanding stamps and ratchets.
 
 ## Plans
 
-- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 86 of 91 options are four keys or fewer away.
-- [docs/reticulum-plan.md](docs/reticulum-plan.md): an optional module that puts tshare on a [Reticulum](https://reticulum.network) mesh, compatible with microReticulum, for text messages, alerts and remote control off-grid.
+- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 88 of 93 options are four keys or fewer away.
+- [docs/reticulum-plan.md](docs/reticulum-plan.md) (built, but for an RNode on USB and routing for others): tshare on a [Reticulum](https://reticulum.network) mesh for text messages, alerts and remote control off-grid.
 
 ## Security model
 

@@ -802,6 +802,11 @@ func srtToVTT(srt []byte) []byte {
 func (s *share) countDownload() {
 	n := s.dl.Add(1)
 	s.updateState()
+	if max := s.maxDL.Load(); max > 0 {
+		s.alert("tshare", fmt.Sprintf("downloaded: %s (%d of %d)", s.title(), n, max), false)
+	} else {
+		s.alert("tshare", fmt.Sprintf("downloaded: %s (%d)", s.title(), n), false)
+	}
 	if max := s.maxDL.Load(); max > 0 && n >= max {
 		s.trigger(fmt.Sprintf("max downloads reached (%d)", n))
 	}
@@ -810,7 +815,7 @@ func (s *share) countDownload() {
 // probeAlert notifies about invalid/unauthorized requests (with the caller's
 // IP and the attempted URL), throttled so scanners can't notification-bomb.
 func (s *share) probeAlert(who, method, path string, status int) {
-	if s.cfg.NoNotify {
+	if s.cfg.NoNotify && len(alertSinks) == 0 {
 		return
 	}
 	s.probeMu.Lock()
@@ -828,7 +833,7 @@ func (s *share) probeAlert(who, method, path string, status int) {
 	if held > 1 {
 		msg += fmt.Sprintf(" (+%d more in 10s)", held-1)
 	}
-	go notify("tshare — invalid access attempt", msg)
+	s.alert("tshare — invalid access attempt", msg, true)
 }
 
 // handleReport is the always-available abuse channel behind the ⚑ report button
@@ -858,7 +863,7 @@ func (s *share) handleReport(w *respRec, r *http.Request, who string) {
 // reportAlert notifies the owner that a viewer used the ⚑ report button,
 // throttled (like probeAlert) so the button can't be used to notification-bomb.
 func (s *share) reportAlert(who, label string) {
-	if s.cfg.NoNotify {
+	if s.cfg.NoNotify && len(alertSinks) == 0 {
 		return
 	}
 	s.reportMu.Lock()
@@ -868,7 +873,7 @@ func (s *share) reportAlert(who, label string) {
 	}
 	s.lastReport = time.Now()
 	s.reportMu.Unlock()
-	go notify("tshare — content reported ⚑", fmt.Sprintf("a viewer reported %q (from %s)", label, who))
+	s.alert("tshare — content reported ⚑", fmt.Sprintf("a viewer reported %q (from %s)", label, who), true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1119,9 +1124,9 @@ func (s *share) handleUpload(w *respRec, r *http.Request, dirRel string) {
 	if !s.cfg.Quiet {
 		log.Printf("⇡ received %d file(s) → %s: %s", len(saved), dstLabel, strings.Join(saved, ", "))
 	}
-	if len(saved) > 0 && !s.cfg.NoNotify {
-		go notify("tshare", fmt.Sprintf("received %d file(s): %s",
-			len(saved), strings.Join(saved, ", ")))
+	if len(saved) > 0 {
+		s.alert("tshare", fmt.Sprintf("received %d file(s): %s",
+			len(saved), strings.Join(saved, ", ")), true)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	resp, _ := json.Marshal(map[string]any{"ok": true, "saved": saved})
