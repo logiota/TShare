@@ -153,16 +153,22 @@ func TestE2ETUI(t *testing.T) {
 	tm.click("[✓] one download")
 	tm.waitText("[ ] one download")
 
-	// a value, by keyboard: focus the target, ↓ to the quick options, type a password
-	tm.click("[ ] password")
+	// a value, by its flag: p, type it, ⏎; the screen never shows it
+	tm.send("p")
+	tm.waitText("--password: ")
 	tm.send("pw123\r")
 	tm.waitText("--password ••••••")
 	if strings.Contains(tm.screen().all(), "pw123") {
 		t.Errorf("the password is on screen:\n%s", tm.screen().all())
 	}
+	// a long flag by the first letters of its words: -noo is --no-open, taken
+	// as soon as the letters fit only it
+	tm.send("-noo")
+	tm.waitText("[✓] --no-open")
+	tm.waitText("--no-open --no-notify")
 
-	// s shares it, in the background; the link is copied and the share listed
-	tm.send("s")
+	// ⏎ shares it, in the background; the link is copied and the share listed
+	tm.send("\r")
 	tm.waitText("[stop]")
 	var rec stateRec
 	eventually(t, "the share to be recorded", 10*time.Second, func() bool {
@@ -184,6 +190,11 @@ func TestE2ETUI(t *testing.T) {
 	eventually(t, "the download link on the clipboard", 5*time.Second, func() bool { return clipboard() == rec.URL+"?dl=1" })
 	tm.click("📄")
 	eventually(t, "the main link on the clipboard", 5*time.Second, func() bool { return clipboard() == rec.URL })
+	// or by its number: 1 is the first share's link, 1 again its next one
+	tm.send("1")
+	tm.waitText("copied the link")
+	tm.send("1")
+	eventually(t, "1 1 to copy the next link", 5*time.Second, func() bool { return clipboard() != rec.URL && clipboard() != "" })
 
 	// stop asks first; n keeps it, y stops it
 	tm.click("[stop]")
@@ -201,12 +212,12 @@ func TestE2ETUI(t *testing.T) {
 		t.Error("answering y should stop the share")
 	}
 
-	// q quits and gives the terminal back
-	tm.send("q")
+	// esc quits (nothing is half built: the share was started) and gives the terminal back
+	tm.send("\x1b")
 	select {
 	case <-tm.done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("q didn't quit")
+		t.Fatal("esc didn't quit")
 	}
 	if out := tm.output(); !strings.Contains(out, "\x1b[?1049l") || !strings.Contains(out, "\x1b[?1000l") || !strings.Contains(out, "\x1b[?25h") {
 		t.Error("quitting must leave the alternate screen, turn mouse reporting off and show the cursor again")
@@ -223,11 +234,17 @@ func TestE2EWizardAndNoTerminal(t *testing.T) {
 	tm.waitText("WEBSITES & APPS")
 	tm.send("/ollama\r")
 	tm.waitText("--ollama-max-tokens")
-	tm.send("q")
+	tm.send("?")
+	tm.waitText("the keys are the flags")
+	tm.send("x") // closes the help
+	tm.waitText("/ ollama")
+	tm.send("\x1b") // clears the filter
+	tm.waitText("--site ")
+	tm.send("\x1b")
 	select {
 	case <-tm.done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("q didn't quit the wizard")
+		t.Fatal("esc didn't quit the wizard")
 	}
 	// with no terminal, both print what they would have shown
 	if out := e.ok("--webwiz"); !strings.Contains(out, "--ollama") || !strings.Contains(out, "$ tshare") {

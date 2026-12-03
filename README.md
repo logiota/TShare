@@ -129,9 +129,9 @@ claude mcp add tshare -- /usr/local/bin/tshare mcp --allow ~/Shared
 
 `tshare tui` is tshare in the terminal, by keyboard or mouse. At the top, every running share on one line: an emoji for each address it answers on (the link itself, shown by what it shares: 📄 📁 🎬 🌐 📥 🦙…; then 🏠 the LAN address, 💾 the direct download, 🎮 a join link), **click an emoji to copy that link**, plus its expiry and open / QR / stop. Below, a new share built by ticking boxes: the target (type it, or drop a file onto the window), the options people reach for, and, expanded, every option tshare has, each explained, with the command it adds up to shown live. The dashboard and the reboot-restore agent are switches in the header.
 
-`s` shares, `/` filters the options, `?` lists the keys, `q` quits. Flags you type after it come pre-ticked (`tshare tui -p pw ~/blog`), passwords stay masked, and shares it starts run in the background, so quitting takes nothing down. Over SSH, copying goes through your terminal (OSC 52), so it lands on the machine you're sitting at. With no terminal (`tshare tui | less`) it prints the same information as text. `tshare --webwiz [path]` is the same screen with the full option list already open; point it at a folder and it starts in website mode.
+**The keys are the flags.** `p` is `-p`, `t` is `-t`; any other flag is `-` and the first letters of its words (`-pe` is `--persist`, `-cb` is `--copyparty-bin`), taken the moment the letters fit only one. Press a value's key again for its common values (`e` `e` is `--expires 1d`). ⏎ shares, `1`–`9` copy a share's links, `?` lists every key, Esc quits. A password, generated, plus a day's expiry is `p` ⏎ `e` `e` ⏎. The `$ tshare …` line is editable too: type or paste a whole command and the boxes follow. [docs/wizard-plan.md](docs/wizard-plan.md) has the design and the measurements. Flags you type after it come pre-ticked (`tshare tui -p pw ~/blog`), passwords stay masked, and shares it starts run in the background, so quitting takes nothing down. Over SSH, copying goes through your terminal (OSC 52), so it lands on the machine you're sitting at. With no terminal (`tshare tui | less`) it prints the same information as text. `tshare --webwiz [path]` is the same screen with the full option list already open; point it at a folder and it starts in website mode.
 
-The option list keeps no copy of its own: the rows come from tshare's real flag set and the explanations from `--help`, so it can't fall out of date, and a test fails if an option ever ships without an explanation. A faster keyboard design, where each option's key is its flag (`p` is `-p`, `-pe` is `--persist`), is planned in [docs/wizard-plan.md](docs/wizard-plan.md).
+The option list keeps no copy of its own: the rows come from tshare's real flag set, the explanations from `--help` and the keys from the flag names, so it can't fall out of date, and a test fails if an option ever ships without an explanation.
 
 ## Share a running server (`-s`)
 
@@ -444,7 +444,7 @@ make check    # all of that, then end to end and the build matrix (about 90 s)
 
 ## Plans
 
-- [docs/wizard-plan.md](docs/wizard-plan.md): the terminal UI's keys become the flags, so any option is one to four keys away.
+- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 86 of 91 options are four keys or fewer away.
 - [docs/reticulum-plan.md](docs/reticulum-plan.md): an optional module that puts tshare on a [Reticulum](https://reticulum.network) mesh, compatible with microReticulum, for text messages, alerts and remote control off-grid.
 
 ## Security model

@@ -12,6 +12,7 @@ package main
 // missing here, and its explanation can't drift from --help.
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -308,8 +309,22 @@ type builder struct {
 }
 
 // newBuilder prefills from a command line, so `tshare --webwiz -p pw ./blog`
-// opens with -p ticked and the target set.
+// opens with -p ticked and the target set. Anything it can't read is left out.
 func newBuilder(args []string) *builder {
+	b := emptyBuilder()
+	b.load(args, false)
+	return b
+}
+
+// parseBuilder reads a whole command, as typed into the screen's command
+// line: unlike a prefill, a mistake is an error, and website mode is on only
+// if it says `host`.
+func parseBuilder(args []string) (*builder, error) {
+	b := emptyBuilder()
+	return b, b.load(args, true)
+}
+
+func emptyBuilder() *builder {
 	b := &builder{opts: catalogOptions()}
 	seen := map[string]bool{}
 	for _, o := range b.opts {
@@ -330,33 +345,129 @@ func newBuilder(args []string) *builder {
 		}
 		return rank(b.sections[i]) < rank(b.sections[j])
 	})
+	return b
+}
 
-	fs := flag.NewFlagSet("webwiz-prefill", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	registerFlags(fs, defaultConfig())
+// load ticks what args say, with flags before or after the target, as the
+// command line takes them. exact: `host` alone decides website mode.
+func (b *builder) load(args []string, exact bool) error {
 	var clean []string
 	for _, a := range args {
 		if a != "--webwiz" && a != "-webwiz" {
 			clean = append(clean, a)
 		}
 	}
-	if fs.Parse(clean) == nil {
-		fs.Visit(func(f *flag.Flag) {
-			for _, o := range b.opts {
-				if hasName(o.names, f.Name) {
-					o.on, o.value = true, f.Value.String()
-					if o.isBool && o.value == "false" {
-						o.on = false
-					}
+	host := len(clean) > 0 && clean[0] == "host"
+	if host {
+		clean = clean[1:]
+	}
+	fs := flag.NewFlagSet("webwiz-prefill", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	registerFlags(fs, defaultConfig())
+	fs.VisitAll(func(f *flag.Flag) { // keep values as typed: -e 1w, not 168h0m0s
+		raw := &rawValue{Value: f.Value}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			f.Value = &rawBool{raw}
+		} else {
+			f.Value = raw
+		}
+	})
+	var rest []string
+	var err error
+	for {
+		if err = fs.Parse(clean); err != nil || fs.NArg() == 0 {
+			break
+		}
+		rest, clean = append(rest, fs.Arg(0)), fs.Args()[1:]
+	}
+	if err != nil && exact {
+		return fmt.Errorf("%v", strings.TrimPrefix(err.Error(), "flag provided but not defined: "))
+	}
+	fs.Visit(func(f *flag.Flag) {
+		for _, o := range b.opts {
+			if hasName(o.names, f.Name) {
+				o.on, o.value = true, f.Value.String()
+				if r, ok := f.Value.(*rawValue); ok && r.set {
+					o.value = r.raw
+				} else if r, ok := f.Value.(*rawBool); ok && r.set {
+					o.value = r.raw
+				}
+				if o.isBool && o.value == "false" {
+					o.on = false
 				}
 			}
-		})
-		if rest := fs.Args(); len(rest) > 0 {
-			b.target = rest[0]
+		}
+	})
+	if len(rest) > 1 && exact {
+		return fmt.Errorf("one target at a time here (got %s)", strings.Join(rest, ", "))
+	}
+	target := ""
+	if len(rest) > 0 {
+		target = rest[0]
+	}
+	b.setTarget(target)
+	if exact || host {
+		b.host = host && b.isDirTarget()
+	}
+	return nil
+}
+
+// rawValue remembers what was typed for a flag, as well as setting it.
+type rawValue struct {
+	flag.Value
+	raw string
+	set bool
+}
+
+func (v *rawValue) Set(s string) error { v.raw, v.set = s, true; return v.Value.Set(s) }
+
+type rawBool struct{ *rawValue }
+
+func (v *rawBool) IsBoolFlag() bool { return true }
+
+// shellWords splits a command line the way a shell would for the simple
+// cases: spaces between words, quotes and backslashes keep them together.
+func shellWords(line string) ([]string, error) {
+	var words []string
+	var cur strings.Builder
+	in, quote, esc := false, byte(0), false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case esc:
+			cur.WriteByte(c)
+			esc, in = false, true
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			} else if c == '\\' && quote == '"' && i+1 < len(line) {
+				i++
+				cur.WriteByte(line[i])
+			} else {
+				cur.WriteByte(c)
+			}
+		case c == '\\':
+			esc = true
+		case c == '\'' || c == '"':
+			quote, in = c, true
+		case c == ' ' || c == '\t' || c == '\n':
+			if in {
+				words = append(words, cur.String())
+				cur.Reset()
+				in = false
+			}
+		default:
+			cur.WriteByte(c)
+			in = true
 		}
 	}
-	b.setTarget(b.target)
-	return b
+	if quote != 0 {
+		return nil, errors.New("a quote isn't closed")
+	}
+	if in {
+		words = append(words, cur.String())
+	}
+	return words, nil
 }
 
 // setTarget re-detects what the target is; a folder defaults to website mode.
@@ -612,4 +723,177 @@ func (d *dashboardCtl) set(on bool) error {
 	d.pw[rec.ID] = pw
 	d.mu.Unlock()
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// shortcuts: the key for an option is its flag
+//
+// A one-letter flag is that key (p is -p). Every other option is "-" and a
+// few letters of its name: pieces that each start one of the name's words, in
+// order, the first starting the first word (later words may be skipped). So
+// --persist is -pe, --copyparty-bin is -cb, --ollama-max-tokens is -ot. The
+// finder takes an option the moment the letters fit only one.
+
+// abbreviates reports whether typed abbreviates a long flag name. A "-" in
+// typed ends a piece: the next letters must start a later word.
+func abbreviates(typed, name string) bool {
+	typed = strings.ToLower(strings.TrimLeft(typed, "-"))
+	if typed == "" {
+		return true
+	}
+	words := strings.Split(strings.ToLower(name), "-")
+	var try func(t string, from int, first bool) bool
+	try = func(t string, from int, first bool) bool {
+		t = strings.TrimLeft(t, "-")
+		if t == "" {
+			return true
+		}
+		last := len(words) - 1
+		if first {
+			last = 0
+		}
+		for j := from; j <= last; j++ {
+			w := words[j]
+			for k := 1; k <= len(t) && k <= len(w) && t[k-1] == w[k-1]; k++ {
+				if try(t[k:], j+1, false) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return try(typed, 0, true)
+}
+
+// longNames are the names abbreviations are made from.
+func (o *option) longNames() []string {
+	var out []string
+	for _, n := range o.names {
+		if len(n) > 1 {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// shortFlag is the option's one-letter flag, if it has one.
+func (o *option) shortFlag() string {
+	for _, n := range o.names {
+		if len(n) == 1 {
+			return n
+		}
+	}
+	return ""
+}
+
+// exactly reports whether typed is one of the option's names, dashes aside:
+// a one-letter flag as typed, a long name in any case.
+func (o *option) exactly(typed string) bool {
+	typed = strings.TrimLeft(typed, "-")
+	if l := o.shortFlag(); l != "" && typed == l {
+		return true
+	}
+	t := strings.ReplaceAll(strings.ToLower(typed), "-", "")
+	for _, n := range o.longNames() {
+		if strings.ReplaceAll(n, "-", "") == t {
+			return true
+		}
+	}
+	return false
+}
+
+// finder lists the options typed letters could mean, best first: an exact
+// name (so -i is -i, as on the command line), then the shortest names.
+func finder(opts []*option, typed string) []*option {
+	var out []*option
+	for _, o := range opts {
+		if o.exactly(typed) {
+			out = append(out, o)
+			continue
+		}
+		for _, n := range o.longNames() {
+			if abbreviates(typed, n) {
+				out = append(out, o)
+				break
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		ei, ej := out[i].exactly(typed), out[j].exactly(typed)
+		if ei != ej {
+			return ei
+		}
+		return len(out[i].primary) < len(out[j].primary)
+	})
+	return out
+}
+
+// shortcut is what to type for an option: its letter; or "-" and the fewest
+// letters that fit only it ("-pe"); or, when fewer keys that way, letters
+// that put it first in the list, and ⏎ ("-la⏎" for --lan).
+type shortcut struct {
+	keys string
+	cost int // keystrokes, including the "-" and any ⏎
+}
+
+func shortcuts(opts []*option) map[*option]shortcut {
+	out := map[*option]shortcut{}
+	for _, o := range opts {
+		if l := o.shortFlag(); l != "" {
+			out[o] = shortcut{l, 1}
+			continue
+		}
+		var best shortcut
+		for _, n := range o.longNames() {
+			if s := cheapest(opts, o, n); s.keys != "" && (best.keys == "" || s.cost < best.cost) {
+				best = s
+			}
+		}
+		out[o] = best
+	}
+	return out
+}
+
+// cheapest is the fewest keys that take o by abbreviating name: letters it
+// alone fits, or letters that rank it first plus ⏎.
+func cheapest(opts []*option, o *option, name string) shortcut {
+	words := strings.Split(name, "-")
+	letters := len(strings.ReplaceAll(name, "-", ""))
+	var best shortcut
+	for size := 1; size <= letters && (best.keys == "" || size+1 <= best.cost); size++ { // a tie goes to no ⏎
+		for _, cand := range abbrevsOfSize(words, size) {
+			m := finder(opts, cand)
+			switch {
+			case len(m) == 1 && m[0] == o:
+				return shortcut{"-" + cand, 1 + size}
+			case len(m) > 1 && m[0] == o && best.keys == "":
+				best = shortcut{"-" + cand + "⏎", 2 + size}
+			}
+		}
+	}
+	return best
+}
+
+// abbrevsOfSize lists the abbreviations of a name with exactly n letters, the
+// ones taking more of the first word first.
+func abbrevsOfSize(words []string, n int) []string {
+	var out []string
+	var walk func(prefix string, from, left int, first bool)
+	walk = func(prefix string, from, left int, first bool) {
+		if left == 0 {
+			out = append(out, prefix)
+			return
+		}
+		last := len(words) - 1
+		if first {
+			last = 0
+		}
+		for j := from; j <= last; j++ {
+			for k := min(left, len(words[j])); k >= 1; k-- {
+				walk(prefix+words[j][:k], j+1, left-k, false)
+			}
+		}
+	}
+	walk("", 0, n, true)
+	return out
 }

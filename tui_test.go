@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -118,11 +119,12 @@ func (s *screen) all() string {
 
 type rig struct {
 	*tui
-	t      *testing.T
-	out    bytes.Buffer
-	copied []string
-	opened []string
-	h, w   int
+	t        *testing.T
+	out      bytes.Buffer
+	copied   []string
+	opened   []string
+	launched [][]string
+	h, w     int
 }
 
 var testShares = []stateRec{
@@ -144,8 +146,25 @@ func newRig(t *testing.T, h, w int, args ...string) *rig {
 	r.tui.size = func() (int, int) { return r.h, r.w }
 	r.tui.copyFn = func(s string) bool { r.copied = append(r.copied, s); return true }
 	r.tui.openFn = func(s string) { r.opened = append(r.opened, s) }
-	r.tui.shares = append([]stateRec(nil), testShares...)
+	r.tui.launchFn = func(argv []string) (stateRec, error) {
+		r.launched = append(r.launched, argv)
+		return stateRec{ID: "newone", Mode: "file", Title: "new", URL: "https://h.ts.net/new/"}, nil
+	}
+	r.tui.liveFn = func() []stateRec { return append([]stateRec(nil), testShares...) }
+	r.tui.shares = r.tui.liveFn()
 	return r
+}
+
+// started is the share ⏎ launched, once its background start has reported back.
+func (r *rig) started() []string {
+	r.t.Helper()
+	select {
+	case done := <-r.post:
+		done()
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("no share was started")
+	}
+	return r.launched[len(r.launched)-1]
 }
 
 // frame renders and returns the screen as a terminal would show it.
@@ -322,19 +341,27 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 	if !strings.Contains(scr.all(), "--password ••••••") {
 		t.Errorf("the command preview should mask the password:\n%s", scr.all())
 	}
-	// expiry steps through presets with space, and takes any value with ⏎
-	r.focus = "q:expires"
-	r.keys(" ", " ")
+	// expiry is chips: one click picks one, a second clears it; space on its
+	// label types any other value
+	r.frame()
+	r.click("q:expires=1d")
 	if o := r.opt("expires"); !o.on || o.value != "1d" {
-		t.Errorf("two steps of expiry = %q, want 1d", o.value)
+		t.Errorf("the 1d chip gave expiry %q", o.value)
 	}
-	r.keys("\r", "\x15", "9", "0", "m", "\r")
+	r.click("q:expires=1d")
+	if r.opt("expires").on {
+		t.Error("clicking the chosen chip again should clear it")
+	}
+	r.focus = "q:expires"
+	r.keys(" ", "\x15", "9", "0", "m", "\r")
 	if o := r.opt("expires"); o.value != "90m" {
 		t.Errorf("typed expiry = %q, want 90m", o.value)
 	}
-	// ⏎ re-opens a set value for editing; esc cancels without changing it
-	r.focus = "q:password"
-	r.keys("\r", "x", "\x1b")
+	if r.frame(); r.index("q:expires=90m") < 0 {
+		t.Error("a value of your own should show as a chip too")
+	}
+	// the flag's key re-opens a set value; esc cancels without changing it
+	r.keys("p", "x", "\x1b")
 	if o := r.opt("password"); o.value != "hunter2" || !o.on || r.mode != "" {
 		t.Errorf("esc should cancel the edit: value=%q on=%v mode=%q", o.value, o.on, r.mode)
 	}
@@ -344,10 +371,9 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 		t.Error("clicking a ticked value should untick it")
 	}
 	// a value longer than the window shows its end, where the cursor is
-	r.focus = "q:password"
 	r.opt("expires").on = false
 	r.focus = "target"
-	r.key("\r")
+	r.key(" ")
 	r.keys(splitKeys(strings.Repeat("a", 200) + "/the-end")...)
 	scr = r.frame()
 	if !strings.Contains(scr.all(), "/the-end") {
@@ -400,7 +426,7 @@ func TestTUIKeyboardReachesEverything(t *testing.T) {
 	}
 	var target placed
 	for _, w := range r.widgets {
-		if w.region == 1 && strings.HasPrefix(w.id, "o:") && w.line == r.scroll+3 {
+		if w.region == 1 && strings.HasPrefix(w.id, "o:") && w.line >= r.scroll+3 && target.id == "" {
 			target = w
 		}
 	}
@@ -475,10 +501,10 @@ func TestTUIStopAsksFirst(t *testing.T) {
 	if r.mode != "" || r.busy != "" || r.status != "cancelled" {
 		t.Errorf("n should cancel: mode=%q busy=%q status=%q", r.mode, r.busy, r.status)
 	}
-	// with no target, Share explains instead of starting anything
-	r.key("s")
-	if r.busy != "" || !strings.Contains(r.status, "target") || r.focus != "target" {
-		t.Errorf("share with no target: busy=%q status=%q focus=%q", r.busy, r.status, r.focus)
+	// with no target, ⏎ asks for one instead of starting anything
+	r.key("\r")
+	if r.busy != "" || len(r.launched) != 0 || r.mode != "edit" || r.editID != "target" {
+		t.Errorf("share with no target: busy=%q mode=%q editing %q", r.busy, r.mode, r.editID)
 	}
 }
 
@@ -491,7 +517,7 @@ func TestTUISurvivesAnyWindowSize(t *testing.T) {
 		for w := 1; w <= 170; w += 7 {
 			r.h, r.w = h, w
 			scr := r.frame()
-			r.keys("\x1b[B", "\t", " ", "\r")
+			r.keys("\x1b[B", "\t", "-", "o", "\x1b", "p") // the finder, then a field
 			r.keys(splitKeys("a long value typed mid-resize, well past any narrow window's edge")...)
 			r.frame()
 			if w < tuiMinW || h < tuiMinH {
