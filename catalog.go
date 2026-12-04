@@ -189,7 +189,7 @@ func catalogOptions() []*option {
 	// fresh flag.Value each, so pointers alone miss them).
 	var flags []*flag.Flag
 	fs.VisitAll(func(f *flag.Flag) {
-		if !strings.HasPrefix(f.Name, "__") && !wizardFlag(f.Name) {
+		if !strings.HasPrefix(f.Name, "__") && !wizardFlag(f.Name) && legacyFlags[f.Name] == "" {
 			flags = append(flags, f)
 		}
 	})
@@ -570,7 +570,7 @@ func (b *builder) set(name string, v any) error {
 
 // noTargetFlags are the shares that take no path: an inbox, the hub, a room or
 // call, and the services tshare fronts. Every front end reads this one list.
-var noTargetFlags = []string{"upload", "blackhole", "hub", "room", "call", "kuma", "dashboard", "ollama"}
+var noTargetFlags = []string{"upload", "blackhole", "hub", "room", "call", "kuma", "dashboard", "ollama", "k-trust"}
 
 // needsNoTarget: the options ticked so far make a share that needs no path.
 func (b *builder) needsNoTarget() bool {
@@ -651,6 +651,12 @@ type shareLink struct {
 // and for a file its forced-download form.
 func shareLinks(r stateRec) []shareLink {
 	links := []shareLink{{shareIcon(r), "link", r.URL}}
+	if r.Trust != "" {
+		links = append(links, shareLink{"🔑", "trust link (it makes a device trusted)", r.Trust})
+	}
+	if r.Mesh != "" {
+		links = append(links, shareLink{"📡", "mesh address (whoever sends it the code " + r.MeshCode + " is trusted)", r.Mesh})
+	}
 	if r.GameJoin != "" {
 		links = append(links, shareLink{"🎮", "join", r.GameJoin})
 	}
@@ -841,9 +847,14 @@ type shortcut struct {
 
 func shortcuts(opts []*option) map[*option]shortcut {
 	out := map[*option]shortcut{}
+	groups := groupShortcuts(opts)
 	for _, o := range opts {
 		if l := o.shortFlag(); l != "" {
 			out[o] = shortcut{l, 1}
+			continue
+		}
+		if s, ok := groups[o]; ok {
+			out[o] = s
 			continue
 		}
 		var best shortcut
@@ -853,6 +864,60 @@ func shortcuts(opts []*option) map[*option]shortcut {
 			}
 		}
 		out[o] = best
+	}
+	return out
+}
+
+// groupOf splits a flag named for a kind of trust (trust.go): --k-trust is
+// kind k, the rest "trust".
+func groupOf(o *option) (letter, rest string) {
+	l, rest, ok := strings.Cut(o.primary, "-")
+	if !ok || len(l) != 1 {
+		return "", ""
+	}
+	return l, strings.ReplaceAll(rest, "-", "")
+}
+
+// groupShortcuts gives those flags their kind's letter as a key of its own,
+// then the first letters of the rest that fit only one: k t is --k-trust. A
+// letter that is already a flag (s is -s) stays that flag, and its kind's
+// flags are found like any other (-sn).
+func groupShortcuts(opts []*option) map[*option]shortcut {
+	short, groups := map[string]bool{}, map[string][]*option{}
+	for _, o := range opts {
+		if l := o.shortFlag(); l != "" {
+			short[l] = true
+		}
+		if g, _ := groupOf(o); g != "" {
+			groups[g] = append(groups[g], o)
+		}
+	}
+	out := map[*option]shortcut{}
+	for g, members := range groups {
+		if short[g] {
+			continue
+		}
+		for _, o := range members {
+			_, rest := groupOf(o)
+			for n := 1; n <= len(rest); n++ {
+				if len(groupMatches(members, rest[:n])) == 1 {
+					out[o] = shortcut{g + rest[:n], 1 + n}
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+// groupMatches is the members of a kind whose name, after the letter, starts
+// with what was typed.
+func groupMatches(members []*option, typed string) []*option {
+	var out []*option
+	for _, o := range members {
+		if _, rest := groupOf(o); strings.HasPrefix(rest, typed) {
+			out = append(out, o)
+		}
 	}
 	return out
 }

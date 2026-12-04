@@ -36,8 +36,12 @@ USAGE
   tshare room install                 one-time: install MiroTalk locally from GitHub
   tshare dash                         iOS-home-screen webui of all your shares (auto-password)
   tshare ollama                       share your local Ollama: its API + a chat page, behind a link
-  tshare rns [listen|send|put|peers]  Reticulum: text, alerts and small files over a mesh
-                                      (LoRa through rnsd, UDP on the LAN) — tshare rns help
+  tshare r [listen|send|put|peers]    Reticulum: text, alerts and small files over a mesh
+                                      (LoRa through rnsd, UDP on the LAN) — tshare r help
+  tshare r trust                      swap mesh addresses in person, by QR code: whoever
+                                      sends the code back is trusted from then on
+  tshare k trust [limit]              a link (and QR code) that makes a device trusted, by a
+                                      passkey — for --k-lock shares. tshare k help
   tshare kuma                         expose your Uptime Kuma monitor at the funnel root
   tshare kuma install                 one-time: install Uptime Kuma natively (git + npm)
   tshare --call                       the link IS a 1:1 video call (built-in WebRTC)
@@ -98,8 +102,34 @@ SECURITY FLAGS
       --legal             show a minimal copyright + removal-request line in the
                           banner (opt-in; US law mandates no banner for a personal
                           self-hosted share — this is a courtesy notice, not legal advice)
-      --token-len <n>     secret token length, default 16 (~95 bits)
-      --name <slug>       vanity path instead of random token (weaker secrecy!)
+
+TRUST
+  Who gets in. Three kinds, a letter each: s the secret link, r a Reticulum
+  address, k a passkey. --r-trust and --k-trust make someone trusted in person,
+  by a QR code, and take the same limit: 1x, 10m, "1d,5x" (uses, a time, both).
+      --s-name <slug>     a name for the secret path instead of a random token
+                          (weaker secrecy!)
+      --s-len <n>         secret token length, default 16 (~95 bits)
+      --r-send <who>      message the link, and the password if there is one,
+                          over Reticulum to an address or a trusted name
+      --r-notify <who>    also send this share's alerts (files received,
+                          downloads, wrong passwords) there. The first goes at
+                          once, the rest a minute apart: a radio link is slow.
+      --r-trust <limit>   swap Reticulum addresses in person: yours as a QR code
+                          with a six-digit code; whoever sends the code back is
+                          trusted from then on, and gets this share's link.
+                          Alone it is: tshare r trust
+      --k-lock            only devices with a trusted passkey get in: visitors
+                          sign in with it, then use the share as usual. Goes in
+                          front of anything — a file, a site, an app (Jellyfin
+                          with -s, a MiroTalk --room). Needs the https link.
+      --k-only <names>    lock it, to these trusted names only (alice,bob)
+      --k-trust <limit>   lock it, and print a trust link (and its QR code):
+                          whoever opens that makes a passkey on their device,
+                          and it is trusted from then on, on every locked share
+                          here. Alone it is: tshare k trust
+      --k-name <name>     what a passkey made through that link is called
+                          (otherwise they type a name)
 
 MODES
   -t, --tailnet           tailnet-only (tailscale serve) instead of public funnel
@@ -235,7 +265,7 @@ ONE-STOP HOSTING (launch a local server and expose it over the funnel)
                             tshare run -- npm start
                             tshare run --port 8000 -- python3 -m http.server 8000
                           share flags may also follow the command:
-                            tshare run -- node app.js --tmux --name demo
+                            tshare run -- node app.js --tmux --s-name demo
   tshare host [dir]       detect the stack in a folder (package.json→node,
                           compose.yml→docker, app.py/manage.py→python, index.php→php,
                           index.html→static) and host it. Missing runtime? it
@@ -276,11 +306,6 @@ OUTPUT & LIFECYCLE
       --no-open           don't auto-open pages (--p2p sender tab: URL printed instead)
       --no-notify         disable desktop notifications (uploads received;
                           invalid/unauthorized access attempts with IP + URL)
-      --notify-rns <addr> also send this share's alerts (files received,
-                          downloads, invalid attempts) as Reticulum messages to
-                          this LXMF address: a phone or handheld off the grid
-      --rns-to <addr>     message the link, and the password if there is one,
-                          to this LXMF address over Reticulum
       --open              also open the link in your browser
       --quiet             print only the URL (also mutes QR auto-display)
       --json              print share metadata as JSON

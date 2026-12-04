@@ -427,7 +427,7 @@ func (m *mcpServer) argv(a mcpCreate) ([]string, error) {
 	}{
 		{"root", a.Root}, {"persist", a.Persist}, {"tailnet", a.TailnetOnly || m.tailnetOnly},
 		{"local", a.Local}, {"upload", a.UploadInbox}, {"allow-upload", a.AllowUpload}, {"once", a.Once},
-		{"password", a.Password}, {"expires", expires}, {"name", a.Name},
+		{"password", a.Password}, {"expires", expires}, {"s-name", a.Name},
 	}
 	for _, s := range set {
 		if err := b.set(s.name, s.v); err != nil {

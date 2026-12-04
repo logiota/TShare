@@ -493,7 +493,7 @@ func setupRun(c *config, s *share) error {
 	if dir == "" {
 		dir, _ = os.Getwd()
 	}
-	// --name is an explicit label and must win over the auto-derived name
+	// --s-name is an explicit label and must win over the auto-derived name
 	// (host-<dirname> from `tshare host`, or run-<id>).
 	name := c.Name
 	if name == "" {
@@ -553,7 +553,7 @@ func funnelUnavailable(out string) bool {
 // rest are the command (so `tshare run --port 3000 node app.js` works too).
 // Share flags may also be placed AFTER the command: a trailing run of tshare
 // flags is lifted back onto the share, so `tshare run -- node app.js --tmux
-// --name demo` behaves the same as the flags-before form.
+// --s-name demo` behaves the same as the flags-before form.
 func splitRunArgs(args []string) (flags, cmd []string) {
 	for i, a := range args {
 		if a == "--" {
@@ -588,7 +588,7 @@ func splitRunArgs(args []string) (flags, cmd []string) {
 }
 
 // trailingShareFlags detects a trailing run of tshare flags on a run command
-// (e.g. "-- node app.js --tmux --name demo") and returns them. Nothing is
+// (e.g. "-- node app.js --tmux --s-name demo") and returns them. Nothing is
 // lifted unless the run includes a flag that is unmistakably tshare's (tmux,
 // -b, --persist, …), so an app's own trailing options are left alone.
 func trailingShareFlags(cmd []string) []string {

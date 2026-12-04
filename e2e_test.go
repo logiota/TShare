@@ -1043,7 +1043,7 @@ func TestBuildMatrix(t *testing.T) {
 			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
 	}
-	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns"}
+	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns", "nokeys"}
 	for _, tags := range append(modules, strings.Join(modules, " ")) {
 		t.Run("without "+strings.ReplaceAll(tags, "no", ""), func(t *testing.T) {
 			t.Parallel()

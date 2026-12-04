@@ -10,7 +10,7 @@ Goal: build any share from `tshare tui` in as few keystrokes or clicks as the te
 
 ## What was wrong before
 
-`tshare tui` (and `tshare -w`, which opens it with the option list expanded; `w` does the same inside it) lists all 93 options it offers and builds the command live. Two things cost keystrokes:
+`tshare tui` (and `tshare -w`, which opens it with the option list expanded; `w` does the same inside it) lists all 98 options it offers and builds the command live. Two things cost keystrokes:
 
 - **Options are reached by moving.** To tick `--persist` by keyboard you arrow to it or filter for it. Ticking the fifth option in a section is five keys of travel.
 - **The hotkeys fight the flags.** Today `s` shares, `p` prints, `c` copies, `e` edits the target, `a` and `d` toggle the agent and dashboard, `q` quits, and `x` resets every option without asking. On the command line those same letters mean `--server`, `--password`, `--copy`, `--expires`, `--yt-audio`, `--qr`. Nothing transfers, and two single keys (`x`, `q`) throw work away.
@@ -35,20 +35,33 @@ A switch flips. A flag with a value puts the cursor in it.
 
 Press `-` and type letters of the flag's name. Letters match the start of the name's words, so `--copyparty-bin` is `-cb` and `--ollama-max-tokens` is `-ot`. The flag is taken **the moment the letters fit only one**, with no ⏎; ⏎ takes the one at the top of the list (an exact name first, then the shortest). A one-letter flag typed here means what it does on the command line: `-i` is `--blackhole`, not `--inline`. The list narrows as you type and shows each flag's explanation, so nothing needs memorising.
 
-Measured against the 93 options on the screen:
+Measured against the 98 options on the screen:
 
 | Keys, including the `-` | Options |
 |---|---|
 | 1 (the one-letter flags) | 14 |
-| 2–3 | 53 |
-| 4 | 21 |
+| 2–3 | 59 |
+| 4 | 20 |
 | 5 or more | 5 |
 
-That's an average of 3.1 keys and 88 of 93 options in four keys or fewer. The slow ones are flags whose whole name begins another flag's (`--root`/`--room`, `--copyparty`, `--no-copyparty`). Six of the four-key ones end in ⏎ (`-la⏎` for `--lan`, `-ol⏎` for `--ollama`): the letters put them at the top of the list. Each row on screen shows its keys, `?` lists them all, and `tshare -w | cat` prints them beside each option.
+That's an average of 3.0 keys and 93 of 98 options in four keys or fewer. The slow ones are flags whose whole name begins another flag's (`--root`/`--room`, `--copyparty`, `--no-copyparty`). Six of the four-key ones end in ⏎ (`-la⏎` for `--lan`, `-ol⏎` for `--ollama`): the letters put them at the top of the list. Each row on screen shows its keys, `?` lists them all, and `tshare -w | cat` prints them beside each option.
 
-A new flag can make older ones slower, and the test pins these numbers so that's a decision. The Reticulum flags were one: `--notify-rns` shares `-nr` with `--no-repl` and `--rns-to` shares `-rn` with `--room-name`, so those two went from three keys to four (`-nre`, `-rna`) rather than give the new flags less readable names.
+A new flag can make older ones slower, and the test pins these numbers so that's a decision. The first Reticulum flags were one: `--notify-rns` shared `-nr` with `--no-repl` and `--rns-to` shared `-rn` with `--room-name`, and each pushed an older flag from three keys to four. They are now `--r-notify` and `--r-send`, with keys of their own (below), and `--no-repl` is back to `-nr`.
 
-This is close to the floor. One keystroke can address about 60 keys' worth of choices and there are 93 options, so some must take two; names have to stay recognisable, so codes like `-7` are out.
+### 2a. `r` and `k` are kinds, and start their flags
+
+Three things can let someone into a share, and each has a letter that its flags start with: `s` the secret link (`--s-name`, `--s-len`), `r` a Reticulum address (`--r-send`, `--r-notify`, `--r-trust`), `k` a passkey (`--k-lock`, `--k-only`, `--k-trust`, `--k-name`). Neither `-r` nor `-k` is a flag, so those two letters are free: press `r` or `k` and the kind's flags are listed, each with its next letter, the first letter of the rest of its name.
+
+| Keys | Flag | Keys | Flag |
+|---|---|---|---|
+| `k` `t` | `--k-trust` | `r` `t` | `--r-trust` |
+| `k` `l` | `--k-lock` | `r` `s` | `--r-send` |
+| `k` `o` | `--k-only` | `r` `n` | `--r-notify` |
+| `k` `n` | `--k-name` | | |
+
+Two keys, no `-`, and the same second letter means the same thing in both kinds (`t` is trust). `s` is already `--server`, so the secret link's two flags stay with the finder: `-sn`, `-sl`. The price was `j` and `k` as cursor keys; arrows and Tab move.
+
+This is close to the floor. One keystroke can address about 60 keys' worth of choices and there are 98 options, so some must take two; names have to stay recognisable, so codes like `-7` are out.
 
 ### 3. Values without typing them
 
@@ -63,6 +76,7 @@ This is close to the floor. One keystroke can address about 60 keys' worth of ch
 | ⏎ | Share (start it in the background) |
 | `1`–`9` | Copy the link of share 1–9. Press again for its next link (LAN, download, join). |
 | Tab, arrows, Space | Move, and tick or press what's focused |
+| `w` | Show or fold the full option list (`tshare -w` starts with it open) |
 | `/` | Filter the option list |
 | `?` | Help |
 | Esc | Leave a field, clear the filter, then quit. Asks first if a share is half built. Ctrl-C quits at once. |
@@ -91,8 +105,8 @@ After the target is set, counting every key:
 
 ## How it's built
 
-1. **Shortcuts in the catalogue** (`catalog.go`: `abbreviates`, `finder`, `shortcuts`). Computed from the real flag set like everything else there, so a new flag gets keys with no list to update.
-2. **Key dispatch** (`tui.go`: `key`, `pressFlag`, `findKey`). Letters go to flags, actions to the keys in section 4, `-` to the finder.
+1. **Shortcuts in the catalogue** (`catalog.go`: `abbreviates`, `finder`, `shortcuts`, and `groupShortcuts` for `r` and `k`). Computed from the real flag set like everything else there, so a new flag gets keys with no list to update.
+2. **Key dispatch** (`tui.go`: `key`, `pressFlag`, `findKey`, `groupKey`). Letters go to flags, actions to the keys in section 4, `-` to the finder.
 3. **Presets and generated passwords** (`optPresets`, `stepPreset`, `genPassword`).
 4. **Editable command line** (`applyCommand`, with `parseBuilder` and `shellWords`): the same parser that prefills from launch arguments, strict here, so a typo is reported rather than dropped. Values are kept as typed (`-e 1w`, not `168h0m0s`).
 5. **Docs and the on-screen legend.** The keys row shows the flags; `?` lists every shortcut.
@@ -101,7 +115,7 @@ After the target is set, counting every key:
 
 ## What changes for someone used to the old keys
 
-`s` (share) is now ⏎, and `q` (quit) is Esc. The first press of `s` or `q` in a session says so ("s is --server here, as on the command line; it used to share") and does nothing else; the second takes the flag. `e` (type the target) is now `--expires`: press space on the target, or ⏎ with no target. `r` (run here) is `!`. `c` and `x` are gone: [copy cmd] copies, and editing the command line to just `tshare` resets everything.
+`s` (share) is now ⏎, and `q` (quit) is Esc. The first press of `s` or `q` in a session says so ("s is --server here, as on the command line; it used to share") and does nothing else; the second takes the flag. `e` (type the target) is now `--expires`: press space on the target, or ⏎ with no target. `r` (run here) is `!`, and `r` now starts the Reticulum flags. `j` and `k` no longer move the cursor: `k` starts the passkey flags. `c` and `x` are gone: [copy cmd] copies, and editing the command line to just `tshare` resets everything.
 
 ## Not in this plan
 

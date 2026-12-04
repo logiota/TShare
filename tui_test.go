@@ -470,7 +470,7 @@ func TestTUIFilterNarrowsTheOptions(t *testing.T) {
 // w is -w: the key that shows every option is the flag that opens with them.
 func TestTUIWShowsEveryOption(t *testing.T) {
 	r := newRig(t, 30, 100)
-	if !strings.Contains(r.frame().all(), "all 93 options w") {
+	if !strings.Contains(r.frame().all(), "all 98 options w") {
 		t.Error("the option list should show its key")
 	}
 	r.key("w")

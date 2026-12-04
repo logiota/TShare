@@ -124,6 +124,10 @@ type stateRec struct {
 	LAN       string    `json:"lan_url,omitempty"`    // the same share reached directly on the local network
 	GameJoin  string    `json:"game_join,omitempty"`  // --gamelink: the JOIN link (child's live session id)
 	GameHost  string    `json:"game_host,omitempty"`  // --gamelink: the auto-host (#gnhost) link
+	Locked    bool      `json:"locked,omitempty"`     // --k-lock: only trusted passkeys get in
+	Trust     string    `json:"trust,omitempty"`      // --k-trust: the link that enrolls a passkey, while it's good
+	Mesh      string    `json:"mesh,omitempty"`       // --r-trust: this machine's Reticulum address (lxma://…), while it's on offer
+	MeshCode  string    `json:"mesh_code,omitempty"`  // and the code whoever sends back is trusted by
 }
 
 // procRec is how a managed server is recorded in the share state so another

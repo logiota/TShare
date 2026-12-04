@@ -222,6 +222,7 @@ type tui struct {
 
 	keyOf    map[*option]shortcut // what to type for each option (catalog.go)
 	armed    string               // an option whose preset was just stepped: digits now type a value
+	group    string               // a kind's letter and what was typed after it: "k", then "kt" is --k-trust
 	lastCopy struct {             // the link a digit copied last, so pressing it again moves on
 		id string
 		i  int
@@ -424,6 +425,8 @@ var optPresets = map[string][]string{
 	"max":               {"1", "3", "10"},
 	"max-rate":          {"1M", "5M", "20M"},
 	"ollama-max-tokens": {"10000", "50000", "200000"},
+	"r-trust":           {"1x", "10m"},
+	"k-trust":           {"1x", "10m", "1d"},
 }
 
 func (u *tui) shown(o *option) string {
@@ -986,6 +989,11 @@ func (u *tui) key(k string) {
 			u.findKey(k)
 		}
 		return
+	case "group":
+		if !isMouse {
+			u.groupKey(k)
+		}
+		return
 	}
 	if isMouse {
 		switch {
@@ -1001,9 +1009,9 @@ func (u *tui) key(k string) {
 	armed := u.armed
 	u.armed = ""
 	switch k {
-	case "\x1b[A", "k":
+	case "\x1b[A": // arrows move; letters are flags (k is the passkey flags' key)
 		u.move(0, -1)
-	case "\x1b[B", "j":
+	case "\x1b[B":
 		u.move(0, 1)
 	case "\x1b[D", "\x1b[Z":
 		u.move(-1, 0)
@@ -1045,9 +1053,56 @@ func (u *tui) key(k string) {
 			u.copyNth(int(k[0] - '1'))
 		case o != nil:
 			u.pressFlag(o, k)
+		case len(u.groupOpts(k)) > 0: // r, k: a kind of trust; its flags are one more letter
+			u.mode, u.group = "group", k
+			u.status = u.groupHint()
 		case len(k) == 1 && unicode.IsLetter(rune(k[0])):
 			u.status = "-" + k + " isn't a flag · press - and letters of a flag's name to find one"
 		}
+	}
+}
+
+// groupOpts is the flags of a kind of trust, by its letter: --k-* for k. A
+// letter that is a flag itself (s) has none here.
+func (u *tui) groupOpts(letter string) []*option {
+	if len(letter) != 1 || u.flagKey(letter) != nil {
+		return nil
+	}
+	var out []*option
+	for _, o := range u.visibleOpts("") {
+		if g, _ := groupOf(o); g == letter {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+func (u *tui) groupHint() string {
+	g, typed := u.group[:1], u.group[1:]
+	var parts []string
+	for _, o := range groupMatches(u.groupOpts(g), typed) {
+		parts = append(parts, strings.TrimPrefix(u.keyOf[o].keys, g)+" "+o.flag())
+	}
+	return g + " ·  " + strings.Join(parts, "  ·  ") + "  ·  esc"
+}
+
+// groupKey is a key after a kind's letter: the flag whose name it starts.
+func (u *tui) groupKey(k string) {
+	g := u.group[:1]
+	if len(k) != 1 || !unicode.IsLetter(rune(k[0])) {
+		u.mode, u.group, u.status = "", "", ""
+		return
+	}
+	u.group += k
+	switch m := groupMatches(u.groupOpts(g), u.group[1:]); len(m) {
+	case 0:
+		u.status = fmt.Sprintf("no --%s- flag starts with %s", g, u.group[1:])
+		u.mode, u.group = "", ""
+	case 1:
+		u.mode, u.group = "", ""
+		u.pressFlag(m[0], "")
+	default:
+		u.status = u.groupHint()
 	}
 }
 
@@ -1551,6 +1606,10 @@ func oneLine(err error) string {
 }
 
 func (u *tui) share() {
+	if o := u.find("r-trust"); o != nil && o.on && strings.TrimSpace(u.target) == "" && !u.needsNoTarget() {
+		u.action = "run" // a swap alone is no share: it shows its QR code in this terminal
+		return
+	}
 	if strings.TrimSpace(u.target) == "" && !u.needsNoTarget() {
 		u.focus = "target"
 		u.editTarget()
@@ -1645,13 +1704,23 @@ func (u *tui) toggleAgent() {
 	})
 }
 
+func firstLink(links ...string) string {
+	for _, l := range links {
+		if l != "" {
+			return l
+		}
+	}
+	return ""
+}
+
 func (u *tui) showQR(r stateRec) {
-	out, err := exec.Command("qrencode", "-t", "UTF8", "-m", "1", r.URL).Output()
+	link := firstLink(r.Trust, r.Mesh, r.URL) // what is shown in person comes first
+	out, err := exec.Command("qrencode", "-t", "UTF8", "-m", "1", link).Output()
 	if err != nil {
 		u.status = "a QR code needs qrencode — brew install qrencode"
 		return
 	}
-	u.overlay = append([]string{dashName(r), r.URL, ""}, strings.Split(strings.TrimRight(string(out), "\n"), "\n")...)
+	u.overlay = append([]string{dashName(r), link, ""}, strings.Split(strings.TrimRight(string(out), "\n"), "\n")...)
 	u.mode = "overlay"
 }
 
@@ -1664,6 +1733,8 @@ func (u *tui) help() {
 		"         -cb --copyparty-bin. It's taken once the letters fit only one; ⏎ takes the",
 		"         top of the list. Pressing a value's key again steps its common values",
 		"         (e e is --expires 1d); digits right after type your own.",
+		"TRUST    r starts the Reticulum flags and k the passkey ones, one more letter each:",
+		"         k t is --k-trust, k l --k-lock, r n --r-notify, r t --r-trust.",
 		"DO       ⏎ share it in the background     ! run it in this terminal instead",
 		"         1-9 copy share 1-9's link, again for its next one (LAN, download, join)",
 		"         space ticks or presses what's focused · ↑ ↓ ← → tab move · / filter",
