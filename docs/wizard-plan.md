@@ -8,6 +8,8 @@ Goal: build any share from `tshare tui` in as few keystrokes or clicks as the te
 
 **The key for an option is its flag.** `-p` on the command line is `p` in the wizard. `--persist` is `-pe`. What you learn in one place works in the other, and the command the wizard is building is always on screen.
 
+**And there is no cursor.** Nothing is moved onto and then pressed: everything on the screen has a key of its own, shown beside it. Flags are lowercase letters; what isn't a flag is a capital, a digit or a sign (section 4).
+
 ## What was wrong before
 
 `tshare tui` (and `tshare -w`, which opens it with the option list expanded; `w` does the same inside it) lists all 98 options it offers and builds the command live. Two things cost keystrokes:
@@ -29,7 +31,7 @@ tshare has 15 one-letter flags; 14 are on the screen (`-b` is how the screen sta
 | `b` | `--bg` | `i` | `--blackhole` | `a` | `--yt-audio` |
 | `q` | `--qr` | `c` | `--copy` | `Y` | `--yt-dlp` |
 
-A switch flips. A flag with a value puts the cursor in it.
+A switch flips. A flag with a value asks for it on the line above the keys; pressing its key again later edits it, and emptying it turns the flag off.
 
 ### 2. Every other flag is `-` and a few letters
 
@@ -59,7 +61,7 @@ Three things can let someone into a share, and each has a letter that its flags 
 | `k` `o` | `--k-only` | `r` `n` | `--r-notify` |
 | `k` `n` | `--k-name` | | |
 
-Two keys, no `-`, and the same second letter means the same thing in both kinds (`t` is trust). `s` is already `--server`, so the secret link's two flags stay with the finder: `-sn`, `-sl`. The price was `j` and `k` as cursor keys; arrows and Tab move.
+Two keys, no `-`, and the same second letter means the same thing in both kinds (`t` is trust). `s` is already `--server`, so the secret link's two flags stay with the finder: `-sn`, `-sl`. `k` used to move a cursor up; there is no cursor now (section 4).
 
 This is close to the floor. One keystroke can address about 60 keys' worth of choices and there are 98 options, so some must take two; names have to stay recognisable, so codes like `-7` are out.
 
@@ -69,20 +71,31 @@ This is close to the floor. One keystroke can address about 60 keys' worth of ch
 - **Generated passwords.** `p` then ⏎ on an empty field (or the **[generate]** chip) mints a strong password, four groups of four, and copies link and password together when the share starts.
 - **Target.** Given on the command line (`tshare tui ~/blog`), dropped onto the window, or typed with Tab completing paths. Zero keys in the first two cases.
 
-### 4. Actions never share a key with a flag
+### 4. No cursor: everything else has its own key too
 
-| Key | Action |
+The first build had a cursor as well: Tab and the arrows moved a highlight, Space pressed what it was on. It was the slow path the flag keys were built to replace, it cost the letters `j` and `k`, and without a mouse it was the only way to reach the header switches and a share's buttons. It is gone. What isn't a flag has a key of its own, shown beside it on the screen, and never a lowercase letter that is a flag:
+
+| Key | What it does |
 |---|---|
+| Space | Type the target (Tab completes paths) |
 | ⏎ | Share (start it in the background) |
+| `!` | Run in this terminal instead of the background (what `--p2p` needs) |
+| `$` | Edit the command line: type or paste a whole command |
+| `C` | Copy the command |
+| `H` | Website mode on or off, when the target is a folder (`tshare host`) |
 | `1`–`9` | Copy the link of share 1–9. Press again for its next link (LAN, download, join). |
-| Tab, arrows, Space | Move, and tick or press what's focused |
+| `1`–`9`, then `o` `q` `x` | Open that share, show its QR code, stop it (asks first). `o` and `q` are `--open` and `--qr`, for a share that's already running. |
+| `D` | The dashboard on or off |
+| `0` | Copy the dashboard's link; again, its password |
+| `A` | Restore shares after a reboot (the login agent) on or off |
+| `M` | Copy who sent the newest mesh message; again, the one before |
 | `w` | Show or fold the full option list (`tshare -w` starts with it open) |
 | `/` | Filter the option list |
+| ↑ ↓ PgUp PgDn Home End | Scroll. Nothing is selected. |
 | `?` | Help |
 | Esc | Leave a field, clear the filter, then quit. Asks first if a share is half built. Ctrl-C quits at once. |
-| `!` | Run in this terminal instead of the background (what `--p2p` needs) |
 
-The dashboard and the login agent stay as header switches, reached by click or Tab. No letter resets or quits.
+`o`, `q` and `x` belong to a share only as the very next key after its digit; after anything else `q` is `--qr` again. No single key resets or quits, and the two that start or stop something on the machine (`A`, `D`) take Shift. Tab and ← → say there is no cursor instead of doing nothing.
 
 ### 5. The command line is also an input
 
@@ -106,16 +119,16 @@ After the target is set, counting every key:
 ## How it's built
 
 1. **Shortcuts in the catalogue** (`catalog.go`: `abbreviates`, `finder`, `shortcuts`, and `groupShortcuts` for `r` and `k`). Computed from the real flag set like everything else there, so a new flag gets keys with no list to update.
-2. **Key dispatch** (`tui.go`: `key`, `pressFlag`, `findKey`, `groupKey`). Letters go to flags, actions to the keys in section 4, `-` to the finder.
+2. **Key dispatch** (`tui.go`: `key`, `pressFlag`, `findKey`, `groupKey`, `screenKey`, `shareKey`). Letters go to flags, everything else to the keys in section 4, `-` to the finder. There is no focus to track: a widget is a place to click and a key to press.
 3. **Presets and generated passwords** (`optPresets`, `stepPreset`, `genPassword`).
 4. **Editable command line** (`applyCommand`, with `parseBuilder` and `shellWords`): the same parser that prefills from launch arguments, strict here, so a typo is reported rather than dropped. Values are kept as typed (`-e 1w`, not `168h0m0s`).
 5. **Docs and the on-screen legend.** The keys row shows the flags; `?` lists every shortcut.
 
-`wizard_test.go` checks that typing every option's shortcut on a fresh screen takes exactly that option and nothing else, pins the totals above (so a new flag that makes others slower is noticed), and runs each row of the cost table with its key budget. The end-to-end test drives the same keys in a real terminal.
+`wizard_test.go` checks that typing every option's shortcut on a fresh screen takes exactly that option and nothing else, pins the totals above (so a new flag that makes others slower is noticed), and runs each row of the cost table with its key budget. `tui_test.go` presses every widget of a full screen by its key, so one added without a key fails. The end-to-end test drives the same keys in a real terminal.
 
 ## What changes for someone used to the old keys
 
-`s` (share) is now ⏎, and `q` (quit) is Esc. The first press of `s` or `q` in a session says so ("s is --server here, as on the command line; it used to share") and does nothing else; the second takes the flag. `e` (type the target) is now `--expires`: press space on the target, or ⏎ with no target. `r` (run here) is `!`, and `r` now starts the Reticulum flags. `j` and `k` no longer move the cursor: `k` starts the passkey flags. `c` and `x` are gone: [copy cmd] copies, and editing the command line to just `tshare` resets everything.
+`s` (share) is now ⏎, and `q` (quit) is Esc. The first press of `s` or `q` in a session says so ("s is --server here, as on the command line; it used to share") and does nothing else; the second takes the flag. `e` (type the target) is now `--expires`: press Space, or ⏎ with no target. `r` (run here) is `!`, and `r` now starts the Reticulum flags. Tab, the arrows and `j`/`k` no longer move a cursor, and Space no longer ticks: every box has its key. `c` (copy the command) is `C`, `a` and `d` (the agent and the dashboard) are `A` and `D`, and `x` (reset) is gone: editing the command line to just `tshare` resets everything.
 
 ## Not in this plan
 

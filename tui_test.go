@@ -341,8 +341,8 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 	if !strings.Contains(scr.all(), "--password ••••••") {
 		t.Errorf("the command preview should mask the password:\n%s", scr.all())
 	}
-	// expiry is chips: one click picks one, a second clears it; space on its
-	// label types any other value
+	// expiry is chips: one click picks one, a second clears it; its key and
+	// then digits type any other value
 	r.frame()
 	r.click("q:expires=1d")
 	if o := r.opt("expires"); !o.on || o.value != "1d" {
@@ -352,8 +352,7 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 	if r.opt("expires").on {
 		t.Error("clicking the chosen chip again should clear it")
 	}
-	r.focus = "q:expires"
-	r.keys(" ", "\x15", "9", "0", "m", "\r")
+	r.keys("e", "9", "0", "m", "\r")
 	if o := r.opt("expires"); o.value != "90m" {
 		t.Errorf("typed expiry = %q, want 90m", o.value)
 	}
@@ -372,7 +371,6 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 	}
 	// a value longer than the window shows its end, where the cursor is
 	r.opt("expires").on = false
-	r.focus = "target"
 	r.key(" ")
 	r.keys(splitKeys(strings.Repeat("a", 200) + "/the-end")...)
 	scr = r.frame()
@@ -382,41 +380,222 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 	r.key("\x1b")
 }
 
-func TestTUIKeyboardReachesEverything(t *testing.T) {
+// There is no cursor: everything on the screen has a key of its own. Every
+// widget of a full frame is pressed here by its key, on a fresh screen, and
+// must do what a click on it does — so a widget added without a key fails.
+func TestTUIEverythingHasItsOwnKey(t *testing.T) {
+	type calls struct{ dash, agent []bool }
+	full := func() (*rig, *calls) {
+		r, c := newRig(t, 60, 130, "/tmp"), &calls{}
+		r.expand = true
+		r.mesh = []meshMsg{{From: strings.Repeat("a", 32), Text: "newest"}, {From: strings.Repeat("b", 32), Text: "before"}}
+		r.dashOn, r.dashAt, r.dashPW = true, stateRec{ID: "dash00", URL: "https://h.ts.net/dash/"}, "dash-pw"
+		r.dashFn = func(on bool) error { c.dash = append(c.dash, on); return nil }
+		r.agentFn = func(on bool) error { c.agent = append(c.agent, on); return nil }
+		r.frame()
+		return r, c
+	}
+	first, _ := full()
+	var ids []string
+	for _, w := range first.widgets {
+		ids = append(ids, w.id)
+	}
+	if len(ids) < 120 {
+		t.Fatalf("a full frame should hold every option, share and switch; it has %d widgets", len(ids))
+	}
+	lastCopy := func(r *rig) string {
+		if len(r.copied) == 0 {
+			return ""
+		}
+		return r.copied[len(r.copied)-1]
+	}
+	done := func(r *rig) { // let a background action report back
+		select {
+		case f := <-r.post:
+			f()
+		case <-time.After(5 * time.Second):
+			t.Fatal("the action never finished")
+		}
+	}
+	optKeys := func(r *rig, name string) []string {
+		return splitKeys(strings.ReplaceAll(r.keyOf[r.opt(name)].keys, "⏎", "\r"))
+	}
+	for _, id := range ids {
+		r, c := full()
+		part := strings.Split(id, ":")
+		fail := func(format string, a ...any) {
+			t.Helper()
+			t.Errorf("%s: "+format, append([]any{id}, a...)...)
+		}
+		switch {
+		case id == "agent":
+			if r.key("A"); true {
+				done(r)
+			}
+			if len(c.agent) != 1 || !c.agent[0] {
+				fail("A should turn the login agent on: %v", c.agent)
+			}
+		case id == "dash":
+			r.key("D")
+			r.liveFn = func() []stateRec { return nil }
+			done(r)
+			if len(c.dash) != 1 || c.dash[0] {
+				fail("D should turn the running dashboard off: %v", c.dash)
+			}
+		case id == "dash:link":
+			if r.key("0"); lastCopy(r) != "https://h.ts.net/dash/" {
+				fail("0 copied %q", r.copied)
+			}
+		case id == "dash:pw":
+			if r.keys("0", "0"); lastCopy(r) != "dash-pw" {
+				fail("0 0 copied %q", r.copied)
+			}
+		case id == "target":
+			if r.key(" "); r.mode != "edit" || r.editID != "target" {
+				fail("space should type the target: mode %q, editing %q", r.mode, r.editID)
+			}
+		case id == "host":
+			was := r.host
+			if r.key("H"); r.host == was {
+				fail("H should flip website mode")
+			}
+		case id == "all":
+			if r.key("w"); r.expand {
+				fail("w should fold the option list")
+			}
+		case id == "filter":
+			if r.key("/"); r.mode != "filter" {
+				fail("/ should filter: mode %q", r.mode)
+			}
+		case id == "cmd":
+			if r.key("$"); r.mode != "edit" || r.editID != "cmd" {
+				fail("$ should edit the command: mode %q, editing %q", r.mode, r.editID)
+			}
+		case id == "share":
+			r.key("\r")
+			if argv := r.started(); len(argv) == 0 {
+				fail("⏎ should share")
+			}
+		case id == "runhere":
+			if r.key("!"); r.action != "run" {
+				fail("! should run it here: action %q", r.action)
+			}
+		case id == "copycmd":
+			if r.key("C"); lastCopy(r) != r.commandLine(false) {
+				fail("C copied %q", r.copied)
+			}
+		case part[0] == "mesh":
+			n, _ := strconv.Atoi(part[1])
+			r.keys(strings.Split(strings.Repeat("M", n+1), "")...)
+			if lastCopy(r) != r.mesh[n].From {
+				fail("M ×%d copied %q", n+1, r.copied)
+			}
+		case part[0] == "s": // a share: its digit, and then what to do with it
+			n := -1
+			for i, sh := range r.shares {
+				if sh.ID == part[1] {
+					n = i
+				}
+			}
+			digit, sh := strconv.Itoa(n+1), r.shares[n]
+			switch part[2] {
+			case "url":
+				if r.key(digit); lastCopy(r) != sh.URL {
+					fail("%s copied %q", digit, r.copied)
+				}
+			case "open":
+				if r.keys(digit, "o"); len(r.opened) != 1 || r.opened[0] != sh.URL {
+					fail("%s o opened %q", digit, r.opened)
+				}
+			case "qr": // qrencode may not be installed: either way it is the QR code that was asked for
+				if r.keys(digit, "q"); r.mode != "overlay" && !strings.Contains(r.status, "qrencode") || r.opt("qr").on {
+					fail("%s q should show the share's QR code, not tick --qr: mode %q status %q", digit, r.mode, r.status)
+				}
+			case "stop":
+				if r.keys(digit, "x"); r.mode != "confirm" || !strings.Contains(r.prompt, dashName(sh)) {
+					fail("%s x should ask before stopping it: mode %q prompt %q", digit, r.mode, r.prompt)
+				}
+			default: // its nth link: the digit, n+1 times
+				i, _ := strconv.Atoi(part[2])
+				r.keys(strings.Split(strings.Repeat(digit, i+1), "")...)
+				if lastCopy(r) != shareLinks(sh)[i].URL {
+					fail("%s ×%d copied %q", digit, i+1, r.copied)
+				}
+			}
+		case id == "q:password:gen":
+			if r.keys("p", "\r"); len(r.opt("password").value) != 19 {
+				fail("p ⏎ should make a password up: %q", r.opt("password").value)
+			}
+		case part[0] == "q" && strings.Contains(part[1], "="): // a chip: the flag's key, until it's that value
+			name, want, _ := strings.Cut(part[1], "=")
+			o := r.opt(name)
+			for i := 0; i < 8 && !(o.on && o.value == want); i++ {
+				r.keys(optKeys(r, name)...)
+			}
+			if !o.on || o.value != want {
+				fail("its key should step to %s, got %q", want, o.value)
+			}
+		case part[0] == "q" || part[0] == "o": // an option: its flag's keys
+			o := r.opt(part[1])
+			was := o.on
+			r.keys(optKeys(r, part[1])...)
+			if o.on == was && strings.Contains(r.status, "it used to") { // s and q explain themselves once
+				r.keys(optKeys(r, part[1])...)
+			}
+			switch {
+			case o.isBool && o.on == was:
+				fail("%q should flip it", r.keyOf[o].keys)
+			case !o.isBool && optPresets[o.primary] == nil && (r.mode != "edit" || r.editID != o.primary):
+				fail("%q should ask for its value: mode %q, editing %q", r.keyOf[o].keys, r.mode, r.editID)
+			case !o.isBool && optPresets[o.primary] != nil && o.value != optPresets[o.primary][0]:
+				fail("%q should pick its first common value, got %q", r.keyOf[o].keys, o.value)
+			}
+		default:
+			fail("nothing in this test presses it: give it a key")
+		}
+	}
+}
+
+// Arrows and the wheel scroll; nothing is ever selected, and nothing on the
+// screen is drawn as a cursor.
+func TestTUIHasNoCursor(t *testing.T) {
 	r := newRig(t, 24, 90, "/tmp")
 	r.expand = true
 	r.frame()
-	// walking right from the first widget visits every widget once, in order
-	r.focus = r.widgets[0].id
-	visited := map[string]bool{r.focus: true}
-	for i := 0; i < len(r.widgets)+5; i++ {
-		r.key("\t")
+	cmd := r.commandLine(false)
+	for _, k := range []string{"\x1b[B", "\x1b[B", "\x1b[6~", "\x1b[A", "\x1b[C", "\x1b[D", "\t", "\x1b[Z", "\x1b[F", "\x1b[H", "\x1b[6~"} {
+		r.key(k)
 		r.frame()
-		visited[r.focus] = true
-	}
-	if len(visited) != len(r.widgets) {
-		t.Errorf("tab reached %d of %d widgets", len(visited), len(r.widgets))
-	}
-	// walking down from the top reaches the last option, scrolling as it goes,
-	// and the focused widget is always on screen
-	r.focus, r.scroll = "target", 0
-	for i := 0; i < 400; i++ {
-		r.key("\x1b[B")
-		if _, _, w, ok := r.screenPos(r.focus); !ok {
-			t.Fatalf("focus moved to %q, which is off screen (scroll %d, line %d)", r.focus, r.scroll, w.line)
+		if r.mode != "" || r.commandLine(false) != cmd || len(r.launched) != 0 || len(r.copied) != 0 {
+			t.Fatalf("%q should only scroll: mode %q, command %q", k, r.mode, r.commandLine(false))
+		}
+		if strings.Contains(r.out.String(), "\x1b[7m") {
+			t.Fatalf("after %q something is drawn in reverse video, like a cursor", k)
 		}
 	}
-	if r.widgets[r.index(r.focus)].region != 2 {
-		t.Errorf("↓ should end on the bottom row of buttons, ended on %q", r.focus)
+	if r.scroll == 0 {
+		t.Error("PgDn should have scrolled the option list")
 	}
-	for i := 0; i < 400; i++ {
-		r.key("\x1b[A")
+	if r.key("\t"); !strings.Contains(r.status, "no cursor") {
+		t.Errorf("tab should say there's no cursor: %q", r.status)
 	}
-	if r.widgets[r.index(r.focus)].region != 0 {
-		t.Errorf("↑ should end in the header, ended on %q", r.focus)
+	// End reaches the last option, Home the top
+	r.key("\x1b[F")
+	if scr := r.frame().all(); !strings.Contains(scr, "--no-") || r.scroll == 0 {
+		t.Errorf("End should show the end of the list (scroll %d)", r.scroll)
+	}
+	if r.key("\x1b[H"); r.scroll != 0 {
+		t.Errorf("Home should go back to the top: scroll %d", r.scroll)
+	}
+	// every control shows its key beside it
+	scr := r.frame().all()
+	for _, want := range []string{"dashboard D", "space", "website mode", " H", "[⏎ Share]", "[! run here]", "[C copy cmd]", " 1 ", "o open · q qr · x stop"} {
+		if !strings.Contains(scr, want) {
+			t.Errorf("the screen should show %q:\n%s", want, scr)
+		}
 	}
 	// a scrolled click still hits the row under the pointer
-	r.focus, r.scroll = "target", 0
+	r.scroll = 0
 	for i := 0; i < 30; i++ {
 		r.key("\x1b[<65;10;10M") // wheel down
 	}
@@ -430,11 +609,7 @@ func TestTUIKeyboardReachesEverything(t *testing.T) {
 			target = w
 		}
 	}
-	o := r.opt(strings.TrimPrefix(target.id, "o:"))
-	if !o.isBool {
-		o = nil
-	}
-	if o != nil {
+	if o := r.opt(strings.TrimPrefix(target.id, "o:")); o.isBool {
 		was := o.on
 		r.click(target.id)
 		if o.on == was {
@@ -534,7 +709,7 @@ func TestTUISurvivesAnyWindowSize(t *testing.T) {
 		for w := 1; w <= 170; w += 7 {
 			r.h, r.w = h, w
 			scr := r.frame()
-			r.keys("\x1b[B", "\t", "-", "o", "\x1b", "p") // the finder, then a field
+			r.keys("\x1b[B", "\t", "-", "o", "\x1b", "1", "p") // scroll, the finder, a share, then a field
 			r.keys(splitKeys("a long value typed mid-resize, well past any narrow window's edge")...)
 			r.frame()
 			if w < tuiMinW || h < tuiMinH {
