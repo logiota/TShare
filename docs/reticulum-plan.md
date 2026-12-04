@@ -2,16 +2,17 @@
 
 **Status: built, except an RNode on USB and routing for others (phase 5), and microReticulum's own test programs haven't been run against it yet.**
 
-What exists, in four files under `-tags norns`:
+What exists, in five files under `-tags norns`:
 
 | File | What's in it |
 |---|---|
 | `rns_wire.go` | the formats: crypto (Token, HKDF, identities), packets, announces, IFAC, HDLC, MsgPack, LXMF messages and stamps, Resource adverts |
 | `rns_node.go` | the stack: interfaces (UDP, TCP, rnsd's shared instance), paths and path requests, proofs, Links with requests and Resources |
-| `rns.go` | the part that reads as tshare: `tshare rns …`, the listener, LXMF delivery, alerts, send-a-link, remote control, the NomadNet page |
+| `rns.go` | the part that reads as tshare: `tshare r …` (or `tshare rns …`), the listener, LXMF delivery, alerts, send-a-link, remote control, the NomadNet page |
+| `rns_trust.go` | trust swapped in person: `tshare r trust`, `--r-trust`, the addresses you trust and their names |
 | `rns_sys*.go` | one socket option, per OS |
 
-Every item under "What it does" below is built, including small files (7). How it's tested is under "How it's proven", marked with what ran.
+Every item under "What it does" below is built, including small files (7) and the swap in person (8), which was added after the plan. How it's tested is under "How it's proven", marked with what ran.
 
 Goal: an optional module, `rns.go`, that puts tshare on a [Reticulum](https://reticulum.network) network, wire-compatible with [microReticulum](https://github.com/attermann/microReticulum), so tshare can exchange text with Reticulum devices and use the mesh for a few things it is good at. Standard library only, like the rest of tshare.
 
@@ -71,11 +72,12 @@ Text first, then the features that make the mesh worth having in a file-sharing 
 
 1. **An address.** `tshare rns` creates an identity (kept in `~/.tshare/rns/`, readable only by you), shows the address, and announces it.
 2. **Text.** `tshare rns send <address> "message"` and `tshare rns listen`. Incoming messages become desktop notifications and a pane in `tshare tui` (the last three, read from `~/.tshare/rns/messages.jsonl`).
-3. **Alerts over the mesh.** `--notify-rns <address>` sends what tshare already notifies about (a file arrived, someone opened the link, an invalid attempt, a download failed) to your handheld. Off-grid, this is the only way those alerts can reach you.
-4. **Send a link as a message.** `tshare --rns-to <address> report.pdf` starts the share and messages the link, and the password if there is one.
+3. **Alerts over the mesh.** `--r-notify <address>` (first built as `--notify-rns`) sends what tshare already notifies about (a file arrived, someone opened the link, an invalid attempt, a download failed) to your handheld. Off-grid, this is the only way those alerts can reach you.
+4. **Send a link as a message.** `tshare --r-send <address> report.pdf` (first built as `--rns-to`) starts the share and messages the link, and the password if there is one.
 5. **Remote control, off by default.** Addresses you list in `tshare rns listen --control` (or `--rns-control`) can text `ls`, `stop <id>` and `extend <id> 1d`, and get the answer back. It calls the same start, list, change and stop code the GUI and MCP server use, with the same exact-id rule.
 6. **A page for the mesh.** A NomadNet page listing your shares by name and link, for people browsing from a Reticulum client. microReticulum ships a NomadNet example to test against.
 7. **Small files over a Link** (stretch). `tshare rns put <address> file`, received into an inbox folder, using Resources. Sized for LoRa: kilobytes, not movies.
+8. **Trust, swapped in person** (added later). `tshare r trust` shows your address as a QR code, an `lxma://address:key` link, and a six-digit code. Whoever sends that code back as a message is trusted from then on, and so are you to them when they use `tshare r trust <address> <code>`. Addresses are self-certifying (the address is a hash of the key in the QR code) and the message is encrypted to you and signed by them, so the code is the only thing that has to travel by eye. A trusted address has a name that works wherever an address does, and may read the page under `--page-allow trusted`; remote control still has to be given (`--control`). The offer has a limit (uses, time, or both; `1x,10m` by default) and closes after five wrong codes. `--r-trust <limit>` on a share makes the same offer and sends the link to whoever takes it. The flags and the limit match the passkey module's (`--k-trust`), by design: see `trust.go`.
 
 **What it is not:** a way to open a tshare link in a browser. No browser speaks Reticulum. Links stay on Tailscale; Reticulum carries messages about them and small things beside them.
 

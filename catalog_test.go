@@ -68,7 +68,7 @@ func TestCatalogCoversEveryOption(t *testing.T) {
 	fs.SetOutput(io.Discard)
 	registerFlags(fs, defaultConfig())
 	fs.VisitAll(func(f *flag.Flag) {
-		if !strings.HasPrefix(f.Name, "__") && !wizardFlag(f.Name) && owner[f.Name] == nil {
+		if !strings.HasPrefix(f.Name, "__") && !wizardFlag(f.Name) && legacyFlags[f.Name] == "" && owner[f.Name] == nil {
 			t.Errorf("--%s is missing from the catalogue", f.Name)
 		}
 	})
@@ -134,19 +134,23 @@ func TestSharesThatNeedNoTarget(t *testing.T) {
 		if b.needsNoTarget() {
 			t.Fatal("nothing ticked: a target is needed")
 		}
-		if err := b.set(name, true); err != nil {
+		var on any = true
+		if !b.find(name).isBool { // --k-trust: a trust link, good for a limit
+			on = "1x"
+		}
+		if err := b.set(name, on); err != nil {
 			t.Fatalf("--%s: %v", name, err)
 		}
 		if !b.needsNoTarget() {
 			t.Errorf("--%s ticked should need no target", name)
 		}
 	}
-	for _, args := range [][]string{{"-u"}, {"-i"}, {"--ollama"}, {"-p", "x", "--hub"}, {"--room=standup"}} {
+	for _, args := range [][]string{{"-u"}, {"-i"}, {"--ollama"}, {"-p", "x", "--hub"}, {"--room=standup"}, {"--k-trust", "1x"}} {
 		if !argsNeedNoTarget(args) {
 			t.Errorf("%v should need no target", args)
 		}
 	}
-	for _, args := range [][]string{nil, {"-p", "x"}, {"--ollama-models", "small"}, {"-e", "1d", "--persist"}} {
+	for _, args := range [][]string{nil, {"-p", "x"}, {"--ollama-models", "small"}, {"-e", "1d", "--persist"}, {"--k-lock"}, {"--r-trust", "1x"}} {
 		if argsNeedNoTarget(args) {
 			t.Errorf("%v still needs a target", args)
 		}

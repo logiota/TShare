@@ -129,7 +129,7 @@ claude mcp add tshare -- /usr/local/bin/tshare mcp --allow ~/Shared
 
 `tshare tui` is tshare in the terminal, by keyboard or mouse. At the top, every running share on one line: an emoji for each address it answers on (the link itself, shown by what it shares: 📄 📁 🎬 🌐 📥 🦙…; then 🏠 the LAN address, 💾 the direct download, 🎮 a join link), **click an emoji to copy that link**, plus its expiry and open / QR / stop. Below, a new share built by ticking boxes: the target (type it, or drop a file onto the window), the options people reach for, and, expanded, every option tshare has, each explained, with the command it adds up to shown live. The dashboard and the reboot-restore agent are switches in the header.
 
-**The keys are the flags.** `p` is `-p`, `t` is `-t`; any other flag is `-` and the first letters of its words (`-pe` is `--persist`, `-cb` is `--copyparty-bin`), taken the moment the letters fit only one. Press a value's key again for its common values (`e` `e` is `--expires 1d`). ⏎ shares, `1`–`9` copy a share's links, `?` lists every key, Esc quits. A password, generated, plus a day's expiry is `p` ⏎ `e` `e` ⏎. The `$ tshare …` line is editable too: type or paste a whole command and the boxes follow. [docs/wizard-plan.md](docs/wizard-plan.md) has the design and the measurements. Flags you type after it come pre-ticked (`tshare tui -p pw ~/blog`), passwords stay masked, and shares it starts run in the background, so quitting takes nothing down. Over SSH, copying goes through your terminal (OSC 52), so it lands on the machine you're sitting at. With no terminal (`tshare tui | less`) it prints the same information as text. `tshare -w [path]` (`--webwiz`) is the same screen with the full option list already open, and `w` opens or folds that list inside it; point it at a folder and it starts in website mode.
+**The keys are the flags.** `p` is `-p`, `t` is `-t`; any other flag is `-` and the first letters of its words (`-pe` is `--persist`, `-cb` is `--copyparty-bin`), taken the moment the letters fit only one. `r` and `k` start the Reticulum and passkey flags, then the first letter of the rest: `k` `t` is `--k-trust`, `r` `n` is `--r-notify`. Press a value's key again for its common values (`e` `e` is `--expires 1d`). ⏎ shares, `1`–`9` copy a share's links, `?` lists every key, Esc quits. A password, generated, plus a day's expiry is `p` ⏎ `e` `e` ⏎. The `$ tshare …` line is editable too: type or paste a whole command and the boxes follow. [docs/wizard-plan.md](docs/wizard-plan.md) has the design and the measurements. Flags you type after it come pre-ticked (`tshare tui -p pw ~/blog`), passwords stay masked, and shares it starts run in the background, so quitting takes nothing down. Over SSH, copying goes through your terminal (OSC 52), so it lands on the machine you're sitting at. With no terminal (`tshare tui | less`) it prints the same information as text. `tshare -w [path]` (`--webwiz`) is the same screen with the full option list already open, and `w` opens or folds that list inside it; point it at a folder and it starts in website mode.
 
 The option list keeps no copy of its own: the rows come from tshare's real flag set, the explanations from `--help` and the keys from the flag names, so it can't fall out of date, and a test fails if an option ever ships without an explanation.
 
@@ -144,7 +144,7 @@ tshare -s http://localhost:3000 -p pw  # password-gate it
 tshare -s http://192.168.1.9:9000      # any reachable host:port with -s
 ```
 
-The app is served under `/<token>/`, so **relative asset paths** work out of the box. Root-absolute ones (`/assets/…`, what Vite and webpack emit by default) need either `--root` — `tshare -s --root http://localhost:5173` publishes at `https://<host>.ts.net/` and the app works unchanged — or your dev server's base path set to the share path (`base`/`publicPath`, paired with `--name` for a stable prefix).
+The app is served under `/<token>/`, so **relative asset paths** work out of the box. Root-absolute ones (`/assets/…`, what Vite and webpack emit by default) need either `--root` — `tshare -s --root http://localhost:5173` publishes at `https://<host>.ts.net/` and the app works unchanged — or your dev server's base path set to the share path (`base`/`publicPath`, paired with `--s-name` for a stable prefix).
 
 ## One-stop hosting: run & expose any local server
 
@@ -224,28 +224,64 @@ tshare ollama -p key --ollama-max-tokens 50000 -e 1d   # stops after ~50k genera
 
 Browsers' cross-site headers are stripped before Ollama sees them, so Ollama's own origin check never gets in the way, and the key is never passed on to it. `go build -tags noollama` leaves the module out.
 
-## Off-grid: messages over Reticulum (`tshare rns`)
+## Off-grid: messages over Reticulum (`tshare r`)
 
-`tshare rns` puts tshare on a [Reticulum](https://reticulum.network) mesh: LoRa radios through `rnsd`, or UDP on the LAN, with no internet. It speaks LXMF, the messaging format of Sideband, NomadNet, MeshChat and pyxis, so you can text those apps and they can text you.
+`tshare r` (or `tshare rns`) puts tshare on a [Reticulum](https://reticulum.network) mesh: LoRa radios through `rnsd`, or UDP on the LAN, with no internet. It speaks LXMF, the messaging format of Sideband, NomadNet, MeshChat and pyxis, so you can text those apps and they can text you.
 
 ```sh
-tshare rns                                  # your address (made on first use), announced
-tshare rns listen -b                        # receive in the background: printed, notified, logged
-tshare rns send <addr> "on my way"          # a message
-tshare rns put <addr> notes.txt             # a small file (up to 1 MB) as an attachment
-tshare --rns-to <addr> -p pw report.pdf     # share, and message the link and password
-tshare --notify-rns <addr> --allow-upload ~/drop   # its alerts (uploads, downloads, bad passwords) as messages
-tshare rns listen --control <addr>          # that address may text: ls, stop <id>, extend <id> 1d
-tshare rns listen --page --page-allow <addr>   # your shares as a NomadNet page
+tshare r                                    # your address (made on first use), announced
+tshare r listen -b                          # receive in the background: printed, notified, logged
+tshare r trust                              # swap addresses in person: a QR code and a six-digit code
+tshare r send <who> "on my way"             # a message; <who> is an address or a trusted name
+tshare r put <who> notes.txt                # a small file (up to 1 MB) as an attachment
+tshare --r-send <who> -p pw report.pdf      # share, and message the link and password
+tshare --r-notify <who> --allow-upload ~/drop   # its alerts (uploads, downloads, bad passwords) as messages
+tshare r listen --control <who>             # they may text: ls, stop <id>, extend <id> 1d
+tshare r listen --page --page-allow trusted # your shares as a NomadNet page, for the addresses you trust
 ```
 
 - **Where it connects.** A running `rnsd`'s shared instance by default, so tshare reaches whatever radios and nodes `rnsd` has. Without one it uses UDP port 4242 on the LAN. `--udp`, `--tcp host:port`, and `--network-name`/`--passphrase` (interface access codes) pick explicitly; the same keys can go in `~/.tshare/rns/config`.
 - **Everything a peer may ask for.** Messages travel as one encrypted packet, over a Link, or as a Resource when they're large, whichever fits. tshare pays the proof-of-work stamp a peer asks for, encrypts to a peer's announced ratchet key, and can ask for stamps itself (`--stamp-cost`, `--enforce-stamps`).
-- **Off by default, and narrow.** Remote control answers only the addresses in `--control`, only with `ls`, `stop` and `extend`, through the same exact-id checks as the GUI and MCP server. Anyone else's text is just a message. The page shows only titles and links, and with `--page-allow` only to those identities.
-- **Airtime is rationed.** `--notify-rns` sends the first alert at once, then gathers the rest for a minute into one message, and sends at most 20 an hour.
+- **Trust is swapped in person.** `tshare r trust` puts your address on screen as a QR code (an `lxma://address:key` link, the form LXMF apps such as Columba use for a contact) with a six-digit code. Whoever sends you that code as a message, from any LXMF app or with `tshare r trust <address> <code>`, is trusted from then on: a name you can use anywhere an address goes, a ✓ on their messages, and a place on `--page-allow trusted`. The message is encrypted to you and signed by them, so the code proves they were looking at your screen. The offer is good once, for ten minutes, unless you give a limit (`tshare r trust 5x,1d`); five wrong codes close it. Remote control is separate and has to be said: `tshare r trust --control`. `tshare r trusted` lists them, `tshare r untrust <name>` ends it. On a share, `--r-trust 1x` makes the same offer and sends the share's link to whoever takes it.
+- **Off by default, and narrow.** Remote control answers only the addresses in `--control` (or trusted with `--control`), only with `ls`, `stop` and `extend`, through the same exact-id checks as the GUI and MCP server. Anyone else's text is just a message. The page shows only titles and links, and with `--page-allow` only to those identities.
+- **Airtime is rationed.** `--r-notify` sends the first alert at once, then gathers the rest for a minute into one message, and sends at most 20 an hour.
 - **What it isn't:** a way to open a share over the mesh. No browser speaks Reticulum; the links still go over Tailscale, and Reticulum carries messages about them.
 
-Received messages go to `~/.tshare/rns/messages.jsonl` and the last few appear in `tshare tui`; files land in `~/.tshare/rns/inbox`. The identity key (`~/.tshare/rns/identity`) is readable only by you and never leaves the machine. It's standard library Go like the rest, checked byte for byte against the reference implementation (see Testing). `go build -tags norns` leaves it out.
+Received messages go to `~/.tshare/rns/messages.jsonl` and the last few appear in `tshare tui`; files land in `~/.tshare/rns/inbox`. The identity key (`~/.tshare/rns/identity`) is readable only by you and never leaves the machine; the addresses you trust are in `~/.tshare/rns/trusted.json`. It's standard library Go like the rest, checked byte for byte against the reference implementation (see Testing). `go build -tags norns` leaves it out.
+
+## Passkeys in front of anything (`tshare k`)
+
+`--k-lock` puts a passkey sign-in in front of a share: a file, a folder, a site, or an app tshare is proxying. Only devices you've trusted get in, with Face ID, a fingerprint or a security key, and nothing to type or leak. That makes it safe to publish things that were never meant to face the internet with only their own login, like Jellyfin, or a video room.
+
+```sh
+tshare k trust                                    # a link and its QR code: whoever opens it makes a passkey
+tshare k trust 5x,1d --name family                # …good for five devices, for a day
+tshare -s http://localhost:8096 --root --k-lock   # Jellyfin, for trusted devices only
+tshare --room standup --k-lock                    # a MiroTalk room, the same
+tshare --k-trust 1x --k-name alice ~/album        # lock it, and print alice's way in
+tshare --k-only alice,bob report.pdf              # those two and nobody else
+tshare k                                          # the passkeys you trust, and when each was last used
+tshare k untrust alice                            # ends it, signed-in sessions included
+```
+
+- **Trusting a device is a link you show them.** `tshare k trust` (or `--k-trust` on a share) prints a trust link and its QR code. Opening it makes a passkey on that device, and the device is trusted from then on, on every locked share on this machine. The link is good once, for ten minutes, unless you give a limit: uses, time, or both (`3x`, `1d`, `"1d,5x"`). It then closes by itself, and `tshare ls` and `tshare tui` show it while it's open.
+- **What tshare keeps** is each passkey's public key and name, in `~/.tshare/passkeys.json`. The private key never leaves the device. Sign-in checks the signature, the site it was made for, and the device's use counter.
+- **It adds to the link, it doesn't replace it.** The secret path and `-p` still apply; the passkey is one more thing a visitor must have. A session lasts seven days in that browser, and its cookie is removed before a request reaches the app behind.
+- **What it needs.** A browser, on the `https://` link (or `localhost` with `--local`): browsers only offer passkeys on secure pages, so the plain-HTTP LAN address can't sign in. Apps that aren't browsers (a TV's Jellyfin app, `curl`) can't either.
+
+`go build -tags nokeys` leaves it out. It's standard library Go: no WebAuthn package.
+
+## One style for who gets in
+
+Three things can let someone in. Each has a letter, its flags start with that letter, and in `tshare tui` its keys do too.
+
+| | What's trusted | On a share | By itself |
+|---|---|---|---|
+| `s` | whoever holds the secret link | `--s-name`, `--s-len` | |
+| `r` | a Reticulum address | `--r-send`, `--r-notify`, `--r-trust` | `tshare r trust` · `trusted` · `untrust` |
+| `k` | a device's passkey | `--k-lock`, `--k-only`, `--k-trust`, `--k-name` | `tshare k trust` · `trusted` · `untrust` |
+
+`--r-trust` and `--k-trust` are the same act for two kinds of identity: an offer you make in person, as a QR code, with the same limit (`1x`, `10m`, `"1d,5x"`). `--name` and `--token-len` still work as the old names of `--s-name` and `--s-len`.
 
 ## Uptime Kuma monitor (`tshare kuma`)
 
@@ -307,7 +343,7 @@ The page has four tiles: **📤 Send files** (upload from the phone straight to 
 tshare --site ~/blog                 # serve the folder as a website
 tshare --root ~/blog                 # …at https://<host>.ts.net/ — /absolute paths just work
 tshare --site ~/blog/index.html      # a lone .html uses its folder as root
-tshare --name blog --site ~/blog     # stable path: https://<host>.ts.net/blog/
+tshare --s-name blog --site ~/blog    # stable path: https://<host>.ts.net/blog/
 tshare --site -p hunter2 ~/blog      # password-gated site
 tshare --site --allow-upload ~/app   # site whose pages can ALSO POST files to __upload
 tshare -w ~/blog                     # not sure which options? tick them in the terminal UI
@@ -415,8 +451,10 @@ Nice defaults (each individually disableable): the link is **copied to your clip
 | `--open` | also open the link in your browser |
 | `--quiet` / `--json` | URL-only / machine-readable output (QR/copy notes go to stderr) |
 | `--inline` | view in browser instead of download |
-| `--name` | vanity path instead of token (weaker secrecy) |
-| `--token-len` | secret length, default 16 (~95 bits) |
+| `--s-name` | vanity path instead of token (weaker secrecy) |
+| `--s-len` | secret length, default 16 (~95 bits) |
+| `--k-lock` / `--k-only` / `--k-trust` | only trusted passkeys get in / only these names / and print a trust link |
+| `--r-send` / `--r-notify` / `--r-trust` | Reticulum: message the link / the alerts / swap addresses in person |
 | `--max-upload` | per-request upload cap, default 5G |
 | `--https-port` | funnel port 443/8443/10000 |
 | `--port` | pin local backend port |
@@ -451,7 +489,8 @@ Every other file is a module that registers what it adds when it's built in. The
 | the MCP server | `-tags nomcp` | `tshare mcp` |
 | the terminal UI | `-tags notui` | `tshare tui`, `tshare -w` |
 | Ollama sharing | `-tags noollama` | `tshare ollama`, `--ollama` |
-| Reticulum | `-tags norns` | `tshare rns`, `--notify-rns`, `--rns-to` |
+| Reticulum | `-tags norns` | `tshare r`, `--r-send`, `--r-notify`, `--r-trust` |
+| passkeys | `-tags nokeys` | `tshare k`, `--k-lock`, `--k-only`, `--k-trust` |
 | cleanup | `-tags nocleanup` | `tshare cleanup` |
 | the login agent | `-tags noagent` | `tshare agent`, and `--persist` installing it for you |
 
@@ -466,19 +505,20 @@ make interop   # Reticulum against the Python reference, both ways (pip install 
 make vectors   # remake the Reticulum test vectors from the reference
 ```
 
-`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, Ollama, the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), and two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard and yt-dlp, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
+`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, Ollama, the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages, and an address swap by code), and passkeys with a software authenticator standing in for a phone (a trust link used up, sign-in in front of a file, an app and a server at the root, `--k-only`, `untrust`). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard and yt-dlp, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
 
 Reticulum is held to the reference implementation three ways. Unit tests reproduce vectors made by the Python reference byte for byte (keys, announces, packets, a Link handshake, interface access codes, LXMF messages and stamps), and fuzz every parser. Two tshare nodes run the whole stack against each other in memory, including a medium that drops 8% of packets. `make interop` runs tshare against the reference itself over UDP, in both directions: packets and proofs, a Link's whole life, requests, Resources (compressed too), and LXMF as a packet, over a Link and as a Resource with a file, with the reference demanding stamps and ratchets.
 
 ## Plans
 
-- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 88 of 93 options are four keys or fewer away.
+- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 93 of 98 options are four keys or fewer away.
 - [docs/reticulum-plan.md](docs/reticulum-plan.md) (built, but for an RNode on USB and routing for others): tshare on a [Reticulum](https://reticulum.network) mesh for text messages, alerts and remote control off-grid.
 
 ## Security model
 
 - The secret token (95+ bits, `crypto/rand`, constant-time compared) is the gate; add `-p` for a second factor. TLS is Tailscale's, terminated at your node. The LAN path is plain HTTP (token still required), so the token is visible to anyone sniffing your local network — fine for a home/office LAN, but use `-p` or `--no-lan` if that matters.
 - Funnel/serve traffic is proxied in by the local tailscaled over loopback; only those loopback requests are trusted to arrive token-less (tailscaled already matched the mount). Any direct connection — every LAN peer, and everything in `--local` — must present the token in the path.
+- `--k-lock` adds a passkey (WebAuthn) check after the token and password: the signature, the origin it was made for and the use counter are verified against public keys in `~/.tshare/passkeys.json`; sessions are HMAC-signed cookies (HttpOnly, SameSite=Lax, Secure over https) that end when the share restarts or the passkey is untrusted. A trust link is a one-time-by-default secret: treat it like a password until it's used.
 - Path traversal blocked (clean + symlink-resolved confinement); dotfiles inside shared folders are never listed, served, or zipped; upload names sanitized, collisions auto-renamed, size-capped.
 - `noindex` headers everywhere; access log shows every request live (404/401/410 flagged with ⚠ and raised as desktop notifications with IP + URL); `tailscale serve` requests show the tailnet identity. Caveat: with Funnel, wrong-*token* URLs are rejected by tailscaled itself and never reach tshare — probe alerts cover bad paths/wrong passwords under a valid link, and everything in `--local` mode.
 - Inline-viewed files are served with `Content-Security-Policy: sandbox` (no script execution), and SVG always downloads rather than rendering.

@@ -53,7 +53,7 @@ func TestShortcutsAreTheFlags(t *testing.T) {
 			}
 		}
 	}
-	want := map[int]int{1: 14, 2: 1, 3: 52, 4: 21, 5: 3, 7: 2} // 88 of 93 in ≤4
+	want := map[int]int{1: 14, 2: 8, 3: 51, 4: 20, 5: 3, 7: 2} // 93 of 98 in ≤4
 	if !reflect.DeepEqual(hist, want) {
 		t.Errorf("keystrokes per option = %v, want %v (update docs/wizard-plan.md too)", hist, want)
 	}
@@ -64,6 +64,67 @@ func TestShortcutsAreTheFlags(t *testing.T) {
 		}
 	}
 	t.Logf("%d options, %d in four keys or fewer", len(opts), fast)
+}
+
+// r and k are kinds of trust (trust.go): the letter, then the first letter of
+// the rest of the flag. k t is --k-trust.
+func TestTUITrustKeys(t *testing.T) {
+	r := newRig(t, 30, 110)
+	for keys, flag := range map[string]string{
+		"kt": "k-trust", "kl": "k-lock", "ko": "k-only", "kn": "k-name",
+		"rt": "r-trust", "rs": "r-send", "rn": "r-notify",
+	} {
+		o := r.find(flag)
+		if o == nil || r.keyOf[o].keys != keys || r.keyOf[o].cost != 2 {
+			t.Fatalf("--%s should be the keys %q: %+v", flag, keys, r.keyOf[o])
+		}
+	}
+	// s is -s (--server), so the secret link's flags are found the usual way
+	if k := r.keyOf[r.find("s-name")].keys; k != "-sn" {
+		t.Errorf("--s-name is %q, want -sn", k)
+	}
+	r.frame()
+	r.key("k")
+	if r.mode != "group" || !strings.Contains(r.status, "t --k-trust") || !strings.Contains(r.status, "l --k-lock") {
+		t.Fatalf("k should offer the passkey flags: mode=%q status=%q", r.mode, r.status)
+	}
+	r.key("t")
+	if o := r.find("k-trust"); !o.on || o.value != "1x" || r.mode != "" {
+		t.Fatalf("k t should be --k-trust 1x: on=%v value=%q mode=%q", o.on, o.value, r.mode)
+	}
+	r.keys("k", "t") // again: the next common limit
+	if o := r.find("k-trust"); o.value != "10m" {
+		t.Errorf("k t again should step to 10m, is %q", o.value)
+	}
+	r.keys("k", "l", "r", "n")
+	if !r.find("k-lock").on || r.mode != "edit" || r.editID != "r-notify" {
+		t.Errorf("k l ticks --k-lock, r n types --r-notify: lock=%v mode=%q editing %q", r.find("k-lock").on, r.mode, r.editID)
+	}
+	r.keys(append(splitKeys("alice"), "\r")...)
+	if line := r.commandLine(false); !strings.Contains(line, "--k-trust 10m") || !strings.Contains(line, "--k-lock") || !strings.Contains(line, "--r-notify alice") {
+		t.Errorf("the command should carry them: %s", line)
+	}
+	r.keys("k", "x")
+	if r.mode != "" || !strings.Contains(r.status, "no --k- flag starts with x") {
+		t.Errorf("k x: mode=%q status=%q", r.mode, r.status)
+	}
+	r.keys("r", "\x1b")
+	if r.mode != "" || r.action != "" {
+		t.Errorf("esc after r should only cancel it: mode=%q action=%q", r.mode, r.action)
+	}
+	// a trust link needs no target, so ⏎ starts it; a mesh swap alone runs in this terminal
+	fresh := newRig(t, 30, 110)
+	fresh.frame()
+	fresh.keys("k", "t", "\r")
+	if argv := fresh.started(); strings.Join(argv, " ") != "--k-trust 1x" {
+		t.Errorf("k t ⏎ should start a trust link: %q", argv)
+	}
+	swap := newRig(t, 30, 110)
+	swap.frame()
+	swap.keys("r", "t", "\r")
+	if swap.action != "run" || len(swap.launched) != 0 {
+		t.Errorf("r t ⏎ should run the swap in this terminal: action=%q launched=%v", swap.action, swap.launched)
+	}
 }
 
 func TestAbbreviations(t *testing.T) {

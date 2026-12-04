@@ -205,6 +205,13 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	rel := strings.Trim(path.Clean("/"+p), "/") // ""=root, no dot-dots
 
+	// --k-lock: only a trusted passkey gets past here. The gate serves its own
+	// pages and endpoints (under __k/) and the sign-in page in place of
+	// anything else.
+	if s.gate != nil && !s.senderReq(r) && s.gate(rec, r, rel) {
+		return
+	}
+
 	// WebRTC signaling (--p2p / --call) + the local sender tab page
 	if s.hub != nil && (rel == "__rtc" || strings.HasPrefix(rel, "__rtc/")) {
 		s.handleRTC(rec, r, strings.TrimPrefix(strings.TrimPrefix(rel, "__rtc"), "/"))

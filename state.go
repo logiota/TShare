@@ -26,6 +26,7 @@ func (s *share) stateRec(port int) stateRec {
 		procs = append(procs, procRec{Pid: p.pid(), Tmux: p.tmuxWin})
 	}
 	gameJoin, gameHost := s.gameLinks()
+	mesh, meshCode := s.getMesh()
 	return stateRec{
 		ID: s.id, PID: os.Getpid(), Token: s.token, Mode: s.mode, Title: s.title(),
 		URL: s.prettyURL(), Target: target, Tailnet: s.cfg.Tailnet, Local: s.cfg.Local,
@@ -35,7 +36,31 @@ func (s *share) stateRec(port int) stateRec {
 		Procs: procs, RootMount: s.mtRootMounted,
 		LAN:      s.lanLink(),
 		GameJoin: gameJoin, GameHost: gameHost,
+		Locked: s.cfg.locked(), Trust: s.trust(), Mesh: mesh, MeshCode: meshCode,
 	}
+}
+
+// setMesh records the Reticulum address and code a share is offering to swap
+// (--r-trust), so `tshare ls` and the terminal UI can show them.
+func (s *share) setMesh(lxma, code string) {
+	s.mu.Lock()
+	s.mesh = [2]string{lxma, code}
+	s.mu.Unlock()
+	s.updateState()
+}
+
+func (s *share) getMesh() (lxma, code string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mesh[0], s.mesh[1]
+}
+
+// trust is the link that enrolls a passkey for this share, "" once it's used up.
+func (s *share) trust() string {
+	if s.trustLink == nil {
+		return ""
+	}
+	return s.trustLink()
 }
 
 func (s *share) saveState(port int) error {
@@ -207,9 +232,12 @@ func daemonize(s *share) error {
 			continue
 		}
 		if s.cfg.Quiet {
-			if rec.GameJoin != "" { // game share: the JOIN link is the artifact you pipe/send
+			switch {
+			case rec.GameJoin != "": // game share: the JOIN link is the artifact you pipe/send
 				fmt.Println(rec.GameJoin)
-			} else {
+			case rec.Mode == "trust" && rec.Trust != "":
+				fmt.Println(rec.Trust)
+			default:
 				fmt.Println(rec.URL)
 			}
 		} else if s.cfg.JSON {
@@ -220,6 +248,23 @@ func daemonize(s *share) error {
 			if rec.GameJoin != "" {
 				fmt.Printf("  🎮 join  %s   ← send THIS to the other player\n", rec.GameJoin)
 				fmt.Printf("  🎮 host  %s\n", rec.GameHost)
+			}
+			if rec.Trust != "" {
+				fmt.Printf("  trust    %s   ← show this in person: it makes a device trusted\n", rec.Trust)
+			}
+			if s.cfg.RTrust != "" { // the mesh offer opens a moment after the share does
+				for i := 0; i < 50 && rec.Mesh == ""; i++ {
+					time.Sleep(100 * time.Millisecond)
+					if b, err := os.ReadFile(sf); err == nil {
+						json.Unmarshal(b, &rec)
+					}
+				}
+				if rec.Mesh != "" {
+					fmt.Printf("  mesh     %s\n", rec.Mesh)
+					fmt.Printf("  code     %s   ← whoever sends this to that address is trusted, and gets the link\n", rec.MeshCode)
+				} else {
+					fmt.Printf("  mesh     --r-trust isn't open yet: see the log\n")
+				}
 			}
 			if !rec.Expires.IsZero() {
 				fmt.Printf("  expires  %s (use -e never to keep)\n", rec.Expires.Format("Jan 2 15:04"))
@@ -236,6 +281,8 @@ func daemonize(s *share) error {
 				fmt.Fprintf(os.Stderr, "  🎮 host page opened — send the join link (already on your clipboard)\n")
 				openBrowser(rec.GameHost)
 			}
+		} else if rec.Trust != "" {
+			linkExtras(s.cfg, rec.Trust)
 		} else {
 			linkExtras(s.cfg, rec.URL)
 		}
@@ -423,15 +470,24 @@ func waitTailscale(limit time.Duration) {
 	fmt.Println("  ⚠ tailscale still not ready — resuming anyway")
 }
 
-// persistName extracts the --name/-n token from a persisted record's args, if
-// any, so resume can detect that the name is already served by a live share.
+// persistName extracts the --s-name value (or --name, as it used to be) from a
+// persisted record's args, if any, so resume can detect that the name is
+// already served by a live share.
 func persistName(args []string) string {
 	for i, a := range args {
-		if (a == "--name" || a == "-n") && i+1 < len(args) {
-			return args[i+1]
+		flag := strings.TrimLeft(a, "-")
+		if flag == a {
+			continue
 		}
-		if strings.HasPrefix(a, "--name=") {
-			return strings.TrimPrefix(a, "--name=")
+		name, val, eq := strings.Cut(flag, "=")
+		if name != "s-name" && name != "name" {
+			continue
+		}
+		if eq {
+			return val
+		}
+		if i+1 < len(args) {
+			return args[i+1]
 		}
 	}
 	return ""
