@@ -56,15 +56,6 @@ func remoteIsLoopback(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func lanIP() string {
-	conn, err := net.Dial("udp", "192.0.2.1:9") // no packets sent; just routes
-	if err != nil {
-		return "127.0.0.1"
-	}
-	defer conn.Close()
-	return conn.LocalAddr().(*net.UDPAddr).IP.String()
-}
-
 func copyClipboard(text string) bool {
 	var cands [][]string
 	if runtime.GOOS == "darwin" {
@@ -108,6 +99,21 @@ func openBrowser(link string) {
 	}
 }
 
+// alertSinks receive every alert a share raises (rns.go sends them over
+// Reticulum). A sink must not block: it queues and returns.
+var alertSinks []func(title, body string)
+
+// alert tells the owner something happened: as a desktop notification when
+// desktop is set (and --no-notify isn't), and to every alert sink.
+func (s *share) alert(title, body string, desktop bool) {
+	if desktop && !s.cfg.NoNotify {
+		go notify(title, body)
+	}
+	for _, sink := range alertSinks {
+		sink(title, body)
+	}
+}
+
 // notify sends a desktop notification; silently a no-op when unsupported.
 func notify(title, body string) {
 	switch runtime.GOOS {
@@ -139,9 +145,4 @@ func freePort() (int, error) {
 	}
 	defer ln.Close()
 	return ln.Addr().(*net.TCPAddr).Port, nil
-}
-
-func fileExists(p string) bool {
-	fi, err := os.Stat(p)
-	return err == nil && !fi.IsDir()
 }

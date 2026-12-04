@@ -1,0 +1,109 @@
+# The wizard in the terminal UI
+
+**Status: built.** This was the plan; the numbers below are the measured ones, and `wizard_test.go` holds the code to them.
+
+Goal: build any share from `tshare tui` in as few keystrokes or clicks as the terminal allows, with every option reachable, and with keys that are the command-line flags you already know.
+
+## The idea in one line
+
+**The key for an option is its flag.** `-p` on the command line is `p` in the wizard. `--persist` is `-pe`. What you learn in one place works in the other, and the command the wizard is building is always on screen.
+
+## What was wrong before
+
+`tshare tui` (and `tshare -w`, which opens it with the option list expanded; `w` does the same inside it) lists all 93 options it offers and builds the command live. Two things cost keystrokes:
+
+- **Options are reached by moving.** To tick `--persist` by keyboard you arrow to it or filter for it. Ticking the fifth option in a section is five keys of travel.
+- **The hotkeys fight the flags.** Today `s` shares, `p` prints, `c` copies, `e` edits the target, `a` and `d` toggle the agent and dashboard, `q` quits, and `x` resets every option without asking. On the command line those same letters mean `--server`, `--password`, `--copy`, `--expires`, `--yt-audio`, `--qr`. Nothing transfers, and two single keys (`x`, `q`) throw work away.
+
+## The design
+
+### 1. One-letter flags are one key
+
+tshare has 15 one-letter flags; 14 are on the screen (`-b` is how the screen starts shares, so it isn't an option there). Each becomes that key, exactly:
+
+| Key | Flag | Key | Flag | Key | Flag |
+|---|---|---|---|---|---|
+| `p` | `--password` | `t` | `--tailnet` | `z` | `--zip` |
+| `e` | `--expires` | `l` | `--local` | `s` | `--server` |
+| `n` | `--max` | `u` | `--upload` | `g` | `--gamelink` |
+| `b` | `--bg` | `i` | `--blackhole` | `a` | `--yt-audio` |
+| `q` | `--qr` | `c` | `--copy` | `Y` | `--yt-dlp` |
+
+A switch flips. A flag with a value puts the cursor in it.
+
+### 2. Every other flag is `-` and a few letters
+
+Press `-` and type letters of the flag's name. Letters match the start of the name's words, so `--copyparty-bin` is `-cb` and `--ollama-max-tokens` is `-ot`. The flag is taken **the moment the letters fit only one**, with no ⏎; ⏎ takes the one at the top of the list (an exact name first, then the shortest). A one-letter flag typed here means what it does on the command line: `-i` is `--blackhole`, not `--inline`. The list narrows as you type and shows each flag's explanation, so nothing needs memorising.
+
+Measured against the 93 options on the screen:
+
+| Keys, including the `-` | Options |
+|---|---|
+| 1 (the one-letter flags) | 14 |
+| 2–3 | 53 |
+| 4 | 21 |
+| 5 or more | 5 |
+
+That's an average of 3.1 keys and 88 of 93 options in four keys or fewer. The slow ones are flags whose whole name begins another flag's (`--root`/`--room`, `--copyparty`, `--no-copyparty`). Six of the four-key ones end in ⏎ (`-la⏎` for `--lan`, `-ol⏎` for `--ollama`): the letters put them at the top of the list. Each row on screen shows its keys, `?` lists them all, and `tshare -w | cat` prints them beside each option.
+
+A new flag can make older ones slower, and the test pins these numbers so that's a decision. The Reticulum flags were one: `--notify-rns` shares `-nr` with `--no-repl` and `--rns-to` shares `-rn` with `--room-name`, so those two went from three keys to four (`-nre`, `-rna`) rather than give the new flags less readable names.
+
+This is close to the floor. One keystroke can address about 60 keys' worth of choices and there are 93 options, so some must take two; names have to stay recognisable, so codes like `-7` are out.
+
+### 3. Values without typing them
+
+- **Presets.** Pressing a value flag's key again steps through its common values: `e` `e` is `--expires 1d` (1h → 1d → 1w → 30d → never → off). Digits typed right after start a value of your own. `-n`, `--max-rate` and `--ollama-max-tokens` have presets too. With the mouse, expiry's presets are chips: one click, and a second click clears it.
+- **Generated passwords.** `p` then ⏎ on an empty field (or the **[generate]** chip) mints a strong password, four groups of four, and copies link and password together when the share starts.
+- **Target.** Given on the command line (`tshare tui ~/blog`), dropped onto the window, or typed with Tab completing paths. Zero keys in the first two cases.
+
+### 4. Actions never share a key with a flag
+
+| Key | Action |
+|---|---|
+| ⏎ | Share (start it in the background) |
+| `1`–`9` | Copy the link of share 1–9. Press again for its next link (LAN, download, join). |
+| Tab, arrows, Space | Move, and tick or press what's focused |
+| `/` | Filter the option list |
+| `?` | Help |
+| Esc | Leave a field, clear the filter, then quit. Asks first if a share is half built. Ctrl-C quits at once. |
+| `!` | Run in this terminal instead of the background (what `--p2p` needs) |
+
+The dashboard and the login agent stay as header switches, reached by click or Tab. No letter resets or quits.
+
+### 5. The command line is also an input
+
+The `$ tshare …` line at the bottom is editable. Paste or type a whole command and the boxes tick themselves, using the real flag parser. This already works for arguments given at launch (`tshare tui -p x ~/blog` opens with `-p` ticked); the plan extends it to the line itself. It is the last step of "as similar to the args as possible": the args are literally accepted.
+
+### 6. One click for everything by mouse
+
+Every option is a checkbox, every preset a chip, Share a button. This is in place today and stays.
+
+## What it costs to share, in keys
+
+After the target is set, counting every key:
+
+| Share | Before (keyboard) | Now | Mouse |
+|---|---|---|---|
+| Defaults | 1 (`s`) | 1 (⏎) | 1 |
+| Password (generated) + 1 day | about 14 | 5 (`p` ⏎ `e` `e` ⏎) | 4 |
+| Website at the root, tailnet only, survives reboots | about 12, with a filter | 10 (`-root` `t` `-pe` ⏎) | 4 |
+| Ollama, two models, 50k-token budget | about 40 | 14 + the values (`-ol⏎` `-om⏎`small,big⏎ `-ot`50000⏎ ⏎) | 6 + the values |
+
+## How it's built
+
+1. **Shortcuts in the catalogue** (`catalog.go`: `abbreviates`, `finder`, `shortcuts`). Computed from the real flag set like everything else there, so a new flag gets keys with no list to update.
+2. **Key dispatch** (`tui.go`: `key`, `pressFlag`, `findKey`). Letters go to flags, actions to the keys in section 4, `-` to the finder.
+3. **Presets and generated passwords** (`optPresets`, `stepPreset`, `genPassword`).
+4. **Editable command line** (`applyCommand`, with `parseBuilder` and `shellWords`): the same parser that prefills from launch arguments, strict here, so a typo is reported rather than dropped. Values are kept as typed (`-e 1w`, not `168h0m0s`).
+5. **Docs and the on-screen legend.** The keys row shows the flags; `?` lists every shortcut.
+
+`wizard_test.go` checks that typing every option's shortcut on a fresh screen takes exactly that option and nothing else, pins the totals above (so a new flag that makes others slower is noticed), and runs each row of the cost table with its key budget. The end-to-end test drives the same keys in a real terminal.
+
+## What changes for someone used to the old keys
+
+`s` (share) is now ⏎, and `q` (quit) is Esc. The first press of `s` or `q` in a session says so ("s is --server here, as on the command line; it used to share") and does nothing else; the second takes the flag. `e` (type the target) is now `--expires`: press space on the target, or ⏎ with no target. `r` (run here) is `!`. `c` and `x` are gone: [copy cmd] copies, and editing the command line to just `tshare` resets everything.
+
+## Not in this plan
+
+- Subcommands that aren't shares (`ls`, `rm`, `doctor`, `cleanup`): the screen already shows shares with their own buttons.
+- A second screen or a step-by-step flow. One screen, one command line.

@@ -1,0 +1,154 @@
+//go:build unix
+
+package main
+
+import (
+	"flag"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParseHelpRows(t *testing.T) {
+	text := `SECURITY FLAGS
+  -p, --password <pw>     require a password (HTTP Basic)
+                          (or set env TSHARE_PASSWORD)
+      --abuse-contact <s> show a takedown line
+      --mirotalk-dir/-port   where it lives / its port
+
+DOWNLOADS & STREAMS (URLs, yt-dlp, stdin)
+  -Y, --yt-dlp            force yt-dlp
+`
+	got := map[string]helpEntry{}
+	for _, e := range parseHelp(text) {
+		for _, n := range e.names {
+			got[n] = e
+		}
+	}
+	pw := got["password"]
+	if pw.hint != "<pw>" || pw.section != "SECURITY FLAGS" || !strings.Contains(pw.desc, "TSHARE_PASSWORD") {
+		t.Errorf("password row: %+v", pw)
+	}
+	if got["p"].desc != pw.desc {
+		t.Error("-p and --password are one row")
+	}
+	if ab := got["abuse-contact"]; ab.hint != "<s>" || ab.desc != "show a takedown line" {
+		t.Errorf("one-space row: hint=%q desc=%q", ab.hint, ab.desc)
+	}
+	if got["mirotalk-port"].desc != "where it lives / its port" {
+		t.Error("--x-dir/-port should document both --x-dir and --x-port")
+	}
+	if got["yt-dlp"].section != "DOWNLOADS & STREAMS" {
+		t.Errorf("a heading with a lowercase parenthetical: section=%q", got["yt-dlp"].section)
+	}
+}
+
+// Every real option is a wizard row, aliases fold into one row, and every row
+// is explained by --help — so a new flag without docs fails here.
+func TestCatalogCoversEveryOption(t *testing.T) {
+	opts := catalogOptions()
+	owner := map[string]*option{}
+	for _, o := range opts {
+		for _, n := range o.names {
+			if owner[n] != nil {
+				t.Errorf("--%s is in two rows", n)
+			}
+			owner[n] = o
+		}
+		if o.desc == "(not described in --help)" {
+			t.Errorf("%s has no explanation in --help — add a row to usageText", o.label())
+		}
+		if o.section == otherSection {
+			t.Errorf("%s isn't under any --help section", o.label())
+		}
+	}
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	registerFlags(fs, defaultConfig())
+	fs.VisitAll(func(f *flag.Flag) {
+		if !strings.HasPrefix(f.Name, "__") && !wizardFlag(f.Name) && owner[f.Name] == nil {
+			t.Errorf("--%s is missing from the catalogue", f.Name)
+		}
+	})
+	if o := owner["password"]; o == nil || o != owner["p"] || o.primary != "password" || !o.secret {
+		t.Error("-p/--password should be one secret row led by --password")
+	}
+	if o := owner["site"]; o == nil || o != owner["web"] {
+		t.Error("--site/--web should be one row")
+	}
+}
+
+func TestBuilderComposesTheCommand(t *testing.T) {
+	site := t.TempDir()
+	os.WriteFile(filepath.Join(site, "index.html"), []byte("<h1>x</h1>"), 0o644)
+	file := filepath.Join(t.TempDir(), "report.pdf")
+	os.WriteFile(file, []byte("%PDF"), 0o644)
+
+	// prefilled from the command line; a website folder means `tshare host`
+	w := newBuilder([]string{"--webwiz", "-p", "hunter2", "--root", site})
+	if !w.host {
+		t.Fatal("a website folder should default to website mode")
+	}
+	got := strings.Join(w.argv(), " ")
+	if want := "host " + site + " --password hunter2 --root"; got != want {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+	if line := w.commandLine(true); strings.Contains(line, "hunter2") || !strings.Contains(line, "••••••") {
+		t.Errorf("preview leaks the password: %q", line)
+	}
+	if line := w.commandLine(false); !strings.Contains(line, "hunter2") {
+		t.Errorf("the printed command must work: %q", line)
+	}
+	if got := strings.Join(newBuilder([]string{site, "-w", "-p", "x"}).argv(), " "); got != "host "+site+" --password x" {
+		t.Errorf("-w should open the wizard, not be an option in it: %q", got)
+	}
+
+	// a file is a plain share; an option that's ON by default emits =false
+	w = newBuilder([]string{file})
+	if w.host {
+		t.Error("a file is not website mode")
+	}
+	for _, o := range w.opts {
+		if o.primary == "copy" {
+			if !o.on {
+				t.Fatal("--copy is on by default, so it starts ticked")
+			}
+			o.on = false
+		}
+	}
+	if got := strings.Join(w.argv(), " "); got != "--copy=false "+file {
+		t.Errorf("argv = %q", got)
+	}
+}
+
+// Every front end asks one list which shares need no path. A flag missing from
+// it can be ticked but never started ("set a target first").
+func TestSharesThatNeedNoTarget(t *testing.T) {
+	for _, name := range noTargetFlags {
+		b := newBuilder(nil)
+		if b.find(name) == nil {
+			t.Fatalf("--%s is listed as needing no target but isn't an option", name)
+		}
+		if b.needsNoTarget() {
+			t.Fatal("nothing ticked: a target is needed")
+		}
+		if err := b.set(name, true); err != nil {
+			t.Fatalf("--%s: %v", name, err)
+		}
+		if !b.needsNoTarget() {
+			t.Errorf("--%s ticked should need no target", name)
+		}
+	}
+	for _, args := range [][]string{{"-u"}, {"-i"}, {"--ollama"}, {"-p", "x", "--hub"}, {"--room=standup"}} {
+		if !argsNeedNoTarget(args) {
+			t.Errorf("%v should need no target", args)
+		}
+	}
+	for _, args := range [][]string{nil, {"-p", "x"}, {"--ollama-models", "small"}, {"-e", "1d", "--persist"}} {
+		if argsNeedNoTarget(args) {
+			t.Errorf("%v still needs a target", args)
+		}
+	}
+}

@@ -1,0 +1,683 @@
+//go:build unix && !notui
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
+
+// ---------------------------------------------------------------------------
+// harness: a TUI with no terminal, and a screen that replays what it draws
+
+// screen is a just-enough terminal: cursor addressing, line and screen clears,
+// and wide characters taking two columns. Everything else the TUI emits
+// (colours, mode switches, clipboard) changes nothing on the grid.
+type screen struct {
+	w, h int
+	grid [][]string // grid[y][x]: the character there; "" is the right half of a wide one
+	x, y int
+	osc  []string // OSC payloads seen (the terminal-clipboard copies)
+}
+
+func newScreen(h, w int) *screen {
+	s := &screen{w: w, h: h}
+	s.clear()
+	return s
+}
+
+func (s *screen) clear() {
+	s.grid = make([][]string, s.h)
+	for y := range s.grid {
+		s.grid[y] = blankLine(s.w)
+	}
+}
+
+func blankLine(w int) []string {
+	l := make([]string, w)
+	for i := range l {
+		l[i] = " "
+	}
+	return l
+}
+
+func (s *screen) write(out string) {
+	for len(out) > 0 {
+		switch {
+		case strings.HasPrefix(out, "\x1b]"): // OSC … BEL
+			end := strings.IndexByte(out, 0x07)
+			if end < 0 {
+				return
+			}
+			s.osc = append(s.osc, out[2:end])
+			out = out[end+1:]
+		case strings.HasPrefix(out, "\x1b["):
+			i := 2
+			for i < len(out) && (out[i] < 0x40 || out[i] > 0x7e) {
+				i++
+			}
+			params, final := out[2:i], out[i]
+			out = out[i+1:]
+			switch {
+			case final == 'H':
+				row, col, _ := strings.Cut(params, ";")
+				s.y, _ = strconv.Atoi(row)
+				s.x, _ = strconv.Atoi(col)
+				s.y, s.x = s.y-1, s.x-1
+			case final == 'K' && params == "2":
+				if s.y >= 0 && s.y < s.h {
+					s.grid[s.y] = blankLine(s.w)
+				}
+			case final == 'J' && params == "2":
+				s.clear()
+			}
+		default:
+			r, size := utf8.DecodeRuneInString(out)
+			out = out[size:]
+			cw := displayWidth(string(r))
+			if cw == 0 || s.y < 0 || s.y >= s.h {
+				continue
+			}
+			if s.x+cw > s.w { // no-wrap mode: what doesn't fit is dropped
+				s.x = s.w
+				continue
+			}
+			s.grid[s.y][s.x] = string(r)
+			if cw == 2 {
+				s.grid[s.y][s.x+1] = ""
+			}
+			s.x += cw
+		}
+	}
+}
+
+// at reads n columns starting at 1-based column x on 1-based row y.
+func (s *screen) at(y, x, n int) string {
+	if y < 1 || y > s.h {
+		return ""
+	}
+	end := min(x-1+n, s.w)
+	return strings.Join(s.grid[y-1][x-1:end], "")
+}
+
+func (s *screen) line(y int) string { return strings.TrimRight(s.at(y, 1, s.w), " ") }
+
+func (s *screen) all() string {
+	var b strings.Builder
+	for y := 1; y <= s.h; y++ {
+		b.WriteString(s.line(y) + "\n")
+	}
+	return b.String()
+}
+
+type rig struct {
+	*tui
+	t        *testing.T
+	out      bytes.Buffer
+	copied   []string
+	opened   []string
+	launched [][]string
+	h, w     int
+}
+
+var testShares = []stateRec{
+	{ID: "aaaaaa", Mode: "file", Title: "report.pdf", URL: "https://h.ts.net/tok1/report.pdf",
+		LAN: "http://10.0.0.2:5000/tok1/report.pdf", Password: true},
+	{ID: "bbbbbb", Mode: "site", Title: "game", URL: "https://h.ts.net/g/",
+		GameJoin: "https://h.ts.net/g/#gnjoin=1", GameHost: "https://h.ts.net/g/#gnhost=1"},
+	{ID: "cccccc", Mode: "server", Title: ollamaTitle, URL: "https://h.ts.net/tok3/"},
+}
+
+// newRig builds a TUI over a fixed-size fake terminal, with its own HOME so
+// nothing on the real machine (shares, the login agent) is read or touched.
+func newRig(t *testing.T, h, w int, args ...string) *rig {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	r := &rig{t: t, h: h, w: w}
+	r.tui = newTUI(newBuilder(args), false)
+	r.tui.out, r.tui.color, r.tui.osc52 = &r.out, false, false
+	r.tui.size = func() (int, int) { return r.h, r.w }
+	r.tui.copyFn = func(s string) bool { r.copied = append(r.copied, s); return true }
+	r.tui.openFn = func(s string) { r.opened = append(r.opened, s) }
+	r.tui.launchFn = func(argv []string) (stateRec, error) {
+		r.launched = append(r.launched, argv)
+		return stateRec{ID: "newone", Mode: "file", Title: "new", URL: "https://h.ts.net/new/"}, nil
+	}
+	r.tui.liveFn = func() []stateRec { return append([]stateRec(nil), testShares...) }
+	r.tui.shares = r.tui.liveFn()
+	return r
+}
+
+// started is the share ⏎ launched, once its background start has reported back.
+func (r *rig) started() []string {
+	r.t.Helper()
+	select {
+	case done := <-r.post:
+		done()
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("no share was started")
+	}
+	return r.launched[len(r.launched)-1]
+}
+
+// frame renders and returns the screen as a terminal would show it.
+func (r *rig) frame() *screen {
+	r.t.Helper()
+	r.out.Reset()
+	r.render()
+	s := newScreen(r.h, r.w)
+	s.write(r.out.String())
+	return s
+}
+
+func (r *rig) keys(ks ...string) {
+	for _, k := range ks {
+		r.key(k)
+	}
+}
+
+// screenPos is where a widget is on screen right now (ok=false if scrolled off).
+func (r *rig) screenPos(id string) (x, y int, w placed, ok bool) {
+	r.t.Helper()
+	r.layout()
+	i := r.index(id)
+	if i < 0 {
+		r.t.Fatalf("no widget %q on this frame", id)
+	}
+	w = r.widgets[i]
+	switch w.region {
+	case 0:
+		return w.x, w.line + 1, w, true
+	case 1:
+		row := w.line - r.scroll
+		return w.x, len(r.head) + 1 + row, w, row >= 0 && row < r.bodyH()
+	}
+	return w.x, r.h - len(r.foot) + w.line + 1, w, true
+}
+
+func (r *rig) click(id string) {
+	r.t.Helper()
+	x, y, w, ok := r.screenPos(id)
+	if !ok {
+		r.t.Fatalf("widget %q is scrolled out of view", id)
+	}
+	r.key(fmt.Sprintf("\x1b[<0;%d;%dM", x+w.w/2, y))
+	r.key(fmt.Sprintf("\x1b[<0;%d;%dm", x+w.w/2, y)) // and the release
+}
+
+func (r *rig) opt(name string) *option {
+	r.t.Helper()
+	o := r.find(name)
+	if o == nil {
+		r.t.Fatalf("no option %q", name)
+	}
+	return o
+}
+
+// ---------------------------------------------------------------------------
+
+// The promise the frame model makes: what is drawn at a widget's position is
+// that widget. If these ever disagree, clicks land on the wrong thing.
+func TestTUIDrawsWidgetsWhereItSaysTheyAre(t *testing.T) {
+	for _, size := range [][2]int{{30, 110}, {24, 80}, {18, 64}, {50, 200}} {
+		r := newRig(t, size[0], size[1], "/tmp")
+		r.expand = true
+		scr := r.frame()
+		seen := 0
+		for _, w := range r.widgets {
+			x, y, _, ok := r.screenPos(w.id)
+			if !ok {
+				continue
+			}
+			seen++
+			want := strings.TrimRight(stripANSI(w.text), " ")
+			if got := strings.TrimRight(scr.at(y, x, w.w), " "); got != want && x+w.w-1 <= size[1] {
+				t.Errorf("%dx%d: widget %q at row %d col %d shows %q, want %q", size[0], size[1], w.id, y, x, got, want)
+			}
+		}
+		if seen < 15 {
+			t.Errorf("%dx%d: only %d widgets on screen", size[0], size[1], seen)
+		}
+		// and no two widgets on a line overlap, or a click would be ambiguous
+		for i, a := range r.widgets {
+			for _, b := range r.widgets[i+1:] {
+				if a.region == b.region && a.line == b.line && a.x < b.x+b.w && b.x < a.x+a.w {
+					t.Errorf("%dx%d: %q and %q overlap", size[0], size[1], a.id, b.id)
+				}
+			}
+		}
+	}
+}
+
+// "All links copied by clicking the emoji, for all types."
+func TestTUIClickAnEmojiToCopyThatLink(t *testing.T) {
+	r := newRig(t, 30, 120)
+	scr := r.frame()
+	for _, sh := range testShares {
+		for i, l := range shareLinks(sh) {
+			id := fmt.Sprintf("s:%s:%d", sh.ID, i)
+			x, y, w, _ := r.screenPos(id)
+			if got := strings.TrimSpace(scr.at(y, x, w.w)); got != l.Icon {
+				t.Errorf("%s %s: the screen shows %q there, want %s", sh.Title, l.Label, got, l.Icon)
+			}
+			r.copied = nil
+			r.click(id)
+			if len(r.copied) != 1 || r.copied[0] != l.URL {
+				t.Errorf("clicking %s on %s copied %q, want %q", l.Icon, sh.Title, r.copied, l.URL)
+			}
+			if !strings.Contains(r.status, l.URL) {
+				t.Errorf("the status line should say what was copied: %q", r.status)
+			}
+		}
+	}
+	// the three kinds the request names: a file has LAN + download, a game has join + host
+	labels := func(r stateRec) string {
+		var out []string
+		for _, l := range shareLinks(r) {
+			out = append(out, l.Label)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := labels(testShares[0]); got != "link,LAN,download" {
+		t.Errorf("file share links = %s", got)
+	}
+	if got := labels(testShares[1]); got != "link,join,host" {
+		t.Errorf("game share links = %s", got)
+	}
+	if shareIcon(testShares[2]) != "🦙" {
+		t.Errorf("an Ollama share's icon = %s", shareIcon(testShares[2]))
+	}
+	// the URL text copies too; open opens; a click on empty space does nothing
+	r.copied = nil
+	r.click("s:aaaaaa:url")
+	r.click("s:aaaaaa:open")
+	if len(r.copied) != 1 || r.copied[0] != testShares[0].URL || len(r.opened) != 1 || r.opened[0] != testShares[0].URL {
+		t.Errorf("url/open: copied %q opened %q", r.copied, r.opened)
+	}
+	before := len(r.copied)
+	r.key("\x1b[<0;119;8M")
+	if len(r.copied) != before || r.mode != "" {
+		t.Error("a click on nothing must do nothing")
+	}
+}
+
+func TestTUICheckboxesBuildTheCommand(t *testing.T) {
+	r := newRig(t, 30, 110, "/tmp")
+	r.frame()
+	r.click("q:persist")
+	r.click("q:tailnet")
+	if !r.opt("persist").on || !r.opt("tailnet").on {
+		t.Fatal("clicking a checkbox should tick it")
+	}
+	r.click("q:tailnet")
+	if r.opt("tailnet").on {
+		t.Fatal("clicking it again should untick it")
+	}
+	// a valued option: click → type → ⏎, and the value never shows on screen
+	r.click("q:password")
+	if r.mode != "edit" {
+		t.Fatalf("clicking password should ask for one, mode=%q", r.mode)
+	}
+	r.keys("h", "u", "n", "t", "e", "r", "2")
+	scr := r.frame()
+	if strings.Contains(scr.all(), "hunter2") {
+		t.Error("the password is visible while being typed")
+	}
+	r.key("\r")
+	scr = r.frame()
+	if !r.opt("password").on || r.opt("password").value != "hunter2" || strings.Contains(scr.all(), "hunter2") {
+		t.Errorf("password not set, or shown on screen: on=%v", r.opt("password").on)
+	}
+	if got := r.commandLine(false); got != "tshare host /tmp --password hunter2 --persist" && got != "tshare --password hunter2 --persist /tmp" {
+		t.Errorf("command = %q", got)
+	}
+	if !strings.Contains(scr.all(), "--password ••••••") {
+		t.Errorf("the command preview should mask the password:\n%s", scr.all())
+	}
+	// expiry is chips: one click picks one, a second clears it; space on its
+	// label types any other value
+	r.frame()
+	r.click("q:expires=1d")
+	if o := r.opt("expires"); !o.on || o.value != "1d" {
+		t.Errorf("the 1d chip gave expiry %q", o.value)
+	}
+	r.click("q:expires=1d")
+	if r.opt("expires").on {
+		t.Error("clicking the chosen chip again should clear it")
+	}
+	r.focus = "q:expires"
+	r.keys(" ", "\x15", "9", "0", "m", "\r")
+	if o := r.opt("expires"); o.value != "90m" {
+		t.Errorf("typed expiry = %q, want 90m", o.value)
+	}
+	if r.frame(); r.index("q:expires=90m") < 0 {
+		t.Error("a value of your own should show as a chip too")
+	}
+	// the flag's key re-opens a set value; esc cancels without changing it
+	r.keys("p", "x", "\x1b")
+	if o := r.opt("password"); o.value != "hunter2" || !o.on || r.mode != "" {
+		t.Errorf("esc should cancel the edit: value=%q on=%v mode=%q", o.value, o.on, r.mode)
+	}
+	// clicking a set value's box unticks it, keeping the value for next time
+	r.click("q:password")
+	if o := r.opt("password"); o.on || strings.Contains(r.commandLine(false), "password") {
+		t.Error("clicking a ticked value should untick it")
+	}
+	// a value longer than the window shows its end, where the cursor is
+	r.opt("expires").on = false
+	r.focus = "target"
+	r.key(" ")
+	r.keys(splitKeys(strings.Repeat("a", 200) + "/the-end")...)
+	scr = r.frame()
+	if !strings.Contains(scr.all(), "/the-end") {
+		t.Errorf("typing past the window edge should keep the end in view:\n%s", scr.line(r.h-1))
+	}
+	r.key("\x1b")
+}
+
+func TestTUIKeyboardReachesEverything(t *testing.T) {
+	r := newRig(t, 24, 90, "/tmp")
+	r.expand = true
+	r.frame()
+	// walking right from the first widget visits every widget once, in order
+	r.focus = r.widgets[0].id
+	visited := map[string]bool{r.focus: true}
+	for i := 0; i < len(r.widgets)+5; i++ {
+		r.key("\t")
+		r.frame()
+		visited[r.focus] = true
+	}
+	if len(visited) != len(r.widgets) {
+		t.Errorf("tab reached %d of %d widgets", len(visited), len(r.widgets))
+	}
+	// walking down from the top reaches the last option, scrolling as it goes,
+	// and the focused widget is always on screen
+	r.focus, r.scroll = "target", 0
+	for i := 0; i < 400; i++ {
+		r.key("\x1b[B")
+		if _, _, w, ok := r.screenPos(r.focus); !ok {
+			t.Fatalf("focus moved to %q, which is off screen (scroll %d, line %d)", r.focus, r.scroll, w.line)
+		}
+	}
+	if r.widgets[r.index(r.focus)].region != 2 {
+		t.Errorf("↓ should end on the bottom row of buttons, ended on %q", r.focus)
+	}
+	for i := 0; i < 400; i++ {
+		r.key("\x1b[A")
+	}
+	if r.widgets[r.index(r.focus)].region != 0 {
+		t.Errorf("↑ should end in the header, ended on %q", r.focus)
+	}
+	// a scrolled click still hits the row under the pointer
+	r.focus, r.scroll = "target", 0
+	for i := 0; i < 30; i++ {
+		r.key("\x1b[<65;10;10M") // wheel down
+	}
+	r.frame()
+	if r.scroll == 0 {
+		t.Fatal("the wheel should scroll the option list")
+	}
+	var target placed
+	for _, w := range r.widgets {
+		if w.region == 1 && strings.HasPrefix(w.id, "o:") && w.line >= r.scroll+3 && target.id == "" {
+			target = w
+		}
+	}
+	o := r.opt(strings.TrimPrefix(target.id, "o:"))
+	if !o.isBool {
+		o = nil
+	}
+	if o != nil {
+		was := o.on
+		r.click(target.id)
+		if o.on == was {
+			t.Errorf("clicking %s after scrolling didn't toggle it", target.id)
+		}
+	}
+}
+
+func TestTUIFilterNarrowsTheOptions(t *testing.T) {
+	r := newRig(t, 30, 100)
+	r.frame()
+	r.keys("/", "o", "l", "l", "a", "m", "a", "\r")
+	scr := r.frame()
+	n := 0
+	for _, w := range r.widgets {
+		if strings.HasPrefix(w.id, "o:") {
+			n++
+			if !strings.Contains(w.id, "ollama") && !strings.Contains(strings.ToLower(r.opt(strings.TrimPrefix(w.id, "o:")).desc), "ollama") {
+				t.Errorf("filter %q left %s on screen", r.filter, w.id)
+			}
+		}
+	}
+	if n < 4 || !strings.Contains(scr.all(), "--ollama-models") {
+		t.Errorf("filtering for ollama should leave its options (%d shown)", n)
+	}
+	r.keys("/", "\x1b") // esc clears it
+	r.frame()
+	if r.filter != "" {
+		t.Error("esc should clear the filter")
+	}
+}
+
+// w is -w: the key that shows every option is the flag that opens with them.
+func TestTUIWShowsEveryOption(t *testing.T) {
+	r := newRig(t, 30, 100)
+	if !strings.Contains(r.frame().all(), "all 93 options w") {
+		t.Error("the option list should show its key")
+	}
+	r.key("w")
+	scr := r.frame()
+	if !r.expand || !strings.Contains(scr.all(), "▾ all") || r.index("o:persist") < 0 {
+		t.Fatalf("w should show every option: expand=%v", r.expand)
+	}
+	r.key("w")
+	if r.frame(); r.expand || r.index("o:persist") >= 0 {
+		t.Error("w again should fold them")
+	}
+}
+
+// Dropping a file on a terminal pastes its path, quoted or backslash-escaped.
+func TestTUIDropAFileToSetTheTarget(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "my file.txt")
+	os.WriteFile(path, []byte("x"), 0o644)
+	for _, pasted := range []string{path, "'" + path + "'", strings.ReplaceAll(path, " ", `\ `) + " "} {
+		r := newRig(t, 30, 100)
+		r.frame()
+		keys := append([]string{"\x1b[200~"}, splitKeys(pasted)...)
+		r.keys(append(keys, "\x1b[201~")...)
+		if r.target != path {
+			t.Errorf("dropping %q set the target to %q, want %q", pasted, r.target, path)
+		}
+	}
+	// pasted keys must never run as commands: a paste containing "q" doesn't quit
+	r := newRig(t, 30, 100)
+	r.keys(append(append([]string{"\x1b[200~"}, splitKeys("q s r x")...), "\x1b[201~")...)
+	if r.action != "" {
+		t.Errorf("pasted text ran as a hotkey: action=%q", r.action)
+	}
+}
+
+func TestTUIStopAsksFirst(t *testing.T) {
+	r := newRig(t, 30, 110)
+	r.frame()
+	r.click("s:aaaaaa:stop")
+	scr := r.frame()
+	if r.mode != "confirm" || !strings.Contains(scr.all(), "Stop sharing") {
+		t.Fatalf("stop should ask first: mode=%q", r.mode)
+	}
+	r.key("n")
+	if r.mode != "" || r.busy != "" || r.status != "cancelled" {
+		t.Errorf("n should cancel: mode=%q busy=%q status=%q", r.mode, r.busy, r.status)
+	}
+	// with no target, ⏎ asks for one instead of starting anything
+	r.key("\r")
+	if r.busy != "" || len(r.launched) != 0 || r.mode != "edit" || r.editID != "target" {
+		t.Errorf("share with no target: busy=%q mode=%q editing %q", r.busy, r.mode, r.editID)
+	}
+}
+
+// Any window size, mid-edit or not: never a panic, never a row wider than the
+// window, and a too-small window says so.
+func TestTUISurvivesAnyWindowSize(t *testing.T) {
+	r := newRig(t, 30, 100, "/tmp")
+	r.expand = true
+	for h := 1; h <= 40; h += 3 {
+		for w := 1; w <= 170; w += 7 {
+			r.h, r.w = h, w
+			scr := r.frame()
+			r.keys("\x1b[B", "\t", "-", "o", "\x1b", "p") // the finder, then a field
+			r.keys(splitKeys("a long value typed mid-resize, well past any narrow window's edge")...)
+			r.frame()
+			if w < tuiMinW || h < tuiMinH {
+				if h >= 1 && w >= 30 && !strings.Contains(scr.line(1), "needs a window") {
+					t.Errorf("%dx%d: should say the window is too small, shows %q", h, w, scr.line(1))
+				}
+				continue
+			}
+			for _, rows := range [][]row{r.head, r.body, r.foot} {
+				for _, row := range rows {
+					if rowWidth(row) > w {
+						t.Fatalf("%dx%d (mode %q): a row is %d columns wide: %q", h, w, r.mode, rowWidth(row), rowText(row))
+					}
+				}
+			}
+			// every share keeps its buttons at every width
+			for _, sh := range testShares {
+				for _, part := range []string{":0", ":open", ":qr", ":stop"} {
+					if r.index("s:"+sh.ID+part) < 0 {
+						t.Fatalf("%dx%d: share %s lost its %s", h, w, sh.Title, part)
+					}
+				}
+			}
+			if r.mode != "" { // leave whatever the keys opened, so sizes don't pile up state
+				r.key("\x1b")
+			}
+			r.action = ""
+		}
+	}
+}
+
+func rowText(r row) string {
+	var b strings.Builder
+	for _, c := range r {
+		b.WriteString(stripANSI(c.text))
+	}
+	return b.String()
+}
+
+func TestTUIOverSSHCopiesThroughTheTerminal(t *testing.T) {
+	r := newRig(t, 30, 110)
+	r.osc52 = true
+	r.frame()
+	r.out.Reset()
+	r.click("s:aaaaaa:0")
+	scr := newScreen(30, 110)
+	scr.write(r.out.String())
+	// base64("https://h.ts.net/tok1/report.pdf")
+	if len(r.copied) != 0 || len(scr.osc) != 1 || !strings.HasPrefix(scr.osc[0], "52;c;aHR0cHM6Ly9oLnRzLm5ldC90b2sxL3JlcG9ydC5wZGY") {
+		t.Errorf("over SSH the link should go to the terminal's clipboard (OSC 52): copied=%q osc=%q", r.copied, scr.osc)
+	}
+}
+
+func TestTUIWithoutATerminalPrintsEverything(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var b bytes.Buffer
+	newBuilder(nil).printChecklist(&b)
+	out := b.String()
+	for _, want := range []string{webSection, "--root", "--persist", "--ollama", "SECURITY FLAGS", "$ tshare"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("checklist is missing %q", want)
+		}
+	}
+	if strings.Index(out, webSection) > strings.Index(out, "SECURITY FLAGS") {
+		t.Error("the website section should come first")
+	}
+	b.Reset()
+	printGlance(&b)
+	if !strings.Contains(b.String(), "nothing shared right now") {
+		t.Errorf("printGlance with no shares: %q", b.String())
+	}
+}
+
+func TestSplitKeys(t *testing.T) {
+	got := splitKeys("\x1b[Bj \x1b[5~é\r\x1b[<0;12;7M\x1b[200~")
+	want := []string{"\x1b[B", "j", " ", "\x1b[5~", "é", "\r", "\x1b[<0;12;7M", "\x1b[200~"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Errorf("splitKeys = %q, want %q", got, want)
+	}
+	if btn, x, y, press, ok := parseMouse("\x1b[<0;12;7M"); !ok || btn != 0 || x != 12 || y != 7 || !press {
+		t.Errorf("parseMouse press = %d %d %d %v %v", btn, x, y, press, ok)
+	}
+	if _, _, _, press, ok := parseMouse("\x1b[<0;12;7m"); !ok || press {
+		t.Error("a lowercase m is a release")
+	}
+}
+
+func TestTextHelpers(t *testing.T) {
+	for in, want := range map[string]int{"abc": 3, "📋": 2, "🦙x": 3, "é": 1, "[✓]": 3, "": 0} {
+		if got := displayWidth(in); got != want {
+			t.Errorf("displayWidth(%q) = %d, want %d", in, got, want)
+		}
+	}
+	if got := fitW("hello world", 8); got != "hello w…" || displayWidth(got) != 8 {
+		t.Errorf("fitW cut = %q", got)
+	}
+	if got := fitW("hi", 5); got != "hi   " {
+		t.Errorf("fitW pad = %q", got)
+	}
+	if got := fitW("📋📋📋", 5); displayWidth(got) != 5 {
+		t.Errorf("fitW must land on the exact width even when a wide character doesn't fit: %q", got)
+	}
+	if got := midTrunc("https://host.ts.net/aaaaaaaaaaaaaaaa/file.pdf", 24); utf8.RuneCountInString(got) != 24 ||
+		!strings.HasPrefix(got, "https://host") || !strings.HasSuffix(got, "le.pdf") {
+		t.Errorf("midTrunc = %q", got)
+	}
+	if cleanPath(`/a/my\ file.txt `) != "/a/my file.txt" || cleanPath(`"/a/b c"`) != "/a/b c" {
+		t.Error("cleanPath should undo a terminal's quoting")
+	}
+}
+
+// "Incoming messages become … a pane in tshare tui": the last few, newest
+// first, one row each, with nothing a stranger typed reaching the terminal.
+func TestTUIShowsMeshMessages(t *testing.T) {
+	r := newRig(t, 30, 110)
+	if len(recentMesh(3)) != 0 || strings.Contains(r.frame().all(), "MESH") {
+		t.Fatal("no messages: no pane")
+	}
+	dir := filepath.Join(os.Getenv("HOME"), ".tshare", "rns")
+	os.MkdirAll(dir, 0o700)
+	now := time.Now().Format(time.RFC3339)
+	var log strings.Builder
+	log.WriteString(`{"time":"` + now + `","from":"` + strings.Repeat("a", 32) + `","name":"old","text":"first","verified":true}` + "\n")
+	log.WriteString("not json\n")
+	log.WriteString(`{"time":"` + now + `","from":"` + strings.Repeat("b", 32) + `","name":"Alice","title":"hi","text":"evil \u001b[2J\u202ehere\nsecond line","verified":true}` + "\n")
+	log.WriteString(`{"time":"2020-01-02T12:00:00Z","from":"` + strings.Repeat("c", 32) + `","text":"who?"}` + "\n")
+	os.WriteFile(filepath.Join(dir, "messages.jsonl"), []byte(log.String()), 0o600)
+
+	r.mesh = recentMesh(2)
+	if len(r.mesh) != 2 || r.mesh[0].From[0] != 'c' || r.mesh[1].Name != "Alice" {
+		t.Fatalf("recentMesh(2) = %+v", r.mesh)
+	}
+	scr := r.frame().all()
+	for _, want := range []string{"MESH", "Jan 2  <cccccccc…> (unverified): who?", "  Alice: hi — evil [2J here second line"} {
+		if !strings.Contains(scr, want) {
+			t.Errorf("the pane should show %q:\n%s", want, scr)
+		}
+	}
+	if strings.Contains(r.out.String(), "\x1b[2J") || strings.Contains(r.out.String(), "\u202e") {
+		t.Error("a control sequence from a message reached the terminal")
+	}
+	r.click("mesh:1")
+	if len(r.copied) != 1 || r.copied[0] != strings.Repeat("b", 32) {
+		t.Errorf("clicking a message copied %q, want the sender's address", r.copied)
+	}
+}
