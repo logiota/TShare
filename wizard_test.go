@@ -191,8 +191,8 @@ func TestTUIKeysCostWhatThePlanSays(t *testing.T) {
 			return append(append([]stateRec(nil), testShares...), stateRec{ID: "newone", Mode: "file", URL: "https://h.ts.net/new/"})
 		}
 		budget(t, r, splitKeys("-noo\r"), 5)
-		if _, _, _, ok := r.screenPos("s:newone:0"); !ok || r.focus != "s:newone:0" {
-			t.Errorf("the new share should be focused and on screen (focus %q, scroll %d)", r.focus, r.scroll)
+		if _, _, _, ok := r.screenPos("s:newone:0"); !ok {
+			t.Errorf("the new share should be on screen (scroll %d)", r.scroll)
 		}
 	})
 	t.Run("website at the root, tailnet only, survives reboots: 10", func(t *testing.T) {
@@ -337,10 +337,9 @@ func TestTUICommandLineIsAnInput(t *testing.T) {
 	dir := t.TempDir()
 	r := newRig(t, 30, 110)
 	r.frame()
-	r.focus = "cmd"
-	r.key(" ")
+	r.key("$")
 	if r.mode != "edit" || r.editID != "cmd" || r.editBuf != "tshare" {
-		t.Fatalf("space on the command should edit it: mode=%q buffer=%q", r.mode, r.editBuf)
+		t.Fatalf("$ should edit the command: mode=%q buffer=%q", r.mode, r.editBuf)
 	}
 	r.keys(splitKeys(" -p 'two words' --persist " + dir + " -e 1w\r")...)
 	if r.mode != "" || r.target != dir || r.opt("password").value != "two words" ||
@@ -348,8 +347,7 @@ func TestTUICommandLineIsAnInput(t *testing.T) {
 		t.Fatalf("the boxes should follow the command: mode=%q target=%q status=%q", r.mode, r.target, r.status)
 	}
 	// the password is masked in the line; editing around it keeps it
-	r.focus = "cmd"
-	r.key(" ")
+	r.key("$")
 	if strings.Contains(r.editBuf, "two words") || !strings.Contains(r.editBuf, "••••••") {
 		t.Fatalf("the line being edited shows the password: %q", r.editBuf)
 	}
@@ -358,8 +356,7 @@ func TestTUICommandLineIsAnInput(t *testing.T) {
 		t.Errorf("a masked password should survive an edit: %q", r.opt("password").value)
 	}
 	// a mistake is said, and the line stays open to fix
-	r.focus = "cmd"
-	r.key(" ")
+	r.key("$")
 	r.keys(splitKeys(" --nope\r")...)
 	if r.mode != "edit" || !strings.Contains(r.status, "nope") {
 		t.Errorf("an unknown flag: mode=%q status=%q", r.mode, r.status)
@@ -379,7 +376,6 @@ func TestTUITabCompletesPaths(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, ".alpaca"), nil, 0o644)
 	r := newRig(t, 30, 110)
 	r.frame()
-	r.focus = "target"
 	r.key(" ")
 	r.keys(splitKeys(dir + "/al\t")...)
 	if r.editBuf != dir+"/alp" || !strings.Contains(r.status, "alpha/") || strings.Contains(r.status, "alpaca") {
@@ -436,5 +432,83 @@ func TestTUIHelpScrollsOnASmallWindow(t *testing.T) {
 	r.key("x")
 	if r.mode != "" {
 		t.Error("another key closes it")
+	}
+}
+
+// A share's digit makes o, q and x its keys for the next key only: after
+// anything else they are what they always are.
+func TestTUIShareKeysAreForTheNextKeyOnly(t *testing.T) {
+	r := newRig(t, 30, 110, "/tmp")
+	r.hinted["q"] = true // the old-key explanation is tested elsewhere
+	r.keys("2", "o")
+	if len(r.opened) != 1 || r.opened[0] != testShares[1].URL {
+		t.Fatalf("2 o should open the second share: %q", r.opened)
+	}
+	r.key("o") // no digit before it: o is no flag
+	if len(r.opened) != 1 || !strings.Contains(r.status, "isn't a flag") {
+		t.Errorf("o alone should open nothing: opened %q, status %q", r.opened, r.status)
+	}
+	r.keys("1", "t", "q") // t came between: q is --qr again
+	if !r.opt("tailnet").on || !r.opt("qr").on || r.mode != "" {
+		t.Errorf("1 t q should tick --tailnet and --qr: mode %q, status %q", r.mode, r.status)
+	}
+	r.keys("3", "x")
+	if r.mode != "confirm" || !strings.Contains(r.prompt, "Ollama") {
+		t.Fatalf("3 x should ask before stopping the third share: mode %q prompt %q", r.mode, r.prompt)
+	}
+	r.key("n")
+	if r.key("x"); r.mode != "" || !strings.Contains(r.status, "isn't a flag") {
+		t.Errorf("x alone should stop nothing: mode %q, status %q", r.mode, r.status)
+	}
+}
+
+// With no cursor to untick a box, a value's own key has to be able to take it
+// away again: emptying it turns the flag off.
+func TestTUIAValueIsRemovedByItsKey(t *testing.T) {
+	r := newRig(t, 30, 110, "/tmp")
+	pw := r.opt("password")
+	r.keys("p", "\r")
+	if !pw.on || len(pw.value) != 19 {
+		t.Fatalf("p ⏎ should make a password up: %q", pw.value)
+	}
+	r.keys("p", "\x15")
+	if scr := r.frame().all(); !strings.Contains(scr, "⏎ on empty removes it") {
+		t.Errorf("the prompt should say what ⏎ does now:\n%s", scr)
+	}
+	r.key("\r")
+	if pw.on || strings.Contains(r.commandLine(false), "password") || r.mode != "" {
+		t.Errorf("emptying a set password should remove it: on=%v value=%q", pw.on, pw.value)
+	}
+	r.keys(splitKeys("-mb5G\r")...)
+	if o := r.opt("max-bytes"); !o.on || o.value != "5G" {
+		t.Fatalf("-mb 5G: %q", o.value)
+	}
+	r.keys(splitKeys("-mb")...)
+	r.keys("\x15", "\r")
+	if o := r.opt("max-bytes"); o.on {
+		t.Errorf("emptying --max-bytes should turn it off: %q", o.value)
+	}
+}
+
+// Keys for things that aren't there say so instead of doing something else.
+func TestTUIKeysForWhatIsNotThere(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "a.txt")
+	os.WriteFile(file, []byte("a"), 0o644)
+	r := newRig(t, 30, 110, file)
+	if r.key("H"); r.host || !strings.Contains(r.status, "for a folder") {
+		t.Errorf("H with a file as the target: host=%v status %q", r.host, r.status)
+	}
+	if r.key("0"); len(r.copied) != 0 || !strings.Contains(r.status, "D starts it") {
+		t.Errorf("0 with no dashboard: copied %q, status %q", r.copied, r.status)
+	}
+	if r.key("M"); len(r.copied) != 0 || !strings.Contains(r.status, "no mesh messages") {
+		t.Errorf("M with no messages: copied %q, status %q", r.copied, r.status)
+	}
+	r.shares = nil
+	if r.key("1"); len(r.copied) != 0 || !strings.Contains(r.status, "no share 1") {
+		t.Errorf("1 with no shares: copied %q, status %q", r.copied, r.status)
+	}
+	if r.key("x"); r.mode != "" {
+		t.Errorf("x after a digit that found no share should do nothing: mode %q", r.mode)
 	}
 }

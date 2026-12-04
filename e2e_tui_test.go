@@ -164,8 +164,18 @@ func TestE2ETUI(t *testing.T) {
 	// a long flag by the first letters of its words: -noo is --no-open, taken
 	// as soon as the letters fit only it
 	tm.send("-noo")
-	tm.waitText("[✓] --no-open")
+	tm.waitText("--no-open on")
 	tm.waitText("--no-open --no-notify")
+	// there is no cursor to move: tab says so, and what isn't a flag has its
+	// own key beside it — C copies the command
+	tm.send("\t")
+	tm.waitText("there's no cursor here")
+	tm.waitText("[C copy cmd]")
+	tm.send("C")
+	eventually(t, "the command on the clipboard", 5*time.Second, func() bool {
+		c := clipboard()
+		return strings.HasPrefix(c, "tshare ") && strings.Contains(c, "--password pw123") && strings.Contains(c, "--no-open --no-notify /")
+	})
 
 	// ⏎ shares it, in the background; the link is copied and the share listed
 	tm.send("\r")
@@ -196,7 +206,8 @@ func TestE2ETUI(t *testing.T) {
 	tm.send("1")
 	eventually(t, "1 1 to copy the next link", 5*time.Second, func() bool { return clipboard() != rec.URL && clipboard() != "" })
 
-	// stop asks first; n keeps it, y stops it
+	// stop asks first; n keeps it, y stops it — by mouse, then by its keys:
+	// the share's digit, then x
 	tm.click("[stop]")
 	tm.waitText("Stop sharing")
 	tm.send("n")
@@ -204,7 +215,9 @@ func TestE2ETUI(t *testing.T) {
 	if _, running := e.state(rec.ID); !running {
 		t.Fatal("answering n must not stop the share")
 	}
-	tm.click("[stop]")
+	tm.send("1")
+	tm.waitText("x stop")
+	tm.send("x")
 	tm.waitText("Stop sharing")
 	tm.send("y")
 	tm.waitText("nothing shared yet")
