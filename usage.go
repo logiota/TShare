@@ -39,6 +39,9 @@ USAGE
   tshare room install                 one-time: install MiroTalk locally from GitHub
   tshare dash                         iOS-home-screen webui of all your shares (auto-password)
   tshare ollama                       share your local Ollama: its API + a chat page, behind a link
+  tshare syncthing [folder…]          an invite to this machine's Syncthing: one command on
+                                      another device pairs the two and adds the folders
+  tshare syncthing join <link> [dir]  take such an invite on this device
   tshare r [listen|send|put|peers]    Reticulum: text, alerts and small files over a mesh
                                       (LoRa through rnsd, UDP on the LAN) — tshare r help
   tshare r trust                      swap mesh addresses in person, by QR code: whoever
@@ -190,6 +193,19 @@ MODES
                           copy, delete)
       --ollama-url <u>    where Ollama listens (default: $OLLAMA_HOST, else
                           http://127.0.0.1:11434)
+      --syncthing         an invite to this machine's Syncthing (same as: tshare
+                          syncthing): the folders named, or every folder it has.
+                          One command on another device — curl <link>join.sh |
+                          sh, or tshare syncthing join <link> — adds this
+                          machine and the folders there, and that device here.
+                          No one clicks accept, and nothing that is there
+                          already, on either side, is replaced. With --ro
+                          devices that join only receive; -n limits how many.
+      --syncthing-solo    devices that join pair with this one only (otherwise
+                          it introduces them, so they sync with each other too)
+      --syncthing-url <u> where Syncthing's API listens (default: read from its
+                          own config.xml)
+      --syncthing-key <k> its API key (default: read from its own config.xml)
       --call              the link is a 1:1 video call (built-in WebRTC, no
                           MiroTalk needed). Two participants, mute/cam/leave.
       --p2p               add ⚡ direct browser-to-browser transfer (WebRTC
@@ -375,6 +391,7 @@ EXAMPLES
   tshare --site ~/blog                   serve a static website over funnel
   tshare --root ~/blog                   …at https://<host>/ so /absolute paths work
   tshare host ~/myapp                    run a node/python/php app and publish it
+  tshare syncthing ~/Notes               pair any device with one command, and sync a folder
   tshare -s http://localhost:5173        share your running dev server
   tshare run -d -- npm start             …or an app that only runs while it's used
   tshare "https://youtu.be/…"            yt-dlp download → iOS-ready mp4 link

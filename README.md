@@ -258,6 +258,27 @@ tshare ollama -p key --ollama-max-tokens 50000 -e 1d   # stops after ~50k genera
 
 Browsers' cross-site headers are stripped before Ollama sees them, so Ollama's own origin check never gets in the way, and the key is never passed on to it. `go build -tags noollama` leaves the module out.
 
+## Pair Syncthing devices with one command (`tshare syncthing`)
+
+Pairing two [Syncthing](https://syncthing.net) devices by hand is a round trip: copy a device ID across, add it, accept the other one back on the first machine, then share each folder and accept that too. `tshare syncthing` makes the Syncthing on this machine an invite link, and a device that joins runs one command:
+
+```sh
+tshare syncthing                            # an invite to every folder Syncthing has here
+tshare syncthing ~/Notes                    # to this folder only (new to Syncthing: it is added first)
+tshare syncthing ~/Notes --ro -n 3 -e 1d    # copies to receive, for three devices, for a day
+
+curl -fsS https://<node>.ts.net/<token>/join.sh | sh    # on each device that joins: any Mac or Linux
+tshare syncthing join https://<node>.ts.net/<token>/    # the same, where tshare is installed
+```
+
+- **One command, both ends.** It adds this machine to that device's Syncthing, adds the folders there, and tells this machine who joined — which adds the device here and shares the folders with it. Nobody clicks "accept" anywhere. The folders go under the home folder there; `… | sh -s -- ~/Sync` or `tshare syncthing join <link> ~/Sync` puts them somewhere else.
+- **All your devices.** Run the same command on each. This machine is their introducer, so devices that join meet each other as well; `--syncthing-solo` pairs each with this machine only.
+- **Nothing is replaced.** On either side a device Syncthing knows already is left exactly as it is, and a folder that is there already keeps its place and settings: `tshare syncthing join` adds the new device to it, and the script leaves it for Syncthing to ask about. The command can be run again; it does what is left to do.
+- **No shell there?** In a browser the link is a page with this machine's device ID to add on a phone or Windows, and a box for that device's own.
+- **Still a tshare link.** Whoever has it can join those folders, so it has the usual gates: `-n` devices, `-e` expiry, `-t` tailnet only, `-l` LAN only, and `-p` (`curl -fsS -u :<password> … | sh`, or `tshare syncthing join <link> -p <password>`). Each join is logged and raises a notification.
+
+tshare talks to Syncthing's REST API on this machine, with the address and key from Syncthing's own `config.xml` (`--syncthing-url` and `--syncthing-key` say otherwise), and only ever adds: a device, a folder, a device on a folder. Nothing you sync passes through tshare: once paired, Syncthing does what it always does. `go build -tags nosyncthing` leaves the module out.
+
 ## Off-grid: messages over Reticulum (`tshare r`)
 
 `tshare r` (or `tshare rns`) puts tshare on a [Reticulum](https://reticulum.network) mesh: LoRa radios through `rnsd`, or UDP on the LAN, with no internet. It speaks LXMF, the messaging format of Sideband, NomadNet, MeshChat and pyxis, so you can text those apps and they can text you.
@@ -524,6 +545,7 @@ Every other file is a module that registers what it adds when it's built in. The
 | the MCP server | `-tags nomcp` | `tshare mcp` |
 | the terminal UI | `-tags notui` | `tshare tui`, `tshare -w` |
 | Ollama sharing | `-tags noollama` | `tshare ollama`, `--ollama` |
+| Syncthing invites | `-tags nosyncthing` | `tshare syncthing`, `--syncthing` |
 | Reticulum | `-tags norns` | `tshare r`, `--r-send`, `--r-notify`, `--r-trust` |
 | passkeys | `-tags nokeys` | `tshare k`, `--k-lock`, `--k-only`, `--k-trust` |
 | cleanup | `-tags nocleanup` | `tshare cleanup` |
@@ -540,13 +562,13 @@ make interop   # Reticulum against the Python reference, both ways (pip install 
 make vectors   # remake the Reticulum test vectors from the reference
 ```
 
-`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, an app, a folder and a service on demand (put to sleep, then woken by a browser and by a script), Ollama, the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages, and an address swap by code), and passkeys with a software authenticator standing in for a phone (a trust link used up, sign-in in front of a file, an app and a server at the root, `--k-only`, `untrust`). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard and yt-dlp, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
+`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, an app, a folder and a service on demand (put to sleep, then woken by a browser and by a script), Ollama, a Syncthing invite taken by three devices (with `tshare syncthing join`, and with `curl … | sh`), the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages, and an address swap by code), and passkeys with a software authenticator standing in for a phone (a trust link used up, sign-in in front of a file, an app and a server at the root, `--k-only`, `untrust`). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard, yt-dlp and Syncthing, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent, your Syncthing or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
 
 Reticulum is held to the reference implementation three ways. Unit tests reproduce vectors made by the Python reference byte for byte (keys, announces, packets, a Link handshake, interface access codes, LXMF messages and stamps), and fuzz every parser. Two tshare nodes run the whole stack against each other in memory, including a medium that drops 8% of packets. `make interop` runs tshare against the reference itself over UDP, in both directions: packets and proofs, a Link's whole life, requests, Resources (compressed too), and LXMF as a packet, over a Link and as a Resource with a file, with the reference demanding stamps and ratchets.
 
 ## Plans
 
-- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 95 of 101 options are four keys or fewer away; `tshare -w` is three steps, with a digit for every row of the first two.
+- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 99 of 105 options are four keys or fewer away; `tshare -w` is three steps, with a digit for every row of the first two.
 - [docs/reticulum-plan.md](docs/reticulum-plan.md) (built, but for an RNode on USB and routing for others): tshare on a [Reticulum](https://reticulum.network) mesh for text messages, alerts and remote control off-grid.
 
 ## Security model
@@ -554,6 +576,7 @@ Reticulum is held to the reference implementation three ways. Unit tests reprodu
 - The secret token (95+ bits, `crypto/rand`, constant-time compared) is the gate; add `-p` for a second factor. TLS is Tailscale's, terminated at your node. The LAN path is plain HTTP (token still required), so the token is visible to anyone sniffing your local network — fine for a home/office LAN, but use `-p` or `--no-lan` if that matters.
 - Funnel/serve traffic is proxied in by the local tailscaled over loopback; only those loopback requests are trusted to arrive token-less (tailscaled already matched the mount). Any direct connection — every LAN peer, and everything in `--local` — must present the token in the path.
 - `--k-lock` adds a passkey (WebAuthn) check after the token and password: the signature, the origin it was made for and the use counter are verified against public keys in `~/.tshare/passkeys.json`; sessions are HMAC-signed cookies (HttpOnly, SameSite=Lax, Secure over https) that end when the share restarts or the passkey is untrusted. A trust link is a one-time-by-default secret: treat it like a password until it's used.
+- A Syncthing invite lets whoever has the link put their device on the folders it offers, and (without `--syncthing-solo`) makes this machine that device's introducer: treat the link like a password, and narrow it with `-n 1`, `-e` or `-p`. A device ID is checked by Syncthing itself before it is added, and tshare only adds — it never replaces a device or a folder Syncthing has.
 - Path traversal blocked (clean + symlink-resolved confinement); dotfiles inside shared folders are never listed, served, or zipped; upload names sanitized, collisions auto-renamed, size-capped.
 - `noindex` headers everywhere; access log shows every request live (404/401/410 flagged with ⚠ and raised as desktop notifications with IP + URL); `tailscale serve` requests show the tailnet identity. Caveat: with Funnel, wrong-*token* URLs are rejected by tailscaled itself and never reach tshare — probe alerts cover bad paths/wrong passwords under a valid link, and everything in `--local` mode.
 - Inline-viewed files are served with `Content-Security-Policy: sandbox` (no script execution), and SVG always downloads rather than rendering.

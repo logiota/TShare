@@ -44,10 +44,12 @@ type mcpServer struct {
 }
 
 // mcpDeniedFlags name a program to execute or pass raw arguments to one — a
-// remote caller must not choose what runs on this machine.
+// remote caller must not choose what runs on this machine — or say which
+// Syncthing tshare talks to, and with what key.
 var mcpDeniedFlags = map[string]bool{
 	"copyparty-bin": true, "copyparty-args": true, "tailscale-bin": true,
 	"yt-args": true, "dir": true, "profile": true, "template": true, "no-config": true,
+	"d-start": true, "d-stop": true, "syncthing-url": true, "syncthing-key": true,
 }
 
 type stringList []string
@@ -397,8 +399,13 @@ func (m *mcpServer) argv(a mcpCreate) ([]string, error) {
 	}
 	for _, x := range a.ExtraArgs {
 		if mcpDeniedFlags[flagName(x)] {
-			return nil, fmt.Errorf("%s is refused here: it chooses a program to run on this machine", x)
+			return nil, fmt.Errorf("%s is refused here: it chooses a program this machine runs, or a service it trusts", x)
 		}
+	}
+	// a Syncthing invite with no folder named offers every folder Syncthing has
+	if hasFlag(a.ExtraArgs, "syncthing") && path == "" && len(m.allow) > 0 {
+		return nil, fmt.Errorf("an invite to every folder Syncthing has goes past the folders this server may share (%s): "+
+			"give one of them as the path", strings.Join(m.allow, ", "))
 	}
 
 	b := newBuilder(nil)

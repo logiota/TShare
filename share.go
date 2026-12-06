@@ -440,7 +440,7 @@ func (c *config) locked() bool { return c.KLock || c.KOnly != "" || c.KTrust != 
 // nothingToShare: no target and no mode that needs none.
 func (c *config) nothingToShare() bool {
 	return len(c.Paths) == 0 && len(c.RunCmd) == 0 && !c.Upload && !c.Blackhole && !c.Room && !c.Call &&
-		!c.Hub && !c.Kuma && !c.Dashboard && !c.Ollama && !c.locked()
+		!c.Hub && !c.Kuma && !c.Dashboard && !c.Ollama && !c.Syncthing && !c.locked()
 }
 
 // frontPort is the port to mount for an app tshare started: the app's own,
@@ -479,6 +479,9 @@ func (s *share) resolveTarget() error {
 	}
 	if c.Ollama {
 		return errors.New("this build has no Ollama module (built with -tags noollama)")
+	}
+	if c.Syncthing {
+		return errors.New("this build has no Syncthing module (built with -tags nosyncthing)")
 	}
 	// resolve targets
 	oneInput := !c.Upload && !c.Blackhole && !c.Room && !c.Call && !c.Hub && !c.Kuma && !c.Dashboard && len(c.RunCmd) == 0 && len(c.Paths) == 1
@@ -797,8 +800,9 @@ func (s *share) resolveTarget() error {
 // applyModifiers applies the options that reshape a resolved share.
 func (s *share) applyModifiers() error {
 	c := s.cfg
-	// --full / --ro only apply to a single folder (incl. -u uploads dir).
-	if (c.Full || c.ReadOnly) && s.mode != "dir" && s.mode != "inbox" {
+	// --full / --ro only apply to a single folder (incl. -u uploads dir) — and
+	// --ro to a Syncthing invite: devices that join get a copy to receive.
+	if (c.Full || c.ReadOnly) && s.mode != "dir" && s.mode != "inbox" && !(s.mode == "syncthing" && !c.Full) {
 		return errors.New("--full/--ro apply to a folder share or -u uploads inbox")
 	}
 	if c.Zip && s.mode == "file" {
@@ -1601,6 +1605,8 @@ func (s *share) title() string {
 		return "video room"
 	case "kuma":
 		return "Uptime Kuma"
+	case "syncthing":
+		return "Syncthing · " + s.roots[0].Name
 	case "call":
 		return "video call"
 	case "multi":
@@ -1653,6 +1659,8 @@ func (s *share) describe() string {
 		return "video room → " + s.roomURL
 	case "kuma":
 		return "Uptime Kuma → " + s.kumaURL
+	case "syncthing":
+		return s.roots[0].Abs // "Syncthing invite · 2 folders: Notes, Photos"
 	case "dashboard":
 		return "dashboard (all active shares)"
 	case "call":
@@ -1730,6 +1738,8 @@ func (s *share) curlHint() string {
 		return "open " + s.baseURL + "/   (video room: " + s.roomName + ")"
 	case "kuma":
 		return "open " + s.baseURL + "/   (Uptime Kuma dashboard)"
+	case "syncthing":
+		return "curl -fsS " + auth + "'" + s.baseURL + "/join.sh' | sh   (on each device that joins)"
 	case "dashboard":
 		return "open " + s.baseURL + "/   (your shares — home screen)"
 	case "call":
