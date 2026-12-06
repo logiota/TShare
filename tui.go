@@ -10,11 +10,13 @@ package main
 //
 //   - every running share on one line: an emoji for each address it answers on
 //     (click one to copy that link), its expiry, and open / QR / stop;
-//   - a new share built by ticking boxes: the target, the options people reach
-//     for, or — expanded — every option tshare has, a line each;
+//   - a new share started right there: its target and the options people
+//     reach for;
 //   - the dashboard and the reboot-restore agent as switches in the header.
 //
-// `tshare -w` (--webwiz) opens the same screen with the full option list expanded.
+// `tshare -w` (--webwiz), or w on that screen, builds any share in three
+// steps, a screen each: the platform, the type of share, its options. Space
+// is next. That is steps.go.
 //
 // A frame is rows of cells placed at explicit columns. A cell with an id is a
 // widget: mouse hit-testing and drawing both read that one
@@ -107,43 +109,6 @@ func printGlance(out io.Writer) {
 	fmt.Fprintln(out, "\nRun `tshare tui` in a terminal for the interactive view.")
 }
 
-// printChecklist lists every option on a line of its own — the key to press
-// for it, the flag, what it does — and the command they add up to.
-func (b *builder) printChecklist(out io.Writer) {
-	var shown []*option
-	for _, o := range b.opts {
-		if !reservedFlags[o.primary] && !wizardFlag(o.primary) {
-			shown = append(shown, o)
-		}
-	}
-	keys := shortcuts(shown)
-	name := func(o *option) string {
-		if o.hint != "" {
-			return o.label() + " " + o.hint
-		}
-		return o.label()
-	}
-	keyW, nameW := 0, 0
-	for _, o := range shown {
-		keyW, nameW = max(keyW, utf8.RuneCountInString(keys[o].keys)), max(nameW, utf8.RuneCountInString(name(o)))
-	}
-	fmt.Fprintf(out, "tshare -w — %d options: the key to press here, the flag, what it does (more: tshare help)\n", len(shown))
-	for _, sec := range b.sections {
-		fmt.Fprintln(out, sec)
-		for _, o := range shown {
-			if o.section != sec {
-				continue
-			}
-			box := "[ ]"
-			if o.on {
-				box = "[x]"
-			}
-			fmt.Fprintf(out, " %-*s %s %-*s %s\n", keyW, keys[o].keys, box, nameW, name(o), o.short)
-		}
-	}
-	fmt.Fprintf(out, "$ %s\n", b.commandLine(true))
-}
-
 func expiryText(r stateRec) string {
 	if r.Expires.IsZero() {
 		return "never expires"
@@ -197,7 +162,7 @@ const (
 type tui struct {
 	*builder
 	wizard  bool
-	findWas bool // the option list's state before the finder opened it
+	findWas int // the step the finder was opened from: it goes back there
 	shares  []stateRec
 	mesh    []meshMsg // the last messages tshare rns listen received, newest first
 	dash    dashboardCtl
@@ -205,9 +170,12 @@ type tui struct {
 	dashAt  stateRec
 	dashPW  string
 
-	scroll int  // first visible body line
-	expand bool // the full option list is shown
-	filter string
+	scroll   int  // first visible body line
+	step     int  // 0: the shares; 1-3: the steps of a new one (steps.go)
+	stepWas  int  // the step w folded away
+	thenNext bool // the target is being asked for by space: once given, on to the next step
+	asked    bool // …and it has been, on this visit to the step: space again goes on without one
+	filter   string
 
 	mode       string // "", "edit", "filter", "confirm", "overlay"
 	editID     string // what's being typed: "target" or an option name
@@ -261,7 +229,7 @@ type tui struct {
 }
 
 func newTUI(b *builder, wizard bool) *tui {
-	u := &tui{builder: b, wizard: wizard, expand: wizard,
+	u := &tui{builder: b, wizard: wizard,
 		post:  make(chan func(), 16),
 		color: os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb",
 		osc52: os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CONNECTION") != "",
@@ -273,6 +241,9 @@ func newTUI(b *builder, wizard bool) *tui {
 			return loginAgent.Install()
 		}
 		return loginAgent.Remove()
+	}
+	if wizard {
+		u.step = 1
 	}
 	u.useBuilder(b)
 	return u
@@ -455,6 +426,9 @@ func (u *tui) shown(o *option) string {
 // building a frame
 
 func (u *tui) buildHead() []row {
+	if u.step > 0 {
+		return u.buildStepper()
+	}
 	left := []cell{u.text("1;36", " tshare"), u.text("2", " v"+version)}
 	var right []cell
 	if loginAgent != nil && runtime.GOOS == "darwin" {
@@ -478,10 +452,13 @@ func (u *tui) buildHead() []row {
 	return []row{spread(u.W, left, right)}
 }
 
-// buildBody is everything between the header and the command: no blank rows,
-// and nothing said twice — the list of every option takes the place of the
-// few kept in view, which are in it.
+// buildBody is everything between the header and the command, with no blank
+// rows: the shares and the start of a new one — or, once that is being built
+// in earnest, the step it has reached.
 func (u *tui) buildBody() []row {
+	if u.step > 0 {
+		return u.buildStep()
+	}
 	W := u.W
 	var rows []row
 	shares := []cell{u.text("1;35", " SHARES"), u.text("2", fmt.Sprintf(" %d", len(u.shares)))}
@@ -508,67 +485,25 @@ func (u *tui) buildBody() []row {
 	// the new share: its heading and its target are one row
 	var mode []cell
 	if u.isDirTarget() {
-		label := tickBox(u.host) + " website mode"
+		site := u.kind().id == "site"
+		label := tickBox(site) + " website mode"
 		if u.stack != "" {
 			label += " (" + u.stack + ")"
 		}
-		mode = []cell{u.widget("host", onStyle(u.host), label, min(displayWidth(label), W/2), u.toggleHost),
+		mode = []cell{u.widget("host", onStyle(site), label, min(displayWidth(label), W/2), u.toggleHost),
 			u.keyHint("H"), u.text("", " ")}
 	}
 	title := u.text("1;35", " NEW SHARE  ")
-	tv, style, key := u.target, "", u.keyHint("space")
+	tv, style, key := u.subject(), "", u.keyHint("space")
 	if tv == "" {
 		tv, style, key = u.fit(W-title.w-1, "space to type a file, folder or URL — or drop one onto this window",
 			"space: a file, folder or URL — or drop one here", "space: a file, folder or URL"), "2", cell{}
 	}
 	tw := max(1, min(displayWidth(tv), W-title.w-rowWidth(mode)-key.w-2))
 	rows = append(rows, spread(W, []cell{title, u.widget("target", style, tv, tw, u.editTarget), key}, mode))
-	if !u.expand {
-		rows = append(rows, u.flow(u.quickCells(), 1)...)
-	}
-
-	arrow := "▸"
-	if u.expand {
-		arrow = "▾"
-	}
-	allLabel := fmt.Sprintf("%s all %d options", arrow, len(u.visibleOpts("")))
-	all := []cell{u.text("", " "), u.widget("all", "", allLabel, displayWidth(allLabel),
-		func() { u.expand = !u.expand }), u.text("2", " w")}
-	var filt []cell
-	if u.expand {
-		label := "/ filter"
-		if u.filter != "" {
-			label = "/ " + u.filter
-		}
-		filt = []cell{u.widget("filter", "33", label, min(max(12, displayWidth(label)), W-28), u.editFilter), u.text("", " ")}
-	}
-	rows = append(rows, spread(W, all, filt))
-	if !u.expand {
-		return rows
-	}
-	opts, sections := u.visibleOpts(u.filter), true
-	if u.mode == "find" { // the finder: what the letters fit, best first
-		opts, sections = finder(u.visibleOpts(""), u.editBuf), false
-		if len(opts) == 0 {
-			rows = append(rows, row{u.text("2", " nothing fits -"+u.editBuf)})
-		}
-	}
-	keyW, nameW := u.optCols()
-	section := ""
-	for i, o := range opts {
-		if sections && o.section != section {
-			section = o.section
-			rows = append(rows, row{u.text("35", " "+section)})
-		}
-		keys, kstyle := u.keyOf[o].keys, "2"
-		if u.mode == "find" && i == 0 {
-			keys, kstyle = "⏎", "1;33"
-		}
-		rows = append(rows, row{u.text("", " "), u.textW(kstyle, keys, keyW),
-			u.widget("o:"+o.primary, onStyle(o.on), u.optName(o), nameW, func() { u.toggleOpt(o) }),
-			u.textW("2", " "+o.short, max(0, W-nameW-keyW-1))})
-	}
-	return rows
+	rows = append(rows, u.flow(u.quickCells(), 1)...)
+	steps := "▸ any share in three steps: platform, type of share, options"
+	return append(rows, row{u.text("", " "), u.widget("all", "", steps, min(displayWidth(steps), max(1, W-4)), u.toggleSteps), u.text("2", " w")})
 }
 
 // optName is an option as its row shows it: its box, its flag, and its value
@@ -751,19 +686,23 @@ func (u *tui) flow(groups [][]cell, indent int) []row {
 
 func (u *tui) buildFoot(bodyH int) []row {
 	W := u.W
-	rule := row{u.text("2", strings.Repeat("─", W))}
-	if len(u.body) > bodyH {
-		note := fmt.Sprintf(" %d–%d of %d · scroll for more ", u.scroll+1, min(u.scroll+bodyH, len(u.body)), len(u.body))
-		rule = spread(W, []cell{u.text("2", strings.Repeat("─", max(0, W-displayWidth(note)-2)))},
-			[]cell{u.text("2", note), u.text("2", "──")})
-	}
+	// The rule carries what would otherwise take the command's room: how far
+	// the body is scrolled, and the three things to do with the command. The
+	// command has the whole row under it.
 	buttons := []cell{
+		u.text("2", "─ "),
 		u.widget("share", "1;32", "[⏎ Share]", 9, u.share), u.text("", " "),
 		u.widget("runhere", "", "[! run here]", 12, func() { u.action = "run" }), u.text("", " "),
-		u.widget("copycmd", "", "[C copy cmd]", 12, u.copyCmd), u.text("", " "),
+		u.widget("copycmd", "", "[C copy cmd]", 12, u.copyCmd), u.text("2", " ─"),
 	}
-	cmdW := max(1, W-rowWidth(buttons)-4)
-	cmd := spread(W, []cell{u.text("1;32", " $ "), u.widget("cmd", "", fitW(u.commandLine(true), cmdW), cmdW, u.editCmd)}, buttons)
+	note := ""
+	if len(u.body) > bodyH {
+		from, to, of := u.scroll+1, min(u.scroll+bodyH, len(u.body)), len(u.body)
+		note = u.fit(W-rowWidth(buttons)-2, fmt.Sprintf(" %d–%d of %d · scroll for more ", from, to, of), fmt.Sprintf(" %d–%d of %d ", from, to, of))
+	}
+	rule := append(row{u.text("2", strings.Repeat("─", max(0, W-displayWidth(note)-rowWidth(buttons)))), u.text("2", note)}, buttons...)
+	cmdW := max(1, W-4)
+	cmd := row{u.text("1;32", " $ "), u.widget("cmd", "", fitW(u.commandLine(true), cmdW), cmdW, u.editCmd)}
 
 	// The line being typed shows its END when it's longer than the window:
 	// that's where the cursor is. After it, the longest of the tails that fits.
@@ -781,8 +720,12 @@ func (u *tui) buildFoot(bodyH int) []row {
 	switch {
 	case u.mode == "edit":
 		what, shown := "target (a file, folder or URL)", u.editBuf
-		if u.editID == "cmd" {
+		kind := u.kind()
+		switch {
+		case u.editID == "cmd":
 			what = "$"
+		case u.step > 0 || u.chosen != "" || kind.id != "files": // a type was picked: ask for what it is of
+			what = kind.name + " — " + kind.ask
 		}
 		if o := u.find(u.editID); u.editID != "target" && u.editID != "cmd" && o != nil {
 			what = o.flag()
@@ -795,7 +738,7 @@ func (u *tui) buildFoot(bodyH int) []row {
 			about = "   " + o.short + " ·" + tail[2:]
 		}
 		switch {
-		case u.editID == "target":
+		case u.editID == "target" && (kind.want == "path" || kind.want == "dir"):
 			tail = "   tab completes · ⏎ ok · esc cancel"
 		case u.editID == "password" && u.editBuf == "":
 			tail, about = "   ⏎ on empty makes one up · esc cancel", ""
@@ -821,7 +764,15 @@ func (u *tui) buildFoot(bodyH int) []row {
 		if more := "? keys · esc quit "; displayWidth(u.status)+displayWidth(more)+4 <= W {
 			line = spread(W, []cell{u.text("", " "+u.status)}, []cell{u.text("2", more)})
 		}
-	default: // nothing has happened yet: how the keys work
+	case u.step == lastStep: // nothing has happened yet: how the keys of this step work
+		line = row{u.textW("2", u.fit(W, " ⏎ share · ⌫ back · a letter is its flag: p is -p, -pe --persist, k t --k-trust · ? every key · esc quit",
+			" ⏎ share · ⌫ back · a letter is its flag: p is -p · ? keys · esc quit",
+			" ⏎ share · ⌫ back · ? keys · esc quit"), W)}
+	case u.step > 0:
+		line = row{u.textW("2", u.fit(W, " space next · ⌫ back · a digit ticks its row · a letter is its flag: p is -p · ? every key · esc quit",
+			" space next · ⌫ back · digits tick rows · letters are flags · ? keys · esc quit",
+			" space next · ⌫ back · ? keys · esc quit"), W)}
+	default: // … how the keys work
 		line = row{u.textW("2", u.fit(W, " letters are flags: p is -p, -pe --persist, k t --k-trust · ? every key · esc quit",
 			" letters are flags: p is -p · ? every key · esc quit"), W)}
 	}
@@ -1059,21 +1010,31 @@ func (u *tui) key(k string) {
 		u.scroll = len(u.body)
 	case "\x1b[C", "\x1b[D", "\x1b[Z", "\t":
 		u.status = "there's no cursor here: everything has its own key, shown beside it · ? lists them"
-	case " ":
-		u.editTarget()
+		if u.step > 0 {
+			u.status = "there's no cursor here: space is the next step, ⌫ the one before · ? lists every key"
+		}
+	case " ": // on the shares screen, the target; in the steps, the next one
+		if u.step > 0 {
+			u.next()
+		} else {
+			u.editTarget()
+		}
+	case "\x7f", "\b":
+		u.back()
 	case "$":
 		u.editCmd()
 	case "\r", "\n":
 		u.share()
 	case "-":
-		u.mode, u.editBuf, u.findWas = "find", "", u.expand
-		u.expand, u.scroll = true, 0
+		u.mode, u.editBuf, u.findWas = "find", "", u.step
+		u.step, u.scroll = lastStep, 0 // the options are the last step: what fits is listed there
 	case "/":
-		u.expand = true
+		if u.step != lastStep {
+			u.step, u.scroll = lastStep, 0
+		}
 		u.editFilter()
-	case "w": // -w on the command line opens the screen with the list out
-		u.expand = !u.expand
-		u.status = map[bool]string{true: "every option · w again folds them", false: "options folded · w shows them"}[u.expand]
+	case "w": // -w on the command line opens the screen at the steps
+		u.toggleSteps()
 	case "!":
 		u.action = "run"
 	case "?":
@@ -1083,12 +1044,17 @@ func (u *tui) key(k string) {
 	case "\x03", "\x04":
 		u.action = "quit"
 	default:
+		digit := len(k) == 1 && k[0] >= '0' && k[0] <= '9'
 		switch o := u.flagKey(k); {
-		case armed != "" && k >= "0" && k <= "9": // after a preset: a value of your own
+		case digit && (u.step == 1 || u.step == 2): // a row of the step
+			u.pressRow(k)
+		case armed != "" && digit: // after a preset: a value of your own
 			if o := u.find(armed); o != nil {
 				u.editOpt(o)
 				u.editBuf = k
 			}
+		case digit && u.step > 0:
+			u.status = "the rows of steps 1 and 2 have digits · here a letter is its flag"
 		case picked != "" && (k == "o" || k == "q" || k == "x"): // after a share's digit: --open, --qr, or stop, for it
 			u.shareKey(picked, k)
 		case k >= "1" && k <= "9":
@@ -1110,6 +1076,10 @@ func (u *tui) key(k string) {
 // screenKey is a capital: something on the screen that isn't a flag of the
 // share being built. It reports whether k was one.
 func (u *tui) screenKey(k string) bool {
+	if u.step > 0 && (k == "A" || k == "D" || k == "M" || k == "H") {
+		u.status = k + " is a key of the shares screen · w shows it"
+		return true
+	}
 	switch k {
 	case "A":
 		if loginAgent == nil || runtime.GOOS != "darwin" {
@@ -1131,15 +1101,20 @@ func (u *tui) screenKey(k string) bool {
 	return true
 }
 
-// toggleHost is website mode: a folder served as a site (tshare host), or as
-// files.
+// toggleHost is website mode: a folder served as a site (or run as the app it
+// is), or shared as files. It is the same choice as the type of share.
 func (u *tui) toggleHost() {
 	if !u.isDirTarget() {
 		u.status = "website mode is for a folder · space sets the target"
 		return
 	}
-	u.host = !u.host
-	u.status = map[bool]string{true: "website mode: the folder is served as a site, or run as the app it is", false: "the folder is shared as files"}[u.host]
+	if u.kind().id == "site" {
+		u.setKind("files")
+		u.status = "the folder is shared as files"
+		return
+	}
+	u.setKind("site")
+	u.status = "website mode: the folder is served as a site, or run as the app it is"
 }
 
 func (u *tui) copyCmd() { u.copy(u.commandLine(false), "command") }
@@ -1318,7 +1293,7 @@ func (u *tui) escape() {
 // findKey is typing in the finder: letters narrow the options, and the
 // moment they fit only one, it's taken.
 func (u *tui) findKey(k string) {
-	done := func() { u.mode, u.expand = "", u.findWas }
+	done := func() { u.mode, u.step = "", u.findWas }
 	opts := u.visibleOpts("")
 	switch k {
 	case "\r", "\n":
@@ -1382,7 +1357,11 @@ func (u *tui) textKey(k string) {
 		case u.mode == "filter":
 			u.filter = u.editBuf
 		case u.editID == "target":
-			u.setTarget(expandHome(cleanPath(u.editBuf)))
+			u.setSubject(u.editBuf)
+			if next := u.thenNext && !u.missing(); next { // space asked for it: on to the next step
+				u.goStep(min(u.step+1, lastStep))
+			}
+			u.thenNext = false
 		case u.editID == "cmd":
 			if err := u.applyCommand(u.editBuf); err != nil {
 				u.status = "✗ " + oneLine(err)
@@ -1408,7 +1387,10 @@ func (u *tui) textKey(k string) {
 		if u.mode == "filter" {
 			u.filter = ""
 		}
-		u.mode = ""
+		if u.thenNext {
+			u.status = "nothing given yet · space again goes on without it"
+		}
+		u.mode, u.thenNext = "", false
 	case "\x7f", "\b":
 		if _, size := utf8.DecodeLastRuneInString(u.editBuf); size > 0 {
 			u.editBuf = u.editBuf[:len(u.editBuf)-size]
@@ -1416,7 +1398,7 @@ func (u *tui) textKey(k string) {
 	case "\x15": // Ctrl-U
 		u.editBuf = ""
 	case "\t":
-		if u.mode == "edit" && u.editID == "target" {
+		if want := u.kind().want; u.mode == "edit" && u.editID == "target" && (want == "path" || want == "dir") {
 			var options []string
 			u.editBuf, options = completePath(u.editBuf)
 			if len(options) > 1 {
@@ -1453,9 +1435,28 @@ func (u *tui) paste(text string) {
 		return
 	}
 	if u.mode == "" && text != "" {
-		u.setTarget(expandHome(cleanPath(text)))
-		u.status = "target set to " + u.target
+		if fi, err := os.Stat(expandHome(cleanPath(text))); err == nil {
+			if k := u.kind(); !(k.want == "path" || k.want == "dir" && fi.IsDir()) {
+				u.setKind("files") // a file dropped onto a room or a call: it is a share of that file now
+			}
+		}
+		u.setSubject(text)
+		u.status = "target set to " + u.subject()
 	}
+}
+
+// setSubject takes what was typed or dropped for the type of share: a path as
+// a shell would read it, anything else as it stands.
+func (u *tui) setSubject(text string) {
+	k := u.kind()
+	text = strings.TrimSpace(text)
+	switch {
+	case k.want == "path" || k.want == "dir":
+		text = expandHome(cleanPath(text))
+	case k.id == "server" && text != "" && !strings.Contains(text, "://"):
+		text = "http://" + text // localhost:8000 is a server's URL too
+	}
+	u.aim(text)
 }
 
 // cleanPath undoes what a terminal does to a path dropped on it: quotes
@@ -1478,7 +1479,7 @@ func cleanPath(p string) string {
 // ---------------------------------------------------------------------------
 // actions
 
-func (u *tui) editTarget() { u.mode, u.editID, u.editBuf = "edit", "target", u.target }
+func (u *tui) editTarget() { u.mode, u.editID, u.editBuf = "edit", "target", u.subject() }
 
 func (u *tui) editFilter() { u.mode, u.editBuf = "filter", u.filter }
 
@@ -1558,10 +1559,20 @@ func (u *tui) editOpt(o *option) {
 // toggleOpt is a click on an option: a switch flips; a valued option turns
 // off, or asks for its value.
 func (u *tui) toggleOpt(o *option) {
-	switch {
+	switch t := typeOfFlag(o); {
+	case t != nil && o.on: // a flag that is a type of share: there is one at a time
+		u.setKind("files")
+		u.status = o.flag() + " off"
+	case t != nil:
+		u.setKind(t.id)
+		u.status = o.flag() + " on · " + o.short
 	case o.isBool:
 		o.on = !o.on
 		u.status = o.flag() + map[bool]string{true: " on · " + o.short, false: " off"}[o.on]
+		// how far the link reaches is one of three: the tailnet, or this network only
+		if other := u.find(map[string]string{"tailnet": "local", "local": "tailnet"}[o.primary]); o.on && other != nil {
+			other.on = false
+		}
 	case o.on:
 		o.on, u.status = false, o.flag()+" off"
 	default:
@@ -1670,9 +1681,12 @@ func (u *tui) share() {
 		u.action = "run" // a swap alone is no share: it shows its QR code in this terminal
 		return
 	}
-	if strings.TrimSpace(u.target) == "" && !u.needsNoTarget() {
+	if strings.TrimSpace(u.subject()) == "" && !u.needsNoTarget() {
 		u.editTarget()
 		u.status = "what to share? a file, folder or URL — or tick a mode that needs none, like -u or --room"
+		if k := u.kind(); u.step > 0 || k.id != "files" {
+			u.status = k.name + " needs " + k.ask + " first"
+		}
 		return
 	}
 	argv, pw := u.argv(), ""
@@ -1688,6 +1702,9 @@ func (u *tui) share() {
 					u.status += "  — press ! to run it in this terminal instead"
 				}
 				return
+			}
+			if u.step > 0 { // the steps are done: here it is, among the shares
+				u.step, u.stepWas, u.scroll = 0, 1, 0
 			}
 			u.reload()
 			u.reveal("s:" + rec.ID + ":0")
@@ -1781,29 +1798,37 @@ func (u *tui) showQR(r stateRec) {
 func (u *tui) help() {
 	u.mode = "overlay"
 	u.overlay = []string{
-		"tshare — the keys are the flags, and nothing needs a cursor", "",
-		"FLAGS    a one-letter flag is its key: p is -p (password), t is -t, e is -e …",
-		"         every other flag is - and letters starting its words: -pe is --persist,",
-		"         -cb --copyparty-bin. It's taken once the letters fit only one; ⏎ takes the",
-		"         top of the list. Pressing a value's key again steps its common values",
-		"         (e e is --expires 1d); digits right after type your own. A typed value's",
-		"         key edits it, and emptying it (^U) turns the flag off.",
-		"TRUST    r starts the Reticulum flags and k the passkey ones, one more letter each:",
-		"         k t is --k-trust, k l --k-lock, r n --r-notify, r t --r-trust.",
-		"SCREEN   everything else has a key of its own too, shown beside it: a capital, a",
-		"         digit or a sign. There is no cursor to move.",
-		"         space  type the target (tab completes)     H  website mode, for a folder",
-		"         ⏎  share it in the background              !  run it in this terminal",
-		"         $  edit the command, or paste a whole one  C  copy the command",
-		"         1-9  copy that share's link, again for its next one (LAN, download, join);",
-		"              then o opens the share, q shows its QR code, x stops it",
-		"         D  dashboard on or off · 0 copies its link, again its password",
+		"tshare — any share in three steps, and nothing needs a cursor", "",
+		"STEPS    tshare -w, or w, builds a share in three steps:",
+		"           1 the platform: where the link works, and who gets in",
+		"           2 the type of share: what is behind the link",
+		"           3 the options: every other flag",
+		"         The bar on top shows which one this is, and what each holds.",
+		"         space  the next step             ⌫  the step before",
+		"         1-9 0  the row with that digit, in steps 1 and 2: it ticks the",
+		"                row, or picks the type. A type asks for what it is of (a",
+		"                file, a URL, a command); its digit again changes that.",
+		"         ⏎  share it in the background    !  run it in this terminal",
+		"FLAGS    a letter is its flag, in every step: p is -p, t is -t, e is -e.",
+		"         Any other flag is - and letters starting its words: -pe is",
+		"         --persist, -cb --copyparty-bin. It's taken once they fit only one;",
+		"         ⏎ takes the top of the list. A value's key again steps its common",
+		"         values (e e is --expires 1d); digits right after type your own.",
+		"         A typed value's key edits it; emptied (^U), the flag is off.",
+		"TRUST    r starts the Reticulum flags and k the passkey ones: k t is",
+		"         --k-trust, k l --k-lock, r n --r-notify, r t --r-trust.",
+		"SHARES   w shows the shares there are, and goes back to the steps. There:",
+		"         1-9  copy that share's link, again for its next one (LAN,",
+		"              download, join); then o opens it, q is its QR code, x stops it",
+		"         space  type a target, for a quick share    H  website mode",
+		"         D  the dashboard on or off · 0 copies its link, again its password",
 		"         A  restore shares after a reboot (the login agent) on or off",
 		"         M  copy who sent the newest mesh message, again for the one before",
-		"         w  show or fold every option · / filter them · ? this · esc quits",
-		"         ↑ ↓ PgUp PgDn Home End scroll",
-		"MOUSE    click any box, chip, button or link; click an emoji to copy that link",
-		"         drop a file on the window to set the target", "",
+		"SCREEN   $  edit the command, or paste a whole one    C  copy the command",
+		"         /  filter the options    ?  this    esc  quit",
+		"         ↑ ↓ PgUp PgDn Home End  scroll: nothing is ever selected",
+		"MOUSE    click any row, box, chip, button, link or step; click an emoji to",
+		"         copy that link; drop a file on the window to share it", "",
 	}
 	type entry struct{ keys, flag string }
 	var list []entry

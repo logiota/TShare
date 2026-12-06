@@ -243,17 +243,59 @@ func TestE2ETUI(t *testing.T) {
 
 func TestE2EWizardAndNoTerminal(t *testing.T) {
 	e := newEnv(t)
-	// -w is the same screen with every option listed
-	tm := e.startTerm(40, 120, e.file("hello.txt", "hello"), "-w")
+	f := e.file("hello.txt", "hello")
+	// -w is any share in three steps, and space is next. 1: the platform
+	tm := e.startTerm(40, 120, "-w", "--no-notify")
+	tm.waitText("▶ 1 PLATFORM")
+	tm.waitText("Where does the link work, and who gets in?")
+	tm.waitText("you ━┳━") // the picture of who gets in, and how
+	tm.send("3")           // a row's digit: LAN only
+	tm.waitText("(•) LAN only")
+	tm.waitText("$ tshare --local --no-notify")
+	// 2: the type of share. Files can't do without a file: space asks for it
+	tm.send(" ")
+	tm.waitText("▶ 2 TYPE OF SHARE")
+	tm.waitText("⚠ files needs a file or folder")
+	tm.send(" ")
+	tm.waitText("files — a file or folder:")
+	tm.send(f + "\r")
+	// 3: the options — every other flag, by its letters or a filter
+	tm.waitText("▶ 3 OPTIONS")
+	tm.waitText("📄 hello.txt")
 	tm.waitText("WEBSITES & APPS")
 	tm.send("/ollama\r")
 	tm.waitText("--ollama-max-tokens")
 	tm.send("?")
-	tm.waitText("the keys are the flags")
+	tm.waitText("any share in three steps, and nothing needs a cursor")
 	tm.send("x") // closes the help
 	tm.waitText("/ ollama")
 	tm.send("\x1b") // clears the filter
-	tm.waitText("--site ")
+	tm.waitText("--root ")
+	tm.send("-on") // -on is --once, as on the shares screen
+	tm.waitText("--once on")
+	tm.send("\x7f") // ⌫ is the step before; what was built stays
+	tm.waitText("▶ 2 TYPE OF SHARE")
+	tm.waitText("a file · 5 B")
+	// ⏎ shares it from any step, and shows it among the shares
+	tm.send("\r")
+	tm.waitText("[stop]")
+	tm.waitText("SHARES 1")
+	var rec stateRec
+	eventually(t, "the share to be recorded", 10*time.Second, func() bool {
+		recs, _ := os.ReadDir(e.home + "/.tshare/shares")
+		for _, de := range recs {
+			if r, ok := e.state(strings.TrimSuffix(de.Name(), ".json")); ok && r.Mode == "file" {
+				rec = r
+				return true
+			}
+		}
+		return false
+	})
+	code, body := httpGet(rec.URL)
+	expect(t, "the share the three steps started", status(code, body), "200 hello")
+	if code, _ := httpGet(rec.URL); code == 200 {
+		t.Error("--once: the second download should be refused")
+	}
 	tm.send("\x1b")
 	select {
 	case <-tm.done:

@@ -213,7 +213,7 @@ func TestTUIFinder(t *testing.T) {
 	r := newRig(t, 30, 110)
 	r.frame()
 	r.keys("-", "c")
-	if r.mode != "find" || !r.expand {
+	if r.mode != "find" || r.step == 0 {
 		t.Fatalf("- should open the finder over the option list: mode=%q", r.mode)
 	}
 	r.frame()
@@ -230,7 +230,7 @@ func TestTUIFinder(t *testing.T) {
 	}
 	r = newRig(t, 30, 110)
 	r.keys("-", "c", "\x1b")
-	if r.mode != "" || r.expand {
+	if r.mode != "" || r.step > 0 {
 		t.Error("esc closes the finder, and the list it opened")
 	}
 	// -i is -i, as on the command line, even though --inline starts with i

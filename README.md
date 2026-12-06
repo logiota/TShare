@@ -32,6 +32,7 @@ tshare --hub                           # 📱 homescreen-style 2-way remote (upl
 tshare dash                            # 📲 iOS-home-screen web UI of ALL your shares (auto-password)
 tshare ollama -p key                   # 🦙 your local Ollama: API + chat page, the password is the API key
 tshare tui                             # everything at a glance in the terminal: shares, links, options
+tshare -w                              # any share in three steps: platform, type of share, options
 tshare --allow-upload -p pw ~/proj     # collaboration: browse + upload, password-gated
 tshare -g game.html                    # 🎮 host a GIGA-NET/1-L multiplayer game over the internet:
                                        #    auto-opens as host, join link printed + on your clipboard
@@ -127,9 +128,19 @@ claude mcp add tshare -- /usr/local/bin/tshare mcp --allow ~/Shared
 
 ## Everything at a glance: `tshare tui`
 
-`tshare tui` is tshare in the terminal, by keyboard or mouse, with no cursor to move: everything on the screen has a key of its own, shown beside it. At the top, every running share on one line: an emoji for each address it answers on (the link itself, shown by what it shares: 📄 📁 🎬 🌐 📥 🦙…; then 🏠 the LAN address, 💾 the direct download, 🎮 a join link), **click an emoji to copy that link**, plus its expiry and open / QR / stop. Below, a new share built by ticking boxes: the target (type it, or drop a file onto the window), the options people reach for, or, expanded (`w`, or start it as `tshare -w`), every option tshare has on a line of its own: its key, its flag, and a few words on what it does (all of it is in `tshare help`). No row is blank and nothing is said twice; the command it adds up to is shown live on the last rows. The dashboard and the reboot-restore agent are switches in the header.
+`tshare tui` is tshare in the terminal, by keyboard or mouse, with no cursor to move: everything on the screen has a key of its own, shown beside it. At the top, every running share on one line: an emoji for each address it answers on (the link itself, shown by what it shares: 📄 📁 🎬 🌐 📥 🦙…; then 🏠 the LAN address, 💾 the direct download, 🎮 a join link), **click an emoji to copy that link**, plus its expiry and open / QR / stop. Below, a new share started right there: the target (type it, or drop a file onto the window) and the options people reach for. No row is blank, and the command it adds up to is shown live on a row of its own. The dashboard and the reboot-restore agent are switches in the header.
 
-**The keys are the flags.** `p` is `-p`, `t` is `-t`; any other flag is `-` and the first letters of its words (`-pe` is `--persist`, `-cb` is `--copyparty-bin`), taken the moment the letters fit only one. `r` and `k` start the Reticulum and passkey flags, then the first letter of the rest: `k` `t` is `--k-trust`, `r` `n` is `--r-notify`. Press a value's key again for its common values (`e` `e` is `--expires 1d`). What isn't a flag has a capital, a digit or a sign: Space types the target, ⏎ shares, `$` edits the command and `C` copies it, `1`–`9` copy a share's links and then `o` `q` `x` open it, show its QR code or stop it, `D` is the dashboard, `A` the reboot-restore agent. `?` lists every key, Esc quits. A password, generated, plus a day's expiry is `p` ⏎ `e` `e` ⏎. The `$ tshare …` line is editable too: type or paste a whole command and the boxes follow. [docs/wizard-plan.md](docs/wizard-plan.md) has the design and the measurements. Flags you type after it come pre-ticked (`tshare tui -p pw ~/blog`), passwords stay masked, and shares it starts run in the background, so quitting takes nothing down. Over SSH, copying goes through your terminal (OSC 52), so it lands on the machine you're sitting at. With no terminal (`tshare tui | less`) it prints the same information as text. `tshare -w [path]` (`--webwiz`) is the same screen with the full option list already open, and `w` opens or folds that list inside it; point it at a folder and it starts in website mode.
+**The keys are the flags.** `p` is `-p`, `t` is `-t`; any other flag is `-` and the first letters of its words (`-pe` is `--persist`, `-cb` is `--copyparty-bin`), taken the moment the letters fit only one. `r` and `k` start the Reticulum and passkey flags, then the first letter of the rest: `k` `t` is `--k-trust`, `r` `n` is `--r-notify`. Press a value's key again for its common values (`e` `e` is `--expires 1d`). What isn't a flag has a capital, a digit or a sign: Space types the target, `w` opens the three steps below, ⏎ shares, `$` edits the command and `C` copies it, `1`–`9` copy a share's links and then `o` `q` `x` open it, show its QR code or stop it, `D` is the dashboard, `A` the reboot-restore agent. `?` lists every key, Esc quits. A password, generated, plus a day's expiry is `p` ⏎ `e` `e` ⏎. The `$ tshare …` line is editable too: type or paste a whole command and the boxes follow. [docs/wizard-plan.md](docs/wizard-plan.md) has the design and the measurements. Flags you type after it come pre-ticked (`tshare tui -p pw ~/blog`), passwords stay masked, and shares it starts run in the background, so quitting takes nothing down. Over SSH, copying goes through your terminal (OSC 52), so it lands on the machine you're sitting at. With no terminal (`tshare tui | less`) it prints the same information as text.
+
+### Any share in three steps: `tshare -w`
+
+`tshare -w` (or `w` on that screen) builds a share in three steps, a screen each, and **Space is next**:
+
+1. **Platform**: where the link works and who it lets in. The internet (Tailscale Funnel), your tailnet or this network only, with the LAN beside either; the link and its alerts sent over a Reticulum mesh; passkeys in front of it. Under the rows is a picture of what they add up to: a line for each way in, and whom it lets through.
+2. **Type of share**: what is behind the link. Files, a website, a server that is already running, an app started by its command (`tshare run -- …`), a download, an inbox, a hub, a video room, a call, Ollama, and the rarer ones. A type that is of something asks for it (a path, a URL, a command), and says what it turned out to be: `a folder · 12 things in it · static`.
+3. **Options**: every other flag, a line each, with its key, its flag and a few words on what it does.
+
+A bar on top shows the three all the time: which one this is, and what each holds so far (`🔒 tailnet 🏠 📡` · `🚀 npm start` · `-p •••••• -e 1d`). In steps 1 and 2 every row has a digit, and the digit ticks it; a letter is its flag in all three, so `p` sets a password from anywhere. ⌫ is the step before, and ⏎ shares what the three add up to from any of them (`!` runs it in this terminal, `C` copies the command). Once it is shared, the screen shows it among the shares. Flags given after `-w` come ticked, and a folder with a site in it starts as a website. With no terminal (`tshare -w | cat`) the three steps are printed as text.
 
 The option list keeps no copy of its own: the rows come from tshare's real flag set, the explanations from `--help` and the keys from the flag names, so it can't fall out of date, and a test fails if an option ever ships without an explanation.
 
@@ -347,7 +358,7 @@ tshare --site ~/blog/index.html      # a lone .html uses its folder as root
 tshare --s-name blog --site ~/blog    # stable path: https://<host>.ts.net/blog/
 tshare --site -p hunter2 ~/blog      # password-gated site
 tshare --site --allow-upload ~/app   # site whose pages can ALSO POST files to __upload
-tshare -w ~/blog                     # not sure which options? tick them in the terminal UI
+tshare -w ~/blog                     # not sure which options? three steps in the terminal: platform, type, options
 ```
 
 What a request gets:
@@ -512,7 +523,7 @@ Reticulum is held to the reference implementation three ways. Unit tests reprodu
 
 ## Plans
 
-- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 93 of 98 options are four keys or fewer away.
+- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 93 of 98 options are four keys or fewer away; `tshare -w` is three steps, with a digit for every row of the first two.
 - [docs/reticulum-plan.md](docs/reticulum-plan.md) (built, but for an RNode on USB and routing for others): tshare on a [Reticulum](https://reticulum.network) mesh for text messages, alerts and remote control off-grid.
 
 ## Security model
