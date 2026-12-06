@@ -659,6 +659,73 @@ func TestTUIWShowsEveryOption(t *testing.T) {
 	}
 }
 
+// No row is spent on nothing, and nothing is said at length: one header row,
+// no blank rows, three rows under the body, and — with every option listed —
+// each on one line with its key, its flag and a few words that all fit in 80
+// columns. What the list holds isn't shown a second time above it.
+func TestTUIIsCompact(t *testing.T) {
+	r := newRig(t, 24, 80)
+	check := func(when string) {
+		t.Helper()
+		r.frame()
+		if len(r.head) != 1 || len(r.foot) != tuiFootRows || tuiFootRows != 3 {
+			t.Errorf("%s: %d header rows and %d footer rows; there should be 1 and 3", when, len(r.head), len(r.foot))
+		}
+		for i, row := range r.body {
+			if strings.TrimSpace(rowText(row)) == "" {
+				t.Errorf("%s: body row %d is blank", when, i+1)
+			}
+		}
+	}
+	check("folded")
+	if r.index("q:persist") < 0 || r.index("target") < 0 {
+		t.Fatal("folded, the options people reach for are in view")
+	}
+	if got := rowText(r.body[4]); !strings.HasPrefix(got, " NEW SHARE  space to type a file") {
+		t.Errorf("the new share's heading and its target are one row: %q", got)
+	}
+	r.key("w")
+	check("with every option")
+	if r.index("q:persist") >= 0 || r.index("o:persist") < 0 {
+		t.Error("with every option listed, the few above the list are in it: they aren't shown twice")
+	}
+	seen := 0
+	for _, row := range r.body {
+		for _, c := range row {
+			name, ok := strings.CutPrefix(c.id, "o:")
+			if !ok {
+				continue
+			}
+			seen++
+			o, text := r.opt(name), rowText(row)
+			if strings.Contains(text, "…") || !strings.HasSuffix(strings.TrimRight(text, " "), " "+o.short) {
+				t.Errorf("--%s should be on one line with all of %q: %q", name, o.short, text)
+			}
+			if !strings.HasPrefix(text, " "+r.keyOf[o].keys+" ") {
+				t.Errorf("--%s should start with its key: %q", name, text)
+			}
+		}
+	}
+	if seen != len(r.visibleOpts("")) {
+		t.Errorf("%d option rows for %d options", seen, len(r.visibleOpts("")))
+	}
+	// a key says what it turned on, in those same few words
+	r.key("t")
+	if want := "--tailnet on · only your tailnet can open it"; r.status != want {
+		t.Errorf("status = %q, want %q", r.status, want)
+	}
+	if foot := r.frame().line(24); !strings.Contains(foot, "--tailnet on") || !strings.HasSuffix(foot, "? keys · esc quit") {
+		t.Errorf("the last line: %q", foot)
+	}
+	// no shares, a mesh message: still nothing blank
+	r.shares, r.liveFn = nil, func() []stateRec { return nil }
+	r.mesh = []meshMsg{{From: "a1b2", Text: "hello"}}
+	check("nothing shared")
+	if got := rowText(r.body[0]); !strings.Contains(got, "SHARES") || !strings.Contains(got, "nothing shared yet") {
+		t.Errorf("no shares is one row: %q", got)
+	}
+}
+
 // Dropping a file on a terminal pastes its path, quoted or backslash-escaped.
 func TestTUIDropAFileToSetTheTarget(t *testing.T) {
 	dir := t.TempDir()
@@ -775,6 +842,22 @@ func TestTUIWithoutATerminalPrintsEverything(t *testing.T) {
 	}
 	if strings.Index(out, webSection) > strings.Index(out, "SECURITY FLAGS") {
 		t.Error("the website section should come first")
+	}
+	// a line an option: its key, its flag, a few words — and no blank lines
+	rows := 0
+	for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		if strings.TrimSpace(l) == "" {
+			t.Error("the checklist has a blank line")
+		}
+		if strings.Contains(l, " [ ] -") || strings.Contains(l, " [x] -") {
+			rows++
+		}
+	}
+	if !strings.Contains(out, "\n p ") || !strings.Contains(out, "[ ] -p, --password <pw>") || !strings.Contains(out, " require a password\n") {
+		t.Errorf("a row is the key, the flag and a few words:\n%.400s", out)
+	}
+	if !strings.Contains(out, fmt.Sprintf("— %d options", rows)) || rows < 90 {
+		t.Errorf("%d option rows, one line each, should be the count it says:\n%.200s", rows, out)
 	}
 	b.Reset()
 	printGlance(&b)

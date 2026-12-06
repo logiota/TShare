@@ -11,7 +11,7 @@ package main
 //   - every running share on one line: an emoji for each address it answers on
 //     (click one to copy that link), its expiry, and open / QR / stop;
 //   - a new share built by ticking boxes: the target, the options people reach
-//     for, and — expanded — every option tshare has, each explained;
+//     for, or — expanded — every option tshare has, a line each;
 //   - the dashboard and the reboot-restore agent as switches in the header.
 //
 // `tshare -w` (--webwiz) opens the same screen with the full option list expanded.
@@ -107,7 +107,8 @@ func printGlance(out io.Writer) {
 	fmt.Fprintln(out, "\nRun `tshare tui` in a terminal for the interactive view.")
 }
 
-// printChecklist lists every option, explained, and the command it adds up to.
+// printChecklist lists every option on a line of its own — the key to press
+// for it, the flag, what it does — and the command they add up to.
 func (b *builder) printChecklist(out io.Writer) {
 	var shown []*option
 	for _, o := range b.opts {
@@ -116,10 +117,19 @@ func (b *builder) printChecklist(out io.Writer) {
 		}
 	}
 	keys := shortcuts(shown)
-	fmt.Fprintf(out, "tshare -w — every option, explained (%d)\n", len(shown))
-	fmt.Fprintln(out, "Run it in a terminal for the interactive checklist. The key after each option is what to press there.")
+	name := func(o *option) string {
+		if o.hint != "" {
+			return o.label() + " " + o.hint
+		}
+		return o.label()
+	}
+	keyW, nameW := 0, 0
+	for _, o := range shown {
+		keyW, nameW = max(keyW, utf8.RuneCountInString(keys[o].keys)), max(nameW, utf8.RuneCountInString(name(o)))
+	}
+	fmt.Fprintf(out, "tshare -w — %d options: the key to press here, the flag, what it does (more: tshare help)\n", len(shown))
 	for _, sec := range b.sections {
-		fmt.Fprintf(out, "\n%s\n", sec)
+		fmt.Fprintln(out, sec)
 		for _, o := range shown {
 			if o.section != sec {
 				continue
@@ -128,17 +138,10 @@ func (b *builder) printChecklist(out io.Writer) {
 			if o.on {
 				box = "[x]"
 			}
-			head := o.label()
-			if o.hint != "" {
-				head += " " + o.hint
-			}
-			fmt.Fprintf(out, "  %s %-44s key: %s\n", box, head, keys[o].keys)
-			for _, l := range wrapText(o.desc, 72) {
-				fmt.Fprintf(out, "        %s\n", l)
-			}
+			fmt.Fprintf(out, " %-*s %s %-*s %s\n", keyW, keys[o].keys, box, nameW, name(o), o.short)
 		}
 	}
-	fmt.Fprintf(out, "\n$ %s\n", b.commandLine(true))
+	fmt.Fprintf(out, "$ %s\n", b.commandLine(true))
 }
 
 func expiryText(r stateRec) string {
@@ -156,7 +159,6 @@ type cell struct {
 	w    int    // columns it occupies; the next cell starts w columns on
 	id   string // widget id; "" for decoration
 	act  func() // a click, or its key
-	hint string // shown above the command once it's been pressed or clicked
 }
 
 type row []cell
@@ -187,9 +189,9 @@ type placed struct {
 }
 
 const (
-	tuiFootRows = 6
+	tuiFootRows = 3 // a rule, the command, and one line of what just happened
 	tuiMinW     = 60
-	tuiMinH     = 14
+	tuiMinH     = 10
 )
 
 type tui struct {
@@ -203,9 +205,8 @@ type tui struct {
 	dashAt  stateRec
 	dashPW  string
 
-	last   string // id of the widget last pressed or clicked: its explanation is shown
-	scroll int    // first visible body line
-	expand bool   // the full option list is shown
+	scroll int  // first visible body line
+	expand bool // the full option list is shown
 	filter string
 
 	mode       string // "", "edit", "filter", "confirm", "overlay"
@@ -260,7 +261,7 @@ type tui struct {
 }
 
 func newTUI(b *builder, wizard bool) *tui {
-	u := &tui{builder: b, wizard: wizard, expand: wizard, last: "target",
+	u := &tui{builder: b, wizard: wizard, expand: wizard,
 		post:  make(chan func(), 16),
 		color: os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb",
 		osc52: os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CONNECTION") != "",
@@ -404,8 +405,8 @@ func (u *tui) textW(style, s string, w int) cell { return cell{text: u.c(style, 
 
 // widget is a cell that does something: by its key, shown beside it, or by a
 // click. There is no cursor to move onto it.
-func (u *tui) widget(id, style, s string, w int, hint string, act func()) cell {
-	return cell{text: u.c(style, fitW(s, w)), w: w, id: id, act: act, hint: hint}
+func (u *tui) widget(id, style, s string, w int, act func()) cell {
+	return cell{text: u.c(style, fitW(s, w)), w: w, id: id, act: act}
 }
 
 // keyHint is the key of the control it follows, dimmed.
@@ -454,22 +455,19 @@ func (u *tui) shown(o *option) string {
 // building a frame
 
 func (u *tui) buildHead() []row {
-	left := []cell{u.text("1;36", " tshare"), u.text("2", "  v"+version)}
+	left := []cell{u.text("1;36", " tshare"), u.text("2", " v"+version)}
 	var right []cell
 	if loginAgent != nil && runtime.GOOS == "darwin" {
 		on := loginAgent.Installed()
-		right = append(right, u.widget("agent", onStyle(on), tickBox(on)+" restore after reboot", 24,
-			"A login agent that brings --persist shares back after a reboot, on the same links.",
-			u.toggleAgent), u.keyHint("A"), u.text("", "  "))
+		right = append(right, u.widget("agent", onStyle(on), tickBox(on)+" restore after reboot", 24, u.toggleAgent),
+			u.keyHint("A"), u.text("", "  "))
 	}
-	right = append(right, u.widget("dash", onStyle(u.dashOn), tickBox(u.dashOn)+" dashboard", 13,
-		"A web page tiling all your shares, on its own password-protected link.", u.toggleDash), u.keyHint("D"))
+	right = append(right, u.widget("dash", onStyle(u.dashOn), tickBox(u.dashOn)+" dashboard", 13, u.toggleDash), u.keyHint("D"))
 	if u.dashOn {
 		right = append(right, u.text("", " "), u.widget("dash:link", "", "📋", 3,
-			"copy the dashboard link · "+u.dashAt.URL, func() { u.copy(u.dashAt.URL, "dashboard link") }))
+			func() { u.copy(u.dashAt.URL, "dashboard link") }))
 		if u.dashPW != "" {
-			right = append(right, u.widget("dash:pw", "", "🔑", 3,
-				"copy the dashboard password · "+u.dashPW, func() { u.copy(u.dashPW, "dashboard password") }))
+			right = append(right, u.widget("dash:pw", "", "🔑", 3, func() { u.copy(u.dashPW, "dashboard password") }))
 		}
 		right = append(right, u.text("2", "0")) // the emoji before it brings the space
 	}
@@ -477,67 +475,72 @@ func (u *tui) buildHead() []row {
 	if rowWidth(left)+rowWidth(right) > u.W {
 		left = left[:1] // tight: the switches matter more than the version
 	}
-	return []row{spread(u.W, left, right), {u.text("2", strings.Repeat("─", u.W))}}
+	return []row{spread(u.W, left, right)}
 }
 
+// buildBody is everything between the header and the command: no blank rows,
+// and nothing said twice — the list of every option takes the place of the
+// few kept in view, which are in it.
 func (u *tui) buildBody() []row {
 	W := u.W
-	rows := []row{spread(W,
-		[]cell{u.text("1;35", " SHARES"), u.text("2", fmt.Sprintf(" · %d running", len(u.shares)))},
-		[]cell{u.text("2", u.fit(W-24, "1-9 copy its link · then o open · q qr · x stop ", "1-9 copy · then o q x "))})}
+	var rows []row
+	shares := []cell{u.text("1;35", " SHARES"), u.text("2", fmt.Sprintf(" %d", len(u.shares)))}
+	if len(u.shares) == 0 {
+		rows = append(rows, row{shares[0], u.text("2", "  nothing shared yet — space sets a target, then ⏎ shares it")})
+	} else {
+		rows = append(rows, spread(W, shares,
+			[]cell{u.text("2", u.fit(W-12, "1-9 copy its link · then o open · q qr · x stop ", "1-9 copy · then o q x "))}))
+	}
 	for i, r := range u.shares {
 		rows = append(rows, u.shareRow(i, r))
 	}
-	if len(u.shares) == 0 {
-		rows = append(rows, row{u.text("2", "   nothing shared yet — space sets a target, then ⏎ shares it")})
-	}
 	if len(u.mesh) > 0 {
-		rows = append(rows, row{}, spread(W,
-			[]cell{u.text("1;35", " MESH"), u.text("2", " · received by tshare r listen")},
-			[]cell{u.text("2", u.fit(W-36, "M copies who sent it · again for the next ", "M copies who sent it "))}))
+		rows = append(rows, spread(W,
+			[]cell{u.text("1;35", " MESH"), u.text("2", " received by tshare r listen")},
+			[]cell{u.text("2", u.fit(W-34, "M copies who sent it · again for the next ", "M copies who sent it "))}))
 		now := time.Now()
 		for i, m := range u.mesh {
 			rows = append(rows, row{u.text("", "   "), u.widget(fmt.Sprintf("mesh:%d", i), "", m.line(now), max(1, W-4),
-				"reply with: tshare r send "+m.From+" …", func() { u.copy(m.From, "address") })})
+				func() { u.copy(m.From, "address") })})
 		}
 	}
 
-	rows = append(rows, row{}, row{u.text("1;35", " NEW SHARE")})
+	// the new share: its heading and its target are one row
 	var mode []cell
 	if u.isDirTarget() {
 		label := tickBox(u.host) + " website mode"
 		if u.stack != "" {
 			label += " (" + u.stack + ")"
 		}
-		mode = []cell{u.widget("host", onStyle(u.host), label, min(displayWidth(label), u.W/2),
-			"Serve the folder as a website, or run it as an app if it is one (tshare host). Untick to share it as files.",
-			u.toggleHost), u.keyHint("H"), u.text("", " ")}
+		mode = []cell{u.widget("host", onStyle(u.host), label, min(displayWidth(label), W/2), u.toggleHost),
+			u.keyHint("H"), u.text("", " ")}
 	}
+	title := u.text("1;35", " NEW SHARE  ")
 	tv, style, key := u.target, "", u.keyHint("space")
 	if tv == "" {
-		tv, style, key = "space to type a file, folder or URL — or drop one onto this window", "2", cell{}
+		tv, style, key = u.fit(W-title.w-1, "space to type a file, folder or URL — or drop one onto this window",
+			"space: a file, folder or URL — or drop one here", "space: a file, folder or URL"), "2", cell{}
 	}
-	tw := min(displayWidth("target  "+tv), W-rowWidth(mode)-4-key.w)
-	rows = append(rows, spread(W, []cell{u.text("", "  "), u.widget("target", style, "target  "+tv, tw,
-		"What to share: a file, a folder (a website or app in it is detected), a URL to download — or nothing, for -u, --hub, --room, --call.",
-		u.editTarget), key}, mode))
-	rows = append(rows, u.flow(u.quickCells(), 2)...)
+	tw := max(1, min(displayWidth(tv), W-title.w-rowWidth(mode)-key.w-2))
+	rows = append(rows, spread(W, []cell{title, u.widget("target", style, tv, tw, u.editTarget), key}, mode))
+	if !u.expand {
+		rows = append(rows, u.flow(u.quickCells(), 1)...)
+	}
 
 	arrow := "▸"
 	if u.expand {
 		arrow = "▾"
 	}
 	allLabel := fmt.Sprintf("%s all %d options", arrow, len(u.visibleOpts("")))
-	all := []cell{u.text("", "  "), u.widget("all", "", allLabel, displayWidth(allLabel),
-		"Show every option tshare has, each explained.", func() { u.expand = !u.expand }), u.text("2", " w")}
+	all := []cell{u.text("", " "), u.widget("all", "", allLabel, displayWidth(allLabel),
+		func() { u.expand = !u.expand }), u.text("2", " w")}
 	var filt []cell
 	if u.expand {
 		label := "/ filter"
 		if u.filter != "" {
 			label = "/ " + u.filter
 		}
-		filt = []cell{u.widget("filter", "33", label, min(max(12, displayWidth(label)), W-28),
-			"Type to narrow the option list.", u.editFilter), u.text("", " ")}
+		filt = []cell{u.widget("filter", "33", label, min(max(12, displayWidth(label)), W-28), u.editFilter), u.text("", " ")}
 	}
 	rows = append(rows, spread(W, all, filt))
 	if !u.expand {
@@ -547,41 +550,50 @@ func (u *tui) buildBody() []row {
 	if u.mode == "find" { // the finder: what the letters fit, best first
 		opts, sections = finder(u.visibleOpts(""), u.editBuf), false
 		if len(opts) == 0 {
-			rows = append(rows, row{u.text("2", "   nothing fits -"+u.editBuf)})
+			rows = append(rows, row{u.text("2", " nothing fits -"+u.editBuf)})
 		}
 	}
+	keyW, nameW := u.optCols()
 	section := ""
 	for i, o := range opts {
 		if sections && o.section != section {
 			section = o.section
-			rows = append(rows, row{u.text("35", "   "+section)})
+			rows = append(rows, row{u.text("35", " "+section)})
 		}
-		name := o.label()
-		switch {
-		case o.isBool:
-		case o.on:
-			name += " " + u.shown(o)
-		case o.hint != "":
-			name += " " + o.hint
-		}
-		hint := o.desc
-		switch {
-		case o.defOn:
-			hint += " (on by default)"
-		case !o.isBool && o.def != "" && o.def != "0" && !o.secret:
-			hint += " (default: " + o.def + ")"
-		}
-		const nameW, keyW = 38, 9
 		keys, kstyle := u.keyOf[o].keys, "2"
 		if u.mode == "find" && i == 0 {
 			keys, kstyle = "⏎", "1;33"
 		}
-		rows = append(rows, row{u.text("", "   "), u.textW(kstyle, keys, keyW),
-			u.widget("o:"+o.primary, onStyle(o.on), tickBox(o.on)+" "+name, nameW, hint,
-				func() { u.toggleOpt(o) }),
-			u.textW("2", " "+o.desc, max(0, W-nameW-keyW-4))})
+		rows = append(rows, row{u.text("", " "), u.textW(kstyle, keys, keyW),
+			u.widget("o:"+o.primary, onStyle(o.on), u.optName(o), nameW, func() { u.toggleOpt(o) }),
+			u.textW("2", " "+o.short, max(0, W-nameW-keyW-1))})
 	}
 	return rows
+}
+
+// optName is an option as its row shows it: its box, its flag, and its value
+// — or, until it has one, what kind of value it takes.
+func (u *tui) optName(o *option) string {
+	name := tickBox(o.on) + " " + o.label()
+	switch {
+	case o.isBool:
+	case o.on:
+		name += " " + u.shown(o)
+	case o.hint != "":
+		name += " " + o.hint
+	}
+	return name
+}
+
+// optCols is how wide the key and the name of an option row are: as wide as
+// the longest of each, whatever the filter shows, so the columns stay put. A
+// long value typed for one may widen the names, up to a point.
+func (u *tui) optCols() (keyW, nameW int) {
+	for _, o := range u.visibleOpts("") {
+		keyW = max(keyW, displayWidth(u.keyOf[o].keys))
+		nameW = max(nameW, displayWidth(u.optName(o)))
+	}
+	return keyW + 1, min(nameW, 40)
 }
 
 // visibleOpts are the options the screen offers: all but the ones a launch
@@ -609,13 +621,12 @@ func (u *tui) shareRow(n int, r stateRec) row {
 		icons = []cell{u.text("2", " "+strconv.Itoa(n+1)+" ")}
 	}
 	for i, l := range shareLinks(r) {
-		icons = append(icons, u.widget(id+":"+strconv.Itoa(i), "", l.Icon, 3,
-			"copy the "+l.Label+" · "+l.URL, func() { u.copy(l.URL, l.Label) }))
+		icons = append(icons, u.widget(id+":"+strconv.Itoa(i), "", l.Icon, 3, func() { u.copy(l.URL, l.Label) }))
 	}
 	buttons := []cell{
-		u.widget(id+":open", "", "[open]", 6, "open it in your browser · its digit, then o · "+r.URL, func() { u.open(r.URL) }), u.text("", " "),
-		u.widget(id+":qr", "", "[qr]", 4, "show a QR code for the link · its digit, then q", func() { u.showQR(r) }), u.text("", " "),
-		u.widget(id+":stop", "31", "[stop]", 6, "stop sharing — the link stops working · its digit, then x", func() { u.askStop(r) }), u.text("", " "),
+		u.widget(id+":open", "", "[open]", 6, func() { u.open(r.URL) }), u.text("", " "),
+		u.widget(id+":qr", "", "[qr]", 4, func() { u.showQR(r) }), u.text("", " "),
+		u.widget(id+":stop", "31", "[stop]", 6, func() { u.askStop(r) }), u.text("", " "),
 	}
 	var badges []cell
 	if r.Password {
@@ -646,8 +657,7 @@ func (u *tui) shareRow(n int, r stateRec) row {
 	}
 	right = append(right, buttons...)
 	if urlW := u.W - rowWidth(left) - rowWidth(right) - 1; urlW >= 14 {
-		left = append(left, u.widget(id+":url", "36", midTrunc(r.URL, urlW), urlW,
-			"copy the link · "+r.URL, func() { u.copy(r.URL, "link") }))
+		left = append(left, u.widget(id+":url", "36", midTrunc(r.URL, urlW), urlW, func() { u.copy(r.URL, "link") }))
 	}
 	return spread(u.W, left, right)
 }
@@ -663,29 +673,25 @@ func (u *tui) quickCells() [][]cell {
 		var cells []cell
 		switch {
 		case optPresets[q.name] != nil:
-			cells = append(cells, u.widget(id, onStyle(o.on), q.label+":", displayWidth(q.label)+1,
-				o.desc+" Its key steps through these; digits right after type another.", func() { u.editOpt(o) }))
+			cells = append(cells, u.widget(id, onStyle(o.on), q.label+":", displayWidth(q.label)+1, func() { u.editOpt(o) }))
 			for _, p := range optPresets[q.name] {
-				cells = append(cells, u.text("", " "), u.chip(id+"="+p, p, o, p))
+				cells = append(cells, u.chip(id+"="+p, p, o, p))
 			}
 			if o.on && !slicesContains(optPresets[q.name], o.value) {
-				cells = append(cells, u.text("", " "), u.chip(id+"="+o.value, o.value, o, o.value))
+				cells = append(cells, u.chip(id+"="+o.value, o.value, o, o.value))
 			}
 			cells = append(cells, keys)
 		case o.isBool:
 			label := tickBox(o.on) + " " + q.label
-			cells = append(cells, u.widget(id, onStyle(o.on), label, displayWidth(label), o.desc,
-				func() { o.on = !o.on }), keys)
+			cells = append(cells, u.widget(id, onStyle(o.on), label, displayWidth(label), func() { u.toggleOpt(o) }), keys)
 		default:
 			label := tickBox(o.on) + " " + q.label
 			if o.on {
 				label += " " + u.shown(o)
 			}
-			cells = append(cells, u.widget(id, onStyle(o.on), label, displayWidth(label), o.desc,
-				func() { u.toggleOpt(o) }))
+			cells = append(cells, u.widget(id, onStyle(o.on), label, displayWidth(label), func() { u.toggleOpt(o) }))
 			if q.name == "password" && !o.on {
-				cells = append(cells, u.text("", " "), u.widget(id+":gen", "", "[generate]", 10,
-					"Make up a strong password. It's copied with the link when the share starts.", u.generatePassword))
+				cells = append(cells, u.text("", " "), u.widget(id+":gen", "", "[generate]", 10, u.generatePassword))
 			}
 			cells = append(cells, keys)
 		}
@@ -701,14 +707,13 @@ func (u *tui) chip(id, label string, o *option, v string) cell {
 	if sel {
 		text, style = "["+label+"]", "1;32"
 	}
-	return u.widget(id, style, text, displayWidth(text), "--"+o.primary+" "+v,
-		func() {
-			if sel {
-				o.on, o.value = false, ""
-			} else {
-				o.on, o.value = true, v
-			}
-		})
+	return u.widget(id, style, text, displayWidth(text), func() {
+		if sel {
+			o.on, o.value, u.status = false, "", o.flag()+" off"
+		} else {
+			o.on, o.value, u.status = true, v, o.flag()+" "+v
+		}
+	})
 }
 
 func slicesContains(list []string, v string) bool {
@@ -737,8 +742,8 @@ func (u *tui) flow(groups [][]cell, indent int) []row {
 			}
 			cur = append(cur, c)
 		}
-		if rowWidth(cur)+3 <= u.W {
-			cur = append(cur, u.text("", "   "))
+		if rowWidth(cur)+2 <= u.W {
+			cur = append(cur, u.text("", "  "))
 		}
 	}
 	return append(rows, cur)
@@ -753,22 +758,22 @@ func (u *tui) buildFoot(bodyH int) []row {
 			[]cell{u.text("2", note), u.text("2", "──")})
 	}
 	buttons := []cell{
-		u.widget("share", "1;32", "[⏎ Share]", 9, "Start this share in the background; it appears in the list above.", u.share), u.text("", " "),
-		u.widget("runhere", "", "[! run here]", 12, "Quit this screen and run the share in this terminal, in the foreground.", func() { u.action = "run" }), u.text("", " "),
-		u.widget("copycmd", "", "[C copy cmd]", 12, "Copy the command line, to paste or script it.", u.copyCmd), u.text("", " "),
+		u.widget("share", "1;32", "[⏎ Share]", 9, u.share), u.text("", " "),
+		u.widget("runhere", "", "[! run here]", 12, func() { u.action = "run" }), u.text("", " "),
+		u.widget("copycmd", "", "[C copy cmd]", 12, u.copyCmd), u.text("", " "),
 	}
 	cmdW := max(1, W-rowWidth(buttons)-4)
-	cmd := spread(W, []cell{u.text("1;32", " $ "), u.widget("cmd", "", fitW(u.commandLine(true), cmdW), cmdW,
-		"The command this adds up to. $ or a click edits it: type or paste a whole command and the boxes follow.",
-		u.editCmd)}, buttons)
+	cmd := spread(W, []cell{u.text("1;32", " $ "), u.widget("cmd", "", fitW(u.commandLine(true), cmdW), cmdW, u.editCmd)}, buttons)
 
 	// The line being typed shows its END when it's longer than the window:
-	// that's where the cursor is.
-	typing := func(label, value, tail string) row {
+	// that's where the cursor is. After it, the longest of the tails that fits.
+	typing := func(label, value string, tails ...string) row {
 		room := W - displayWidth(label) - 2
 		cells := row{u.text("1;33", label), u.text("", tailW(value, max(1, room))), u.text("7", " ")}
-		if rowWidth(cells)+displayWidth(tail) <= W {
-			cells = append(cells, u.text("2", tail))
+		for _, t := range tails {
+			if t != "" && rowWidth(cells)+displayWidth(t) <= W {
+				return append(cells, u.text("2", t))
+			}
 		}
 		return cells
 	}
@@ -785,17 +790,20 @@ func (u *tui) buildFoot(bodyH int) []row {
 				shown = strings.Repeat("•", utf8.RuneCountInString(shown))
 			}
 		}
-		tail := "   ⏎ ok · esc cancel"
+		tail, about := "   ⏎ ok · esc cancel", ""
+		if o := u.find(u.editID); u.editID != "target" && u.editID != "cmd" && o != nil {
+			about = "   " + o.short + " ·" + tail[2:]
+		}
 		switch {
 		case u.editID == "target":
 			tail = "   tab completes · ⏎ ok · esc cancel"
 		case u.editID == "password" && u.editBuf == "":
-			tail = "   ⏎ on empty makes one up · esc cancel"
+			tail, about = "   ⏎ on empty makes one up · esc cancel", ""
 			if o := u.find("password"); o != nil && o.on {
 				tail = "   ⏎ on empty removes it · esc cancel"
 			}
 		}
-		line = typing(" "+what+": ", shown, tail)
+		line = typing(" "+what+": ", shown, about, tail)
 	case u.mode == "filter":
 		line = typing(" / ", u.editBuf, "   ⏎ ok · esc cancel")
 	case u.mode == "find":
@@ -808,11 +816,16 @@ func (u *tui) buildFoot(bodyH int) []row {
 		line = row{u.textW("1;33", " "+u.prompt, W)}
 	case u.busy != "":
 		line = row{u.textW("33", " ⏳ "+u.busy, W)}
-	default:
+	case u.status != "":
 		line = row{u.textW("", " "+u.status, W)}
+		if more := "? keys · esc quit "; displayWidth(u.status)+displayWidth(more)+4 <= W {
+			line = spread(W, []cell{u.text("", " "+u.status)}, []cell{u.text("2", more)})
+		}
+	default: // nothing has happened yet: how the keys work
+		line = row{u.textW("2", u.fit(W, " letters are flags: p is -p, -pe --persist, k t --k-trust · ? every key · esc quit",
+			" letters are flags: p is -p · ? every key · esc quit"), W)}
 	}
-	keys := " letters are flags: p is -p, -pe --persist, k t --k-trust · ? every key · esc quit"
-	return []row{rule, {}, {}, cmd, line, {u.textW("2", keys, W)}}
+	return []row{rule, cmd, line}
 }
 
 // layout builds the frame for the current state and terminal size, and
@@ -840,25 +853,6 @@ func (u *tui) layout() {
 			}
 		}
 	}
-	for n, l := range wrapText(u.hint(), u.W-4) {
-		if n < 2 {
-			u.foot[1+n] = row{u.text("2", "  "+l)}
-		}
-	}
-}
-
-// hint explains what was last pressed or clicked: the widget's own words, or
-// — for an option whose row is folded away — the option's.
-func (u *tui) hint() string {
-	if i := u.index(u.last); i >= 0 {
-		return u.widgets[i].hint
-	}
-	if name, ok := strings.CutPrefix(u.last, "o:"); ok {
-		if o := u.find(name); o != nil {
-			return o.flag() + " — " + o.desc
-		}
-	}
-	return ""
 }
 
 // fit is the longest of the texts that fits in w columns, or nothing.
@@ -1066,10 +1060,8 @@ func (u *tui) key(k string) {
 	case "\x1b[C", "\x1b[D", "\x1b[Z", "\t":
 		u.status = "there's no cursor here: everything has its own key, shown beside it · ? lists them"
 	case " ":
-		u.last = "target"
 		u.editTarget()
 	case "$":
-		u.last = "cmd"
 		u.editCmd()
 	case "\r", "\n":
 		u.share()
@@ -1081,7 +1073,7 @@ func (u *tui) key(k string) {
 		u.editFilter()
 	case "w": // -w on the command line opens the screen with the list out
 		u.expand = !u.expand
-		u.status = map[bool]string{true: "every option, each explained · w again folds them", false: "options folded · w shows them"}[u.expand]
+		u.status = map[bool]string{true: "every option · w again folds them", false: "options folded · w shows them"}[u.expand]
 	case "!":
 		u.action = "run"
 	case "?":
@@ -1124,16 +1116,12 @@ func (u *tui) screenKey(k string) bool {
 			u.status = "there's no login agent in this build"
 			return true
 		}
-		u.last = "agent"
 		u.toggleAgent()
 	case "D":
-		u.last = "dash"
 		u.toggleDash()
 	case "H":
-		u.last = "host"
 		u.toggleHost()
 	case "C":
-		u.last = "copycmd"
 		u.copyCmd()
 	case "M":
 		u.copyMesh()
@@ -1163,9 +1151,7 @@ func (u *tui) copyMesh() {
 		u.status = "no mesh messages yet · tshare r listen receives them"
 		return
 	}
-	i := u.again.n % len(u.mesh)
-	u.last = fmt.Sprintf("mesh:%d", i)
-	u.copy(u.mesh[i].From, "address")
+	u.copy(u.mesh[u.again.n%len(u.mesh)].From, "address")
 	if len(u.mesh) > 1 {
 		u.status += "  (M again: the message before it)"
 	}
@@ -1177,10 +1163,8 @@ func (u *tui) copyDash() {
 	case !u.dashOn:
 		u.status = "the dashboard is off · D starts it"
 	case u.again.n%2 == 1 && u.dashPW != "":
-		u.last = "dash:pw"
 		u.copy(u.dashPW, "dashboard password")
 	default:
-		u.last = "dash:link"
 		u.copy(u.dashAt.URL, "dashboard link")
 		if u.dashPW != "" {
 			u.status += "  (0 again: its password)"
@@ -1197,13 +1181,10 @@ func (u *tui) shareKey(id, k string) {
 		}
 		switch k {
 		case "o":
-			u.last = "s:" + id + ":open"
 			u.open(r.URL)
 		case "q":
-			u.last = "s:" + id + ":qr"
 			u.showQR(r)
 		case "x":
-			u.last = "s:" + id + ":stop"
 			u.askStop(r)
 		}
 		return
@@ -1278,11 +1259,10 @@ func (u *tui) pressFlag(o *option, k string) {
 			k, o.flag(), was, k, o.flag())
 		return
 	}
-	u.show(o)
+	u.reveal("o:" + o.primary)
 	switch {
 	case o.isBool:
-		o.on = !o.on
-		u.status = o.flag() + map[bool]string{true: " on", false: " off"}[o.on]
+		u.toggleOpt(o)
 	case optPresets[o.primary] != nil:
 		u.stepPreset(o)
 	default:
@@ -1290,21 +1270,9 @@ func (u *tui) pressFlag(o *option, k string) {
 	}
 }
 
-// show notes which option was just pressed, so its explanation appears above
-// the command; when its row is on the screen, that is scrolled into view.
-func (u *tui) show(o *option) {
-	u.layout()
-	if u.index("q:"+o.primary) >= 0 {
-		u.last = "q:" + o.primary
-		return
-	}
-	u.reveal("o:" + o.primary)
-}
-
-// reveal notes a widget as the one last touched, and scrolls the body so
-// it's in view.
+// reveal scrolls the body so a widget that is on the screen is in view: the
+// row of the option just pressed, the share just started.
 func (u *tui) reveal(id string) {
-	u.last = id
 	u.layout()
 	if i := u.index(id); i >= 0 {
 		if w := u.widgets[i]; w.region == 1 && (w.line < u.scroll || w.line >= u.scroll+u.bodyH()) {
@@ -1399,7 +1367,6 @@ func (u *tui) click(x, y int) {
 	}
 	for _, w := range u.widgets {
 		if w.region == region && w.line == line && x >= w.x && x < w.x+w.w {
-			u.last = w.id
 			if w.act != nil {
 				w.act()
 			}
@@ -1487,7 +1454,7 @@ func (u *tui) paste(text string) {
 	}
 	if u.mode == "" && text != "" {
 		u.setTarget(expandHome(cleanPath(text)))
-		u.last, u.status = "target", "target set to "+u.target
+		u.status = "target set to " + u.target
 	}
 }
 
@@ -1513,7 +1480,7 @@ func cleanPath(p string) string {
 
 func (u *tui) editTarget() { u.mode, u.editID, u.editBuf = "edit", "target", u.target }
 
-func (u *tui) editFilter() { u.mode, u.editBuf, u.last = "filter", u.filter, "filter" }
+func (u *tui) editFilter() { u.mode, u.editBuf = "filter", u.filter }
 
 func (u *tui) editCmd() { u.mode, u.editID, u.editBuf = "edit", "cmd", u.commandLine(true) }
 
@@ -1594,8 +1561,9 @@ func (u *tui) toggleOpt(o *option) {
 	switch {
 	case o.isBool:
 		o.on = !o.on
+		u.status = o.flag() + map[bool]string{true: " on · " + o.short, false: " off"}[o.on]
 	case o.on:
-		o.on = false
+		o.on, u.status = false, o.flag()+" off"
 	default:
 		u.editOpt(o)
 	}
@@ -1703,7 +1671,6 @@ func (u *tui) share() {
 		return
 	}
 	if strings.TrimSpace(u.target) == "" && !u.needsNoTarget() {
-		u.last = "target"
 		u.editTarget()
 		u.status = "what to share? a file, folder or URL — or tick a mode that needs none, like -u or --room"
 		return
@@ -2038,28 +2005,4 @@ func midTrunc(s string, w int) string {
 	}
 	head := (w - 1) * 2 / 3
 	return string(rs[:head]) + "…" + string(rs[len(rs)-(w-1-head):])
-}
-
-func wrapText(s string, width int) []string {
-	if width < 20 {
-		width = 20
-	}
-	var lines []string
-	cur := ""
-	for _, word := range strings.Fields(s) {
-		if cur != "" && displayWidth(cur)+1+displayWidth(word) > width {
-			lines = append(lines, cur)
-			cur = word
-			continue
-		}
-		if cur == "" {
-			cur = word
-		} else {
-			cur += " " + word
-		}
-	}
-	if cur != "" {
-		lines = append(lines, cur)
-	}
-	return lines
 }

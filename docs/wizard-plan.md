@@ -105,6 +105,18 @@ The `$ tshare …` line at the bottom is editable. Paste or type a whole command
 
 Every option is a checkbox, every preset a chip, Share a button. This is in place today and stays.
 
+### 7. No row spent on nothing, nothing said at length
+
+The first build had a rule under the header, blank rows between its parts, and six rows under the list: a rule, two rows explaining whatever was last touched, the command, a status line and a legend. Each option's row carried its whole `--help` text, cut off with an ellipsis at the window's edge. On a 24-row terminal that left a dozen rows for 98 options.
+
+- **One header row**, then the shares, then `NEW SHARE` and its target on one row. No blank rows anywhere.
+- **Three rows under the list**: a rule (it carries the scroll position), the command, and one line that is whatever was just typed or done. Before anything has happened, that line is the legend.
+- **An option is one line**: its key, its box and flag, and the first clause of its `--help` row. The rows of `tshare help` are written so that clause says what the flag does in at most 42 characters, which is what is left beside the longest key and flag at 80 columns; the particulars follow it there, and only there. Turning a flag on says the same few words on the last line.
+- **Nothing twice.** With the full list open, the favourites above it are folded away: they are in the list.
+- `tshare -w | cat` prints the same lines, with no blank ones.
+
+`catalog_test.go` fails a `--help` row whose first clause is missing, too long or stops mid-sentence; `tui_test.go` checks at 80 columns that no option row is cut and no row is blank.
+
 ## What it costs to share, in keys
 
 After the target is set, counting every key:
@@ -122,7 +134,8 @@ After the target is set, counting every key:
 2. **Key dispatch** (`tui.go`: `key`, `pressFlag`, `findKey`, `groupKey`, `screenKey`, `shareKey`). Letters go to flags, everything else to the keys in section 4, `-` to the finder. There is no focus to track: a widget is a place to click and a key to press.
 3. **Presets and generated passwords** (`optPresets`, `stepPreset`, `genPassword`).
 4. **Editable command line** (`applyCommand`, with `parseBuilder` and `shellWords`): the same parser that prefills from launch arguments, strict here, so a typo is reported rather than dropped. Values are kept as typed (`-e 1w`, not `168h0m0s`).
-5. **Docs and the on-screen legend.** The keys row shows the flags; `?` lists every shortcut.
+5. **Docs and the on-screen legend.** The last line starts as the legend; `?` lists every shortcut.
+6. **Short descriptions** (`catalog.go`: `gist`, `option.short`; `tui.go`: `optCols`, `optName`). Nothing to keep in step: they are cut from the `--help` rows.
 
 `wizard_test.go` checks that typing every option's shortcut on a fresh screen takes exactly that option and nothing else, pins the totals above (so a new flag that makes others slower is noticed), and runs each row of the cost table with its key budget. `tui_test.go` presses every widget of a full screen by its key, so one added without a key fails. The end-to-end test drives the same keys in a real terminal.
 

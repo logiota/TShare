@@ -88,9 +88,11 @@ func headingName(h string) string {
 // splitHelpRow separates "  -p, --password <pw>     require a password" into
 // spec and explanation. Most rows reach the explanation column with two or
 // more spaces; a long spec can arrive with just one ("--abuse-contact <s> show"),
-// so the column itself wins when it lines up.
+// so the column itself wins when it lines up — unless what stands there is
+// the value's hint of a flag so long that its explanation starts on the next
+// line ("--ollama-max-tokens <n>").
 func splitHelpRow(line string) (spec, desc string) {
-	if len(line) > helpDescCol && line[helpDescCol-1] == ' ' && line[helpDescCol] != ' ' {
+	if len(line) > helpDescCol && line[helpDescCol-1] == ' ' && !strings.ContainsRune(` <["`, rune(line[helpDescCol])) {
 		return line[:helpDescCol], strings.TrimSpace(line[helpDescCol:])
 	}
 	body := strings.TrimLeft(line, " ")
@@ -133,7 +135,8 @@ type option struct {
 	names   []string // every alias, short first
 	primary string   // the name used in the composed command
 	section string
-	desc    string
+	desc    string // everything --help says about it
+	short   string // the first clause of that: what it does, without the particulars
 	hint    string
 	isBool  bool
 	secret  bool
@@ -143,6 +146,19 @@ type option struct {
 
 	on    bool
 	value string
+}
+
+// gist is the first clause of a --help row: what the option does, without the
+// particulars. The rows are written so that it stands on its own, and a test
+// keeps it short enough to sit beside the flag on one line.
+func gist(desc string) string {
+	cut := len(desc)
+	for _, sep := range []string{". ", ": ", "; ", " — ", " ("} {
+		if i := strings.Index(desc, sep); i >= 0 && i < cut {
+			cut = i
+		}
+	}
+	return strings.TrimRight(strings.TrimSpace(desc[:cut]), ".:;,")
 }
 
 func (o *option) flag() string {
@@ -271,6 +287,7 @@ func catalogOptions() []*option {
 		if o.desc == "" {
 			o.desc = "(not described in --help)"
 		}
+		o.short = gist(o.desc)
 		for _, n := range o.names {
 			if strings.Contains(n, "pass") || strings.Contains(n, "jwt-key") {
 				o.secret = true

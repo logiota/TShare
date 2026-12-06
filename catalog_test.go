@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestParseHelpRows(t *testing.T) {
@@ -17,6 +18,8 @@ func TestParseHelpRows(t *testing.T) {
                           (or set env TSHARE_PASSWORD)
       --abuse-contact <s> show a takedown line
       --mirotalk-dir/-port   where it lives / its port
+      --ollama-max-tokens <n>
+                          stop after about n tokens
 
 DOWNLOADS & STREAMS (URLs, yt-dlp, stdin)
   -Y, --yt-dlp            force yt-dlp
@@ -39,6 +42,9 @@ DOWNLOADS & STREAMS (URLs, yt-dlp, stdin)
 	}
 	if got["mirotalk-port"].desc != "where it lives / its port" {
 		t.Error("--x-dir/-port should document both --x-dir and --x-port")
+	}
+	if mt := got["ollama-max-tokens"]; mt.hint != "<n>" || mt.desc != "stop after about n tokens" {
+		t.Errorf("a flag so long its hint reaches the explanation column: hint=%q desc=%q", mt.hint, mt.desc)
 	}
 	if got["yt-dlp"].section != "DOWNLOADS & STREAMS" {
 		t.Errorf("a heading with a lowercase parenthetical: section=%q", got["yt-dlp"].section)
@@ -77,6 +83,37 @@ func TestCatalogCoversEveryOption(t *testing.T) {
 	}
 	if o := owner["site"]; o == nil || o != owner["web"] {
 		t.Error("--site/--web should be one row")
+	}
+}
+
+// What an option list shows beside a flag is the first clause of its --help
+// row. Every row is written so that clause says what the flag does and fits
+// on the line: at 80 columns, 42 are left beside the key and the flag.
+func TestEveryOptionHasAShortDescription(t *testing.T) {
+	for in, want := range map[string]string{
+		"require a password (HTTP Basic; curl -u :<pw>), or set env X": "require a password",
+		"expire after a time: 30m, 2h, 1d, 1w, never":                  "expire after a time",
+		"serve a folder as a live website. Like a static host: …":      "serve a folder as a live website",
+		"also answer directly on the LAN — ON by default":              "also answer directly on the LAN",
+		"watch a shared folder; announce new files":                    "watch a shared folder",
+		"re-encode video to a clean, streamable MP4":                   "re-encode video to a clean, streamable MP4",
+		"": "",
+	} {
+		if got := gist(in); got != want {
+			t.Errorf("gist(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, o := range catalogOptions() {
+		n := utf8.RuneCountInString(o.short)
+		switch {
+		case n < 8 || !strings.HasPrefix(o.desc, o.short):
+			t.Errorf("%s: %q doesn't say what it does — start its --help row with that", o.label(), o.short)
+		case n > 42:
+			t.Errorf("%s: %q is %d characters, and 42 fit beside a flag — put the particulars after a \". \", \": \" or \" (\" in its --help row",
+				o.label(), o.short, n)
+		case strings.HasSuffix(o.short, "e.g") || strings.HasSuffix(o.short, "i.e"):
+			t.Errorf("%s: %q stops mid-sentence", o.label(), o.short)
+		}
 	}
 }
 
