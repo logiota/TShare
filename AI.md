@@ -114,7 +114,7 @@ Everything the MCP server does is a plain tshare command, and each one has machi
 | One share's live stats | `tshare info <id>` | JSON |
 | Change a running share | `tshare set <id> -p <pw> -e <dur> -n <N>` | a confirmation line |
 | Stop a share | `tshare rm <id>` | a confirmation line |
-| Every option, a line each | `tshare -w \| cat` | key, flag and what it does, as text |
+| Every platform, type of share and option, a line each | `tshare -w \| cat` | the three steps as text: key, name, flag and what it does |
 
 Errors go to stderr prefixed `tshare:`, with a non-zero exit (1 for a failed share, 2 for bad flags). Always pass `-b`: without it a share runs in the foreground until the process is killed.
 

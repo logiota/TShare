@@ -326,6 +326,8 @@ type builder struct {
 	target   string
 	host     bool // website mode: compose `tshare host <dir>` (auto static/app)
 	stack    string
+	app      string // an app's command: compose `tshare run -- <cmd…>`
+	chosen   string // the type of share that was asked for, until a flag or a target says it
 }
 
 // newBuilder prefills from a command line, so `tshare -w -p pw ./blog`
@@ -381,6 +383,11 @@ func (b *builder) load(args []string, exact bool) error {
 	if host {
 		clean = clean[1:]
 	}
+	run := len(clean) > 0 && clean[0] == "run"
+	var cmd []string
+	if run { // tshare run [flags] -- <cmd…>: the flags are tshare's, the rest is the app's
+		clean, cmd = splitRunArgs(clean[1:])
+	}
 	clean = optionalLimits(clean) // a typed or pasted --k-trust may leave its limit off
 	fs := flag.NewFlagSet("webwiz-prefill", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -419,6 +426,17 @@ func (b *builder) load(args []string, exact bool) error {
 			}
 		}
 	})
+	if run {
+		if len(cmd) == 0 { // no "--": the command is what the flags left over
+			cmd = rest
+		}
+		if len(cmd) == 0 && exact {
+			return errors.New("run needs a command: tshare run -- npm start")
+		}
+		b.setTarget("")
+		b.app = joinWords(cmd)
+		return nil
+	}
 	if len(rest) > 1 && exact {
 		return fmt.Errorf("one target at a time here (got %s)", strings.Join(rest, ", "))
 	}
@@ -427,8 +445,10 @@ func (b *builder) load(args []string, exact bool) error {
 		target = rest[0]
 	}
 	b.setTarget(target)
-	if exact || host {
+	if k := b.kind(); exact || host {
 		b.host = host && b.isDirTarget()
+	} else if k.id != "site" {
+		b.host = false // -u <folder>, -g <folder>: the flag says what it is, not what's in the folder
 	}
 	return nil
 }
@@ -491,9 +511,20 @@ func shellWords(line string) ([]string, error) {
 	return words, nil
 }
 
+// joinWords is the reverse of shellWords: one line that splits back into them.
+func joinWords(words []string) string {
+	out := make([]string, len(words))
+	for i, w := range words {
+		if out[i] = w; w == "" || strings.ContainsAny(w, " \t'\"$`\\!*?[]{}()<>|&;#~") {
+			out[i] = shQuote(w)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
 // setTarget re-detects what the target is; a folder defaults to website mode.
 func (b *builder) setTarget(t string) {
-	b.target, b.stack, b.host = t, "", false
+	b.target, b.stack, b.host, b.app = t, "", false, ""
 	if t == "" {
 		return
 	}
@@ -524,6 +555,13 @@ func (b *builder) argv() []string {
 		case !o.isBool && o.on:
 			flags = append(flags, o.flag(), o.value)
 		}
+	}
+	if b.app != "" {
+		words, err := shellWords(b.app)
+		if err != nil {
+			words = strings.Fields(b.app)
+		}
+		return append(append(append([]string{"run"}, flags...), "--"), words...)
 	}
 	if b.host && b.isDirTarget() {
 		return append([]string{"host", b.target}, flags...)
@@ -592,6 +630,9 @@ var noTargetFlags = []string{"upload", "blackhole", "hub", "room", "call", "kuma
 
 // needsNoTarget: the options ticked so far make a share that needs no path.
 func (b *builder) needsNoTarget() bool {
+	if b.app != "" { // an app: its command is what it shares
+		return true
+	}
 	for _, name := range noTargetFlags {
 		if o := b.find(name); o != nil && o.on {
 			return true
@@ -622,12 +663,14 @@ func argsNeedNoTarget(args []string) bool {
 func (b *builder) commandLine(mask bool) string {
 	argv := b.argv()
 	parts := []string{"tshare"}
+	app := false // after "--" the words are an app's own: its -p is not a password of ours
 	for i, a := range argv {
-		if mask && i > 0 && b.isSecretFlag(argv[i-1]) {
+		if mask && !app && i > 0 && b.isSecretFlag(argv[i-1]) {
 			a = "••••••"
 		} else if a == "" || strings.ContainsAny(a, " \t'\"$`\\!*?[]{}()<>|&;#~") {
 			a = shQuote(a)
 		}
+		app = app || argv[i] == "--"
 		parts = append(parts, a)
 	}
 	return strings.Join(parts, " ")
@@ -652,6 +695,138 @@ func (b *builder) selected() int {
 		}
 	}
 	return n
+}
+
+// ---------------------------------------------------------------------------
+// the type of share: what stands behind the link
+
+// shareType is one type of share. Most are a flag; the rest are told apart by
+// what the share is of: a path, a URL, a command.
+type shareType struct {
+	id, name, icon string
+	about          string // what it is, where its flag's --help row doesn't say it
+	flag           string // the option that makes a share this type
+	want           string // what it is of: "path", "dir", "url", "cmd", "name" — "" for nothing
+	ask            string // the words that ask for that
+	need           bool   // it can't start without one
+	spell          string // how the command line says it, where it isn't just the flag
+}
+
+// shareTypes, in the order `tshare -w` lists them: the first ten have a digit
+// there, the rest are picked by their flag.
+var shareTypes = []shareType{
+	{id: "files", name: "files", icon: "📄", about: "a file or a folder, to browse and download",
+		want: "path", ask: "a file or folder", need: true, spell: "<path>"},
+	{id: "site", name: "website", icon: "🌐", about: "a folder as a live site, or the app in it",
+		flag: "site", want: "dir", ask: "its folder", need: true, spell: "--site, host"},
+	{id: "server", name: "server", icon: "🔌", about: "one that is already running, by its URL",
+		flag: "server", want: "url", ask: "its URL, like http://localhost:8000", need: true, spell: "-s <url>"},
+	{id: "app", name: "app", icon: "🚀", about: "a command that starts a server",
+		want: "cmd", ask: "the command, like npm start", need: true, spell: "run -- <cmd>"},
+	{id: "download", name: "download", icon: "🎬", about: "a video or file URL, fetched first",
+		want: "url", ask: "a URL", need: true, spell: "<url>"},
+	{id: "inbox", name: "inbox", icon: "📥", flag: "upload", want: "dir", ask: "a folder for what arrives (none: ./tshare-inbox)"},
+	{id: "hub", name: "hub", icon: "🔁", flag: "hub", want: "dir", ask: "its folder (none: ./tshare-hub)"},
+	{id: "room", name: "room", icon: "🎥", flag: "room", want: "name", ask: "a name for the room (none: a random one)"},
+	{id: "call", name: "call", icon: "📞", flag: "call"},
+	{id: "ollama", name: "ollama", icon: "🤖", flag: "ollama"},
+	{id: "blackhole", name: "blackhole", icon: "🚫", flag: "blackhole"},
+	{id: "game", name: "game", icon: "🎮", flag: "gamelink", want: "path", ask: "the game's folder or page", need: true},
+	{id: "kuma", name: "kuma", icon: "📈", flag: "kuma"},
+	{id: "dashboard", name: "dashboard", icon: "📱", flag: "dashboard"},
+}
+
+func typeNamed(id string) *shareType {
+	for i := range shareTypes {
+		if shareTypes[i].id == id {
+			return &shareTypes[i]
+		}
+	}
+	return &shareTypes[0]
+}
+
+// typeOfFlag is the type of share an option makes, if it makes one.
+func typeOfFlag(o *option) *shareType {
+	for i := range shareTypes {
+		if f := shareTypes[i].flag; f != "" && hasName(o.names, f) {
+			return &shareTypes[i]
+		}
+	}
+	return nil
+}
+
+// kind is the type of share the builder holds: what its command says, and
+// until it says anything, what was picked.
+func (b *builder) kind() *shareType {
+	if b.app != "" {
+		return typeNamed("app")
+	}
+	site := typeNamed("site")
+	for i := range shareTypes { // a flag that names a type outranks what the folder looks like
+		if o := b.find(shareTypes[i].flag); &shareTypes[i] != site && shareTypes[i].flag != "" && o != nil && o.on {
+			return &shareTypes[i]
+		}
+	}
+	switch o := b.find(site.flag); {
+	case b.host, o != nil && o.on:
+		return site
+	case looksLikeURL(b.target) && isLocalServerURL(b.target): // tshare http://localhost:8000 is -s
+		return typeNamed("server")
+	case looksLikeURL(b.target):
+		return typeNamed("download")
+	case b.target == "":
+		return typeNamed(b.chosen) // files, when nothing was
+	}
+	return typeNamed("files")
+}
+
+// subject is what the share is of: its target, or an app's command.
+func (b *builder) subject() string {
+	if b.app != "" {
+		return b.app
+	}
+	return b.target
+}
+
+// sameSubject are the types one target can pass between: a folder shared as
+// files is the folder served as a site.
+var sameSubject = map[string]bool{"files": true, "site": true, "game": true}
+
+// setKind makes the share one type: the flags that say another are cleared,
+// and a target that can't be this type's is forgotten.
+func (b *builder) setKind(id string) {
+	k, was, subject := typeNamed(id), b.kind(), b.target
+	for i := range shareTypes {
+		if o := b.find(shareTypes[i].flag); shareTypes[i].flag != "" && o != nil {
+			o.on, o.value = false, ""
+		}
+	}
+	if !sameSubject[k.id] || !sameSubject[was.id] || k.want == "dir" && !b.isDirTarget() {
+		subject = ""
+	}
+	b.target, b.stack, b.host, b.app, b.chosen = "", "", false, "", k.id
+	if o := b.find(k.flag); k.flag != "" && o != nil {
+		o.on = true
+	}
+	b.aim(subject)
+}
+
+// aim sets what the share is of, as its type takes it: an app's command, a
+// website's folder (hosted as the app it is, when it is one), or the target.
+func (b *builder) aim(t string) {
+	k, site := b.kind(), b.find("site")
+	if k.want == "cmd" {
+		b.target, b.stack, b.host, b.app = "", "", false, t
+		return
+	}
+	asSite := k.id == "site" && (b.chosen == "site" || site != nil && site.on)
+	b.setTarget(t) // a folder that is a site or an app says so: b.host
+	switch {
+	case asSite && site != nil:
+		site.on = !b.host
+	case b.chosen != "" || k.flag != "":
+		b.host = false // it was said to be something else
+	}
 }
 
 // ---------------------------------------------------------------------------

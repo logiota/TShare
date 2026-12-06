@@ -225,3 +225,72 @@ func TestOptionalTrustLimits(t *testing.T) {
 		t.Errorf("--k-trust <path>: the path is the target, not the limit: %+v", o)
 	}
 }
+
+// A command says what type of share it is: by a flag, by `run` or `host`, or
+// by what its target is. Every front end reads that off the one builder.
+func TestBuilderTypesOfShare(t *testing.T) {
+	site := t.TempDir()
+	os.WriteFile(filepath.Join(site, "index.html"), []byte("<h1>x</h1>"), 0o644)
+	plain := t.TempDir()
+	for args, want := range map[string]string{
+		"": "files", "report.pdf": "files", plain: "files",
+		site: "site", "host " + site: "site", "--site " + plain: "site",
+		"-s http://example.com:8080": "server", "http://localhost:3000": "server",
+		"https://youtu.be/abc": "download", "run -- npm start": "app", "run npm start": "app",
+		"-u": "inbox", "--hub": "hub", "--room": "room", "--call": "call", "--ollama": "ollama",
+		"-i": "blackhole", "-g " + site: "game", "--kuma": "kuma", "--dashboard": "dashboard",
+	} {
+		if got := newBuilder(strings.Fields(args)).kind().id; got != want {
+			t.Errorf("tshare %s is a %s, want a %s", args, got, want)
+		}
+	}
+	for _, typ := range shareTypes {
+		if typ.flag != "" && newBuilder(nil).find(typ.flag) == nil {
+			t.Errorf("the %s type is made by --%s, which isn't an option", typ.id, typ.flag)
+		}
+	}
+
+	// an app: `tshare run [flags] -- <cmd…>`, read and written back the same
+	b, err := parseBuilder(strings.Fields("run --tailnet -p pw -- node app.js -x 1"))
+	if err != nil || b.app != "node app.js -x 1" || !b.needsNoTarget() {
+		t.Fatalf("run: %v, app %q", err, b.app)
+	}
+	if got := strings.Join(b.argv(), " "); got != "run --password pw --tailnet -- node app.js -x 1" {
+		t.Errorf("argv = %q", got)
+	}
+	// only tshare's own password is masked: after --, a -p is the app's
+	b = newBuilder([]string{"run", "-p", "ours", "--", "srv", "-p", "theirs"})
+	if line := b.commandLine(true); strings.Contains(line, "ours") || !strings.Contains(line, "-- srv -p theirs") {
+		t.Errorf("the preview should mask tshare's password and leave the app's words alone: %q", line)
+	}
+	if _, err := parseBuilder([]string{"run"}); err == nil {
+		t.Error("run with no command should be an error when it's typed")
+	}
+
+	// picking a type clears the flags that say another; a folder goes along
+	// from files to a website, and nowhere else
+	b = newBuilder([]string{"--call", "-p", "x"})
+	b.setKind("inbox")
+	if got := strings.Join(b.argv(), " "); got != "--password x --upload" {
+		t.Errorf("inbox after call: %q", got)
+	}
+	b = newBuilder(nil)
+	b.setKind("files")
+	b.aim(site)
+	if b.host || strings.Join(b.argv(), " ") != site {
+		t.Errorf("files, asked for by name, stay files even of a website's folder: %v", b.argv())
+	}
+	if b.setKind("site"); !b.host || strings.Join(b.argv(), " ") != "host "+site {
+		t.Errorf("the same folder as a website: %v", b.argv())
+	}
+	if b.aim(plain); b.host || strings.Join(b.argv(), " ") != "--site "+plain {
+		t.Errorf("a folder that is no app is served with --site: %v", b.argv())
+	}
+	if b.setKind("room"); b.target != "" || strings.Join(b.argv(), " ") != "--room" {
+		t.Errorf("a room isn't of a folder: %v", b.argv())
+	}
+	b.setKind("app")
+	if b.aim("npm start"); b.kind().id != "app" || strings.Join(b.argv(), " ") != "run -- npm start" {
+		t.Errorf("an app is of its command: %v", b.argv())
+	}
+}

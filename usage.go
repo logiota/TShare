@@ -23,8 +23,9 @@ USAGE
   tshare --hub [dir]                  homescreen-style 2-way remote: upload + grab URLs + browse
   tshare run [--port N] -- <cmd…>     launch any server (auto-detect its port) & expose it
   tshare tui [path]                   terminal UI: every share (click an emoji to copy its
-                                      link), every option to tick, the command built live
-  tshare -w [path]                    the same, opened at the full option list
+                                      link), and a new one started right there
+  tshare -w [path]                    any share in three steps, a screen each: the platform,
+                                      the type of share, its options — space is next
   tshare gui                          point-and-click in your browser: pick, tick, share, manage
   tshare mcp [--allow dir]            MCP server so AI agents can share and manage (see AI.md)
   tshare host [dir]                   auto-detect the stack in a folder & host it
@@ -317,8 +318,9 @@ OUTPUT & LIFECYCLE
       --template <name>   apply a saved template (== a profile; see: tshare template)
       --no-config         ignore the config file
       --inline            display in the browser, not as a download
-  -w, --webwiz            open tshare tui at the full option list: tick, see the
-                          command, then share it
+  -w, --webwiz            build the share in three steps: the platform, the type
+                          of share, its options (space is next), with the
+                          command shown as it grows — then share it
       --no-repl           don't read typed option changes (at a foreground share)
       --filename <name>   public file name (stdin shares & single-file renames)
   -q, --qr                show the link as a QR code — ON by default when
