@@ -135,6 +135,8 @@ type stateRec struct {
 	Trust     string    `json:"trust,omitempty"`      // --k-trust: the link that enrolls a passkey, while it's good
 	Mesh      string    `json:"mesh,omitempty"`       // --r-trust: this machine's Reticulum address (lxma://…), while it's on offer
 	MeshCode  string    `json:"mesh_code,omitempty"`  // and the code whoever sends back is trusted by
+	Demand    string    `json:"on_demand,omitempty"`  // -d: its server is asleep, waking or awake
+	StartMS   int64     `json:"start_ms,omitempty"`   // -d: how long that server takes to start (the loading bar's length)
 }
 
 // procRec is how a managed server is recorded in the share state so another

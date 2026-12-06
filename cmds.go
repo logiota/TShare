@@ -55,6 +55,8 @@ func cmdLs(args []string) {
 		state := "live"
 		if !recAlive(r) {
 			state = "dead"
+		} else if r.Demand != "" { // -d: asleep, waking or awake
+			state = r.Demand
 		}
 		exp := "never"
 		if !r.Expires.IsZero() {

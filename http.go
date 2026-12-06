@@ -298,6 +298,9 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if s.mode == "room" && rel == "" {
+		s.knock(rec, r) // -d: whoever opened the secret link may wake the room, and it starts waking now
+	}
 	if s.mode == "room" && rel == "" && r.Method == http.MethodPost {
 		s.handleRoomToken(rec, r)
 		return

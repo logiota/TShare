@@ -37,16 +37,16 @@ A switch flips. A flag with a value asks for it on the line above the keys; pres
 
 Press `-` and type letters of the flag's name. Letters match the start of the name's words, so `--copyparty-bin` is `-cb` and `--ollama-max-tokens` is `-ot`. The flag is taken **the moment the letters fit only one**, with no ⏎; ⏎ takes the one at the top of the list (an exact name first, then the shortest). A one-letter flag typed here means what it does on the command line: `-i` is `--blackhole`, not `--inline`. The list narrows as you type and shows each flag's explanation, so nothing needs memorising.
 
-Measured against the 98 options on the screen:
+Measured against the 101 options on the screen:
 
 | Keys, including the `-` | Options |
 |---|---|
-| 1 (the one-letter flags) | 14 |
+| 1 (the one-letter flags) | 15 |
 | 2–3 | 59 |
-| 4 | 20 |
-| 5 or more | 5 |
+| 4 | 21 |
+| 5 or more | 6 |
 
-That's an average of 3.0 keys and 93 of 98 options in four keys or fewer. The slow ones are flags whose whole name begins another flag's (`--root`/`--room`, `--copyparty`, `--no-copyparty`). Six of the four-key ones end in ⏎ (`-la⏎` for `--lan`, `-ol⏎` for `--ollama`): the letters put them at the top of the list. Each row on screen shows its keys, `?` lists them all, and `tshare -w | cat` prints them beside each option.
+That's an average of 3.0 keys and 95 of 101 options in four keys or fewer. The slow ones are flags whose whole name begins another flag's (`--root`/`--room`, `--copyparty`, `--no-copyparty`). Six of the four-key ones end in ⏎ (`-la⏎` for `--lan`, `-ol⏎` for `--ollama`): the letters put them at the top of the list. Each row on screen shows its keys, `?` lists them all, and `tshare -w | cat` prints them beside each option.
 
 A new flag can make older ones slower, and the test pins these numbers so that's a decision. The first Reticulum flags were one: `--notify-rns` shared `-nr` with `--no-repl` and `--rns-to` shared `-rn` with `--room-name`, and each pushed an older flag from three keys to four. They are now `--r-notify` and `--r-send`, with keys of their own (below), and `--no-repl` is back to `-nr`.
 

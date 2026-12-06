@@ -112,6 +112,21 @@ func fakeTool(role string, args []string) int {
 		http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "hello from webapp %s", r.URL.Path)
 		}))
+	case "copyparty": // a folder backend: tshare gives it -p <port> and the folder
+		port := ""
+		for i, a := range args {
+			if a == "-p" && i+1 < len(args) {
+				port = args[i+1]
+			}
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "copyparty lists %s", r.URL.Path)
+		}))
 	default:
 		return 127
 	}

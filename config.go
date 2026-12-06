@@ -104,6 +104,12 @@ type config struct {
 	RunName string   // display / tmux window name
 	Tmux    bool     // --tmux: launch managed servers as windows of one 'tshare' tmux session
 
+	// on demand (ondemand.go): a server tshare starts sleeps until the link is
+	// opened, and is stopped again when nobody is left.
+	OnDemand string // -d [idle]: on, and stopped after this long with nobody there (10m)
+	DStart   string // --d-start <cmd>: with -s, the command that starts that server
+	DStop    string // --d-stop <cmd>: and the one that stops it
+
 	// --kuma: reuse/start a persistent Uptime Kuma monitor and expose it at the
 	// funnel root (Uptime Kuma can't run under a subpath). Native, auto start/stop.
 	Kuma     bool
@@ -290,6 +296,10 @@ func registerFlags(fs *flag.FlagSet, c *config) {
 	fs.BoolVar(&c.Hub, "hub", c.Hub, "")
 	fs.BoolVar(&c.Tmux, "tmux", c.Tmux, "")
 	fs.BoolVar(&c.Kuma, "kuma", c.Kuma, "")
+	fs.StringVar(&c.OnDemand, "d", c.OnDemand, "")
+	fs.StringVar(&c.OnDemand, "on-demand", c.OnDemand, "")
+	fs.StringVar(&c.DStart, "d-start", c.DStart, "")
+	fs.StringVar(&c.DStop, "d-stop", c.DStop, "")
 	fs.BoolVar(&c.Ollama, "ollama", c.Ollama, "")
 	fs.StringVar(&c.OllamaURL, "ollama-url", c.OllamaURL, "")
 	fs.StringVar(&c.OllamaModels, "ollama-models", c.OllamaModels, "")

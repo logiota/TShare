@@ -15,7 +15,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -89,7 +88,7 @@ type share struct {
 	ytPend        *ytPending   // yt-dlp download still running: hold visitors until ready
 	afterAnnounce func()       // run once after the link/QR is printed (e.g. start the yt-dlp download)
 
-	cpProxy *httputil.ReverseProxy // reverse proxy to copyparty on loopback (its proc is in procs)
+	cpProxy http.Handler // reverse proxy to copyparty on loopback (its proc is in procs), or its nap
 
 	// gate (passkeys.go) answers a request itself — a sign-in page, its own
 	// endpoints — and reports true, or lets a trusted visitor through.
@@ -110,7 +109,8 @@ type share struct {
 	kumaURL        string // the root dashboard URL
 	mtRootMounted  bool   // we mounted the funnel/serve ROOT path → unmount on exit
 
-	procs []*serverProc // managed local servers we launched (run/host/room) — stopped on exit
+	procs []*serverProc // managed local servers we launched (run/host/room) — stopped on exit; under stateMu once serving
+	naps  []*nap        // -d: the ones that sleep until the link is opened (ondemand.go); under stateMu
 
 	senderKey string  // --p2p: secret that authenticates the local sender tab
 	hub       *rtcHub // --p2p / --call: in-memory WebRTC signaling relay
@@ -246,10 +246,14 @@ func runShare(c *config) error {
 	cleanupArmed := false
 	defer func() {
 		if !cleanupArmed {
-			stopAll(s.procs)
+			s.closeNaps()
+			stopAll(s.owned())
 		}
 	}()
 	if err := s.resolveTarget(); err != nil {
+		return err
+	}
+	if err := s.demandFits(); err != nil {
 		return err
 	}
 	if err := s.applyModifiers(); err != nil {
@@ -442,13 +446,23 @@ func (c *config) nothingToShare() bool {
 // frontPort is the port to mount for an app tshare started: the app's own,
 // or — when the share is locked — the gate in front of it.
 func (s *share) frontPort(port int) (int, error) {
-	if !s.cfg.locked() {
-		return port, nil
+	port, err := s.doorPort(port, false)
+	if err != nil || !s.cfg.locked() {
+		return port, err
 	}
 	if frontGate == nil {
 		return 0, errors.New("this build has no passkey module (built with -tags nokeys)")
 	}
 	return frontGate(s, port)
+}
+
+// doorPort is the port visitors of an app reach: its own, or — when it is on
+// demand (-d) — the front door it sleeps behind.
+func (s *share) doorPort(port int, lan bool) (int, error) {
+	if z := s.napOn(port); z != nil {
+		return z.door(lan)
+	}
+	return port, nil
 }
 
 func (s *share) resolveTarget() error {
@@ -1084,7 +1098,8 @@ func (s *share) cleanup(stopReason string) {
 	if s.mtRootMounted {
 		tsUnmount(c, "") // root path we mounted for local MiroTalk / Kuma
 	}
-	stopAll(s.procs) // every managed server: run/host/room/kuma/copyparty
+	s.closeNaps()      // -d: nothing wakes from here on
+	stopAll(s.owned()) // every managed server: run/host/room/kuma/copyparty
 }
 
 // startBackends starts the servers this share fronts and wires them in.
@@ -1098,7 +1113,11 @@ func (s *share) startBackends() error {
 			return err
 		}
 		if c.Local {
-			origin := fmt.Sprintf("http://%s:%d", lanIP(), c.MirotalkPort)
+			door, err := s.doorPort(c.MirotalkPort, true)
+			if err != nil {
+				return err
+			}
+			origin := fmt.Sprintf("http://%s:%d", lanIP(), door)
 			s.roomOrigin = origin
 			var errRoom error
 			s.roomURL, errRoom = s.sealedRoomURL(origin, s.roomName)
@@ -1132,6 +1151,9 @@ func (s *share) startBackends() error {
 			}
 		}
 		s.roots[0].Abs = s.roomURL
+		if z := s.napOn(c.MirotalkPort); z != nil {
+			z.open(s.roomURL) // the join link is what people pass on: it wakes the room too
+		}
 		s.updateState() // re-record: join URL + child pid + root mount now exist
 	}
 
@@ -1176,7 +1198,7 @@ func (s *share) startBackends() error {
 			if !c.Quiet {
 				log.Printf("  copyparty failed to start — using native folder server:\n  %v", err)
 			}
-		} else if !c.Quiet {
+		} else if !c.Quiet && p != nil {
 			log.Printf("  ▷ folders served by copyparty (pid %d) behind tshare", p.pid())
 		}
 	} else if (s.mode == "dir" || s.mode == "inbox") && !c.NoCopyparty && s.encKey == nil && !c.Quiet {
@@ -1185,6 +1207,7 @@ func (s *share) startBackends() error {
 		log.Printf("  ℹ using built-in folder server (copyparty not found).")
 		log.Printf("     for resumable uploads/thumbnails: pip install copyparty   (check: tshare doctor)")
 	}
+	s.demandNotes()
 	return nil
 }
 
@@ -1281,7 +1304,8 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 	// Stop the upstream first so the drain ends at once; cleanup's stopAll is
 	// then a no-op.
 	if s.srvProxy != nil {
-		stopAll(s.procs)
+		s.closeNaps()
+		stopAll(s.owned())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -1480,6 +1504,9 @@ func (s *share) announce(port int) {
 			for _, r := range s.trustRows() {
 				fmt.Printf("  %-10s %s\n", r[0], r[1])
 			}
+		}
+		if row := s.demandRow(); row != "" {
+			fmt.Printf("  on demand  %s\n", row)
 		}
 		if s.mode != "trust" {
 			fmt.Printf("  curl       %s\n", s.curlHint())

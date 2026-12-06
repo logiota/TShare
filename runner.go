@@ -60,14 +60,15 @@ const tmuxSession = "tshare"
 
 // srvSpec describes a server to launch.
 type srvSpec struct {
-	name string        // label: log file, tmux window, messages
-	dir  string        // working dir ("" = inherit)
-	env  []string      // extra environment (KEY=VAL)
-	argv []string      // command + args
-	port int           // >0: bind/health-check this port (also passed as $PORT); 0: auto-detect
-	wait time.Duration // readiness deadline (0 = 60s)
-	tmux bool          // user-facing server: may run in the shared tmux session (--tmux)
-	tee  bool          // also echo its output to our stderr (unless --quiet)
+	name string            // label: log file, tmux window, messages
+	dir  string            // working dir ("" = inherit)
+	env  []string          // extra environment (KEY=VAL)
+	argv []string          // command + args
+	port int               // >0: bind/health-check this port (also passed as $PORT); 0: auto-detect
+	wait time.Duration     // readiness deadline (0 = 60s)
+	tmux bool              // user-facing server: may run in the shared tmux session (--tmux)
+	tee  bool              // also echo its output to our stderr (unless --quiet)
+	born func(*serverProc) // called with the server as soon as it exists, before it is ready (-d)
 }
 
 // serverProc is a launched server tshare owns and must stop on share exit.
@@ -135,6 +136,9 @@ func (s *share) launchServer(sp srvSpec) (*serverProc, error) {
 		go func() { p.err = cmd.Wait(); lf.Close(); close(p.done) }()
 	}
 
+	if sp.born != nil {
+		sp.born(p)
+	}
 	if err := s.awaitReady(p, sp.wait); err != nil {
 		p.stop()
 		return nil, err
@@ -472,6 +476,20 @@ func setupServer(c *config, s *share) error {
 	s.srvURL = c.Paths[0]
 	s.roots = []rootEnt{{Name: u.Host, Abs: c.Paths[0]}} // placeholder for shared code
 	s.srvProxy = newProxy(u, c, "upstream", false)
+	if c.DStart != "" || c.DStop != "" { // -d: a server these commands start and stop
+		if c.DStart == "" || c.DStop == "" {
+			return errors.New("on demand needs both: --d-start '<cmd>' to start that server and --d-stop '<cmd>' to stop it")
+		}
+		if c.Background && !c.daemonChild { // -b: the detached child does this
+			return nil
+		}
+		z, err := s.onDemand(serviceNap(c, u))
+		if err != nil {
+			return err
+		}
+		s.srvProxy = z
+		return nil
+	}
 	// best-effort: warn (don't fail) if nothing is listening yet
 	d := net.Dialer{Timeout: 800 * time.Millisecond}
 	if conn, derr := d.Dial("tcp", hostPort(u)); derr == nil {
@@ -513,6 +531,9 @@ func setupRun(c *config, s *share) error {
 		s.roots = []rootEnt{{Name: name, Abs: strings.Join(c.RunCmd, " ")}}
 		return nil
 	}
+	if c.onDemand() {
+		return setupRunOnDemand(c, s, name, dir, wantPort)
+	}
 	if !c.Quiet {
 		how := "as a child process"
 		if s.haveTmux() {
@@ -533,6 +554,41 @@ func setupRun(c *config, s *share) error {
 	if !c.Quiet {
 		log.Printf("  ▷ %s listening on :%d — proxied over the funnel", name, p.port)
 	}
+	return nil
+}
+
+// setupRunOnDemand is `tshare run -d`: the command is started when the link is
+// opened and stopped when nobody is left. Its port is looked for again at
+// every start, so an app that picks its own may pick another.
+func setupRunOnDemand(c *config, s *share, name, dir string, wantPort int) error {
+	if _, err := exec.LookPath(c.RunCmd[0]); err != nil { // asleep or not, say so now
+		return fmt.Errorf("%s not found on PATH — install it (e.g. brew install %s)", c.RunCmd[0], brewSuggest(c.RunCmd[0]))
+	}
+	label := demandName(c.RunCmd, filepath.Base(dir), false)
+	if c.RunName != "" {
+		label = strings.TrimPrefix(c.RunName, "host-")
+	}
+	z, err := s.onDemand(napSpec{
+		name: label, key: "run " + dir + " " + strings.Join(c.RunCmd, " "), port: wantPort,
+		launch: func(born func(*serverProc)) (*serverProc, *url.URL, error) {
+			p, err := s.launchServer(srvSpec{name: name, dir: dir, argv: c.RunCmd, port: wantPort, tmux: true, born: born})
+			if err != nil {
+				return nil, nil, err
+			}
+			return p, &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", p.port)}, nil
+		},
+		proxy: func(u *url.URL) http.Handler { return newProxy(u, c, "upstream", false) },
+	})
+	if err != nil {
+		return err
+	}
+	s.mode = "server"
+	s.srvProxy = z
+	s.srvURL = strings.Join(c.RunCmd, " ") // what is behind the link: its port is only known while it is up
+	if wantPort > 0 {
+		s.srvURL = fmt.Sprintf("http://127.0.0.1:%d", wantPort)
+	}
+	s.roots = []rootEnt{{Name: name, Abs: s.srvURL}}
 	return nil
 }
 
