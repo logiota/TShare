@@ -182,6 +182,41 @@ func (o *trustOffer) remaining() string {
 	return strings.Join(parts, " · ")
 }
 
+// trustDefault is the limit of a trust offer that names none: once, within
+// ten minutes — long enough to hold a phone up to the screen.
+const trustDefault = "1x,10m"
+
+func init() { fixArgs = optionalLimits }
+
+// optionalLimits writes the default limit in where --k-trust or --r-trust
+// came without one, so `tshare --k-trust` works on its own. What follows the
+// flag is its limit only if it reads as one: `--k-trust ~/album` locks the
+// album, `--k-trust 5x ~/album` does it with a link good for five devices.
+// Nothing after a bare -- is touched: that is someone else's command line.
+func optionalLimits(args []string) []string {
+	out := make([]string, 0, len(args)+1)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return append(out, args[i:]...)
+		}
+		name := strings.TrimLeft(a, "-")
+		if a == name || name != "k-trust" && name != "r-trust" {
+			out = append(out, a)
+			continue
+		}
+		if i+1 < len(args) {
+			if _, err := parseTrustLimit(args[i+1]); err == nil {
+				out = append(out, a, args[i+1])
+				i++
+				continue
+			}
+		}
+		out = append(out, "--"+name+"="+trustDefault)
+	}
+	return out
+}
+
 // trustCard prints an offer the way every kind of trust prints it: what it
 // is, the thing to scan, and what it's good for.
 func trustCard(w io.Writer, kind string, rows [][2]string, scan string, qr bool) {

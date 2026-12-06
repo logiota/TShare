@@ -467,7 +467,7 @@ func rnsTrustCmd(c *rnsConfig, fs *flag.FlagSet, pos []string, name string, cont
 	}
 	limit := strings.Join(pos, ",")
 	if limit == "" {
-		limit = "1x,10m"
+		limit = trustDefault
 	}
 	return rnsOfferTrust(c, swapOpts{limit: limit, name: name, control: control, qr: qr})
 }

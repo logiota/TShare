@@ -53,6 +53,10 @@ var (
 	commands   = map[string]func(args []string){}
 	defaultRun = builtinShare // bare `tshare [flags] <path>`; the full engine replaces it
 
+	// fixArgs rewrites the command line before anything reads it: the flag
+	// package has no optional values, so a flag whose value may be left out
+	// (--k-trust) gets its default written in.
+	fixArgs func(args []string) []string
 	// defineFlags declares every tshare flag on fs. The flags module sets it;
 	// without one the core knows no flags, and refuses to pass any through.
 	defineFlags func(fs *flag.FlagSet)
@@ -81,6 +85,9 @@ func register(run func(args []string), names ...string) {
 
 func main() {
 	log.SetFlags(0)
+	if fixArgs != nil { // spell out what may be left off, once, for everything that reads the arguments
+		os.Args = append(os.Args[:1:1], fixArgs(os.Args[1:])...)
+	}
 	args := os.Args[1:]
 	if len(args) > 0 {
 		if run, ok := commands[args[0]]; ok {

@@ -70,7 +70,7 @@ func cmdLs(args []string) {
 		}
 		fmt.Printf("  %-8s %-6s %-6s %-5s %-9s %s\n", r.ID, r.Mode, state, dl, exp, r.URL)
 		fmt.Printf("  %-8s → %s\n", "", r.Target)
-		if r.Trust != "" { // --k-trust: the link to show in person, while it's good
+		if r.Trust != "" && r.Trust != r.URL { // --k-trust on a share: the link to show in person, while it's good
 			fmt.Printf("  %-8s 🔑 trust link: %s\n", "", r.Trust)
 		}
 		if r.Mesh != "" { // --r-trust: the address on offer, and the code to send it

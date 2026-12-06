@@ -364,6 +364,7 @@ func (b *builder) load(args []string, exact bool) error {
 	if host {
 		clean = clean[1:]
 	}
+	clean = optionalLimits(clean) // a typed or pasted --k-trust may leave its limit off
 	fs := flag.NewFlagSet("webwiz-prefill", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	registerFlags(fs, defaultConfig())
@@ -651,7 +652,7 @@ type shareLink struct {
 // and for a file its forced-download form.
 func shareLinks(r stateRec) []shareLink {
 	links := []shareLink{{shareIcon(r), "link", r.URL}}
-	if r.Trust != "" {
+	if r.Trust != "" && r.Trust != r.URL { // alone, the trust link is the share's link already
 		links = append(links, shareLink{"🔑", "trust link (it makes a device trusted)", r.Trust})
 	}
 	if r.Mesh != "" {

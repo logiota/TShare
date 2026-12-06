@@ -1258,7 +1258,7 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 		go s.watchDir()
 	}
 	// interactive: type options into the running share to change them live
-	if !c.daemonChild && !c.NoREPL && s.grow == nil && isatty(os.Stdin) && !c.Quiet {
+	if !c.daemonChild && !c.NoREPL && s.grow == nil && isatty(os.Stdin) && !c.Quiet && s.mode != "trust" {
 		go s.repl()
 	}
 
@@ -1272,7 +1272,7 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 	case err := <-errCh:
 		return "", err // the caller's deferred cleanup runs
 	}
-	if !c.Quiet {
+	if !c.Quiet && s.mode != "trust" { // a trust link has said why it closed
 		log.Printf("⏹  stopping (%s)…", reason)
 	}
 	// A server we launched (run/host) is what holds proxied streams open —
@@ -1286,7 +1286,7 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	srv.Shutdown(ctx)
-	if !c.Quiet {
+	if !c.Quiet && s.mode != "trust" {
 		log.Printf("  done · %d download(s) · %d upload(s) · up %s",
 			s.dl.Load(), s.upCount.Load(), time.Since(started).Round(time.Second))
 	}
@@ -1433,6 +1433,10 @@ func (s *share) announce(port int) {
 		default:
 			fmt.Println(link)
 		}
+	} else if s.mode == "trust" && s.trustRows != nil {
+		// --k-trust on its own shares nothing: its card is the trust link, as
+		// `tshare r trust` prints its own
+		trustCard(os.Stdout, "passkey", s.trustRows(), "", false)
 	} else {
 		scope := "public + tailnet (funnel)"
 		if c.Tailnet {
@@ -1498,6 +1502,9 @@ func (s *share) announce(port int) {
 			linkExtras(c, t) // and for a trust link, that: it's the one to show in person
 		default:
 			linkExtras(c, link)
+		}
+		if s.mode == "trust" && !c.JSON && !c.Quiet {
+			fmt.Printf("  Ctrl-C closes it · who is trusted: tshare k trusted\n\n")
 		}
 	}
 }
@@ -1647,6 +1654,11 @@ func (s *share) describe() string {
 }
 
 func (s *share) prettyURL() string {
+	if s.mode == "trust" { // --k-trust on its own: the trust link is all there is
+		if t := s.trust(); t != "" {
+			return t
+		}
+	}
 	if s.mode == "file" {
 		return s.baseURL + "/" + url.PathEscape(s.file().Name)
 	}
