@@ -145,7 +145,7 @@ func TestSharesThatNeedNoTarget(t *testing.T) {
 			t.Errorf("--%s ticked should need no target", name)
 		}
 	}
-	for _, args := range [][]string{{"-u"}, {"-i"}, {"--ollama"}, {"-p", "x", "--hub"}, {"--room=standup"}, {"--k-trust", "1x"}} {
+	for _, args := range [][]string{{"-u"}, {"-i"}, {"--ollama"}, {"-p", "x", "--hub"}, {"--room=standup"}, {"--k-trust", "1x"}, {"--k-trust"}} {
 		if !argsNeedNoTarget(args) {
 			t.Errorf("%v should need no target", args)
 		}
@@ -154,5 +154,37 @@ func TestSharesThatNeedNoTarget(t *testing.T) {
 		if argsNeedNoTarget(args) {
 			t.Errorf("%v still needs a target", args)
 		}
+	}
+}
+
+// --k-trust and --r-trust take a limit that may be left out. The flag package
+// has no optional values, so the default is written in before it parses.
+func TestOptionalTrustLimits(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"--k-trust", "--k-trust=1x,10m"},
+		{"-k-trust", "--k-trust=1x,10m"},
+		{"--r-trust", "--r-trust=1x,10m"},
+		{"--k-trust 5x", "--k-trust 5x"},
+		{"--k-trust 1d,5x album", "--k-trust 1d,5x album"},
+		{"--k-trust=5x album", "--k-trust=5x album"},
+		{"--k-trust album", "--k-trust=1x,10m album"},     // a path is no limit
+		{"--k-trust --no-qr", "--k-trust=1x,10m --no-qr"}, // nor is the next flag
+		{"-l --k-trust --k-name al", "-l --k-trust=1x,10m --k-name al"},
+		{"album --r-trust", "album --r-trust=1x,10m"},
+		{"run -- app --k-trust", "run -- app --k-trust"}, // after --, it is the app's own
+		{"k-trust --k-lock x", "k-trust --k-lock x"},     // a file called k-trust
+		{"", ""},
+	} {
+		if got := strings.Join(optionalLimits(strings.Fields(c.in)), " "); got != c.want {
+			t.Errorf("optionalLimits(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	// and the wizard reads a typed command the same way
+	b := newBuilder([]string{"--k-trust"})
+	if o := b.find("k-trust"); o == nil || !o.on || o.value != "1x,10m" || !b.needsNoTarget() {
+		t.Errorf("--k-trust alone should tick it with its default limit, and need no target: %+v", o)
+	}
+	if o := newBuilder([]string{"--k-trust", "/tmp"}).find("k-trust"); !o.on || o.value != "1x,10m" {
+		t.Errorf("--k-trust <path>: the path is the target, not the limit: %+v", o)
 	}
 }

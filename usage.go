@@ -40,8 +40,9 @@ USAGE
                                       (LoRa through rnsd, UDP on the LAN) — tshare r help
   tshare r trust                      swap mesh addresses in person, by QR code: whoever
                                       sends the code back is trusted from then on
-  tshare k trust [limit]              a link (and QR code) that makes a device trusted, by a
-                                      passkey — for --k-lock shares. tshare k help
+  tshare --k-trust [limit]            make a device trusted, and share nothing: a link (and
+                                      QR code) that makes a passkey on whatever opens it,
+                                      for --k-lock shares (also: tshare k trust)
   tshare kuma                         expose your Uptime Kuma monitor at the funnel root
   tshare kuma install                 one-time: install Uptime Kuma natively (git + npm)
   tshare --call                       the link IS a 1:1 video call (built-in WebRTC)
@@ -106,7 +107,8 @@ SECURITY FLAGS
 TRUST
   Who gets in. Three kinds, a letter each: s the secret link, r a Reticulum
   address, k a passkey. --r-trust and --k-trust make someone trusted in person,
-  by a QR code, and take the same limit: 1x, 10m, "1d,5x" (uses, a time, both).
+  by a QR code. Each works on its own, and takes the same limit: 1x, 10m,
+  "1d,5x" (uses, a time, both); left out, it is 1x,10m.
       --s-name <slug>     a name for the secret path instead of a random token
                           (weaker secrecy!)
       --s-len <n>         secret token length, default 16 (~95 bits)
@@ -115,19 +117,20 @@ TRUST
       --r-notify <who>    also send this share's alerts (files received,
                           downloads, wrong passwords) there. The first goes at
                           once, the rest a minute apart: a radio link is slow.
-      --r-trust <limit>   swap Reticulum addresses in person: yours as a QR code
+      --r-trust [limit]   swap Reticulum addresses in person: yours as a QR code
                           with a six-digit code; whoever sends the code back is
-                          trusted from then on, and gets this share's link.
-                          Alone it is: tshare r trust
+                          trusted from then on. On its own that is all it does
+                          (as tshare r trust); on a share, they get its link too.
       --k-lock            only devices with a trusted passkey get in: visitors
                           sign in with it, then use the share as usual. Goes in
                           front of anything — a file, a site, an app (Jellyfin
                           with -s, a MiroTalk --room). Needs the https link.
       --k-only <names>    lock it, to these trusted names only (alice,bob)
-      --k-trust <limit>   lock it, and print a trust link (and its QR code):
-                          whoever opens that makes a passkey on their device,
-                          and it is trusted from then on, on every locked share
-                          here. Alone it is: tshare k trust
+      --k-trust [limit]   make a device trusted: a link (and its QR code) that
+                          makes a passkey on whatever opens it, trusted from
+                          then on, on every locked share here. On its own that
+                          is all it does (as tshare k trust); on a share, it
+                          locks that share too.
       --k-name <name>     what a passkey made through that link is called
                           (otherwise they type a name)
 

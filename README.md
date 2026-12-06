@@ -254,17 +254,18 @@ Received messages go to `~/.tshare/rns/messages.jsonl` and the last few appear i
 `--k-lock` puts a passkey sign-in in front of a share: a file, a folder, a site, or an app tshare is proxying. Only devices you've trusted get in, with Face ID, a fingerprint or a security key, and nothing to type or leak. That makes it safe to publish things that were never meant to face the internet with only their own login, like Jellyfin, or a video room.
 
 ```sh
-tshare k trust                                    # a link and its QR code: whoever opens it makes a passkey
-tshare k trust 5x,1d --name family                # …good for five devices, for a day
+tshare --k-trust                                  # make a device trusted, and share nothing: a link and its
+                                                  # QR code; whoever opens it makes a passkey (also: tshare k trust)
+tshare --k-trust 5x,1d --k-name family            # …good for five devices, for a day
 tshare -s http://localhost:8096 --root --k-lock   # Jellyfin, for trusted devices only
 tshare --room standup --k-lock                    # a MiroTalk room, the same
-tshare --k-trust 1x --k-name alice ~/album        # lock it, and print alice's way in
+tshare --k-trust --k-name alice ~/album           # on a share: lock it, and print alice's way in
 tshare --k-only alice,bob report.pdf              # those two and nobody else
 tshare k                                          # the passkeys you trust, and when each was last used
 tshare k untrust alice                            # ends it, signed-in sessions included
 ```
 
-- **Trusting a device is a link you show them.** `tshare k trust` (or `--k-trust` on a share) prints a trust link and its QR code. Opening it makes a passkey on that device, and the device is trusted from then on, on every locked share on this machine. The link is good once, for ten minutes, unless you give a limit: uses, time, or both (`3x`, `1d`, `"1d,5x"`). It then closes by itself, and `tshare ls` and `tshare tui` show it while it's open.
+- **Trusting a device is a link you show them.** `tshare --k-trust` on its own does only that: it prints a trust link and its QR code, shares nothing, and ends when the link does. Opening the link makes a passkey on that device, and the device is trusted from then on, on every locked share on this machine. With something to share, `--k-trust` also locks that share. The link is good once, for ten minutes, unless you give a limit: uses, time, or both (`--k-trust 3x`, `1d`, `"1d,5x"`). It then closes by itself, and `tshare ls` and `tshare tui` show it while it's open.
 - **What tshare keeps** is each passkey's public key and name, in `~/.tshare/passkeys.json`. The private key never leaves the device. Sign-in checks the signature, the site it was made for, and the device's use counter.
 - **It adds to the link, it doesn't replace it.** The secret path and `-p` still apply; the passkey is one more thing a visitor must have. A session lasts seven days in that browser, and its cookie is removed before a request reaches the app behind.
 - **What it needs.** A browser, on the `https://` link (or `localhost` with `--local`): browsers only offer passkeys on secure pages, so the plain-HTTP LAN address can't sign in. Apps that aren't browsers (a TV's Jellyfin app, `curl`) can't either.
@@ -281,7 +282,7 @@ Three things can let someone in. Each has a letter, its flags start with that le
 | `r` | a Reticulum address | `--r-send`, `--r-notify`, `--r-trust` | `tshare r trust` · `trusted` · `untrust` |
 | `k` | a device's passkey | `--k-lock`, `--k-only`, `--k-trust`, `--k-name` | `tshare k trust` · `trusted` · `untrust` |
 
-`--r-trust` and `--k-trust` are the same act for two kinds of identity: an offer you make in person, as a QR code, with the same limit (`1x`, `10m`, `"1d,5x"`). `--name` and `--token-len` still work as the old names of `--s-name` and `--s-len`.
+`--r-trust` and `--k-trust` are the same act for two kinds of identity: an offer you make in person, as a QR code. Each works on its own (`tshare --k-trust` adds a device and shares nothing), and takes the same optional limit (`1x`, `10m`, `"1d,5x"`; once within ten minutes if you give none). `--name` and `--token-len` still work as the old names of `--s-name` and `--s-len`.
 
 ## Uptime Kuma monitor (`tshare kuma`)
 

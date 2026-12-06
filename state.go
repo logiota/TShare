@@ -243,6 +243,17 @@ func daemonize(s *share) error {
 		} else if s.cfg.JSON {
 			fmt.Println(string(b)) // state JSON includes game_join/game_host for -g shares
 		} else {
+			if rec.Mode == "trust" { // --k-trust on its own: nothing is shared
+				fmt.Printf("\n  ✓ trust link open in the background  (id %s, pid %d)\n", rec.ID, pid)
+				fmt.Printf("  link     %s\n", rec.Trust)
+				fmt.Printf("           ↑ show this in person: whoever opens it makes a passkey, and that device is trusted from then on\n")
+				if l, err := parseTrustLimit(s.cfg.KTrust); err == nil {
+					fmt.Printf("  good for %s\n", l)
+				}
+				fmt.Printf("  close it tshare rm %s\n\n", rec.ID)
+				linkExtras(s.cfg, rec.Trust)
+				return nil
+			}
 			fmt.Printf("\n  ✓ sharing in background  (id %s, pid %d)\n", rec.ID, pid)
 			fmt.Printf("  link     %s\n", rec.URL)
 			if rec.GameJoin != "" {

@@ -8,7 +8,7 @@ package main
 // --k-lock puts a gate in front of a share — a file, a site, or an app tshare
 // reverse-proxies or starts (Jellyfin, MiroTalk): a visitor signs in with a
 // passkey this machine trusts, and a cookie carries them from there.
-// --k-trust <limit> is how a device becomes trusted: a link, shown as a QR
+// --k-trust [limit] is how a device becomes trusted: a link, shown as a QR
 // code, that enrolls a passkey with no further say-so from you, for a time
 // and/or a number of uses (see trust.go). Trusted passkeys are kept in
 // ~/.tshare/passkeys.json and work for every locked share on this host.
@@ -256,7 +256,7 @@ func checkKeyFlags(c *config) error {
 	}
 	if c.KName != "" {
 		if c.KTrust == "" {
-			return errors.New("--k-name names whoever enrolls through a trust link: add --k-trust <limit>")
+			return errors.New("--k-name names whoever enrolls through a trust link: add --k-trust")
 		}
 		if trustName(c.KName) == "" {
 			return errors.New("--k-name may contain letters, digits, dot, dash and underscore")
@@ -300,15 +300,16 @@ func setupKeys(c *config, s *share) error {
 	return nil
 }
 
-// trustShare is `tshare --k-trust <limit>` with nothing to share: the share
-// is the trust link, and it ends when the link does.
+// trustShare is `tshare --k-trust` on its own: nothing is shared, a device
+// is made trusted. The "share" is the trust link, and it ends when the link
+// does.
 func trustShare(c *config, s *share) (bool, error) {
 	if !c.locked() || len(c.Paths) > 0 || len(c.RunCmd) > 0 || c.Upload || c.Blackhole || c.Room ||
 		c.Call || c.Hub || c.Kuma || c.Dashboard || c.Ollama {
 		return false, nil
 	}
 	if c.KTrust == "" {
-		return true, errors.New("--k-lock and --k-only go with something to share; alone, --k-trust <limit> makes a trust link")
+		return true, errors.New("--k-lock and --k-only go with something to share; alone, --k-trust makes a device trusted")
 	}
 	s.mode = "trust"
 	s.roots = []rootEnt{{Name: "passkeys", Abs: "a link that makes a device trusted"}}
@@ -325,6 +326,17 @@ func (g *keyGate) rows() [][2]string {
 		}
 		sort.Strings(names)
 		who = "only " + strings.Join(names, ", ")
+	}
+	if g.s.mode == "trust" { // --k-trust on its own: nothing is locked, a device is added
+		rows := [][2]string{
+			{"link", g.trustLink()},
+			{"", "↑ show this in person: whoever opens it makes a passkey on their device,"},
+			{"", "  and that device is trusted from then on, on every --k-lock share here."},
+		}
+		if g.name != "" {
+			rows = append(rows, [2]string{"named", g.name})
+		}
+		return append(rows, [2]string{"good for", g.offer.limit.String()})
 	}
 	rows := [][2]string{{"locked", who + " gets in"}}
 	if t := g.trustLink(); t != "" {
@@ -829,7 +841,7 @@ func (g *keyGate) register(req keyReq, origin, rpID string) (*passkey, error) {
 	}
 	g.forget()
 	if !g.s.cfg.Quiet {
-		log.Printf("  🔑 trusted a new passkey: %s", k.Name)
+		log.Printf("  ✓ trusted from now on: %s", k.Name) // as tshare r trust says it
 	}
 	g.s.alert("tshare — a device is now trusted", k.Name+" enrolled a passkey through the trust link", true)
 	return &k, nil
@@ -892,14 +904,15 @@ var keyTmpl = template.Must(template.New("key").Parse(`<!doctype html>
 const keysUsage = `tshare k — passkeys: the devices this machine trusts
 
   tshare k                          the trusted passkeys (also: tshare k trusted)
-  tshare k trust [limit]            a link, and its QR code, that makes a device trusted:
-                                    whoever opens it makes a passkey. Good for 1x,10m unless
-                                    you say otherwise: 5x, 1d, "1d,5x"   (--name alice)
+  tshare k trust [limit]            make a device trusted: a link, and its QR code, that
+                                    makes a passkey on whatever opens it. Good once, for
+                                    ten minutes, unless you say: 5x, 1d, "1d,5x"  (--name alice)
+                                    tshare --k-trust [limit] is the same thing.
   tshare k untrust <name|id>        stop trusting one (every device of that name)
 
 On a share:  tshare --k-lock …              only trusted passkeys get in
              tshare --k-only alice,bob …    only those
-             tshare --k-trust 1x …          lock it, and print a trust link for it
+             tshare --k-trust …             lock it, and print a trust link for it
 `
 
 func cmdKeys(args []string) {
@@ -934,7 +947,7 @@ func cmdKeys(args []string) {
 		}
 		limit, name := strings.Join(pos, ","), c.KName
 		if limit == "" {
-			limit = "1x,10m"
+			limit = trustDefault
 		}
 		if name == "" { // `tshare k trust --name alice`, as `tshare r trust` takes it
 			name = c.Name

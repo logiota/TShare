@@ -89,19 +89,19 @@ func TestTUITrustKeys(t *testing.T) {
 		t.Fatalf("k should offer the passkey flags: mode=%q status=%q", r.mode, r.status)
 	}
 	r.key("t")
-	if o := r.find("k-trust"); !o.on || o.value != "1x" || r.mode != "" {
-		t.Fatalf("k t should be --k-trust 1x: on=%v value=%q mode=%q", o.on, o.value, r.mode)
+	if o := r.find("k-trust"); !o.on || o.value != "1x,10m" || r.mode != "" {
+		t.Fatalf("k t should be --k-trust 1x,10m, what it is with no limit: on=%v value=%q mode=%q", o.on, o.value, r.mode)
 	}
 	r.keys("k", "t") // again: the next common limit
-	if o := r.find("k-trust"); o.value != "10m" {
-		t.Errorf("k t again should step to 10m, is %q", o.value)
+	if o := r.find("k-trust"); o.value != "5x,1d" {
+		t.Errorf("k t again should step to 5x,1d, is %q", o.value)
 	}
 	r.keys("k", "l", "r", "n")
 	if !r.find("k-lock").on || r.mode != "edit" || r.editID != "r-notify" {
 		t.Errorf("k l ticks --k-lock, r n types --r-notify: lock=%v mode=%q editing %q", r.find("k-lock").on, r.mode, r.editID)
 	}
 	r.keys(append(splitKeys("alice"), "\r")...)
-	if line := r.commandLine(false); !strings.Contains(line, "--k-trust 10m") || !strings.Contains(line, "--k-lock") || !strings.Contains(line, "--r-notify alice") {
+	if line := r.commandLine(false); !strings.Contains(line, "--k-trust 5x,1d") || !strings.Contains(line, "--k-lock") || !strings.Contains(line, "--r-notify alice") {
 		t.Errorf("the command should carry them: %s", line)
 	}
 	r.keys("k", "x")
@@ -116,7 +116,7 @@ func TestTUITrustKeys(t *testing.T) {
 	fresh := newRig(t, 30, 110)
 	fresh.frame()
 	fresh.keys("k", "t", "\r")
-	if argv := fresh.started(); strings.Join(argv, " ") != "--k-trust 1x" {
+	if argv := fresh.started(); strings.Join(argv, " ") != "--k-trust 1x,10m" {
 		t.Errorf("k t ⏎ should start a trust link: %q", argv)
 	}
 	swap := newRig(t, 30, 110)

@@ -206,7 +206,7 @@ Where it connects (flags, or the same keys in ~/.tshare/rns/config):
 
 On a share:  tshare --r-notify <who> …    alerts as messages
              tshare --r-send <who> …      message the link (and password)
-             tshare --r-trust <limit> …   offer the swap; whoever takes it gets the link
+             tshare --r-trust [limit] …   offer the swap; whoever takes it gets the link
 `
 
 // ---------------------------------------------------------------------------

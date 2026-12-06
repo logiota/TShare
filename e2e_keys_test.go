@@ -157,7 +157,30 @@ func TestE2EPasskeys(t *testing.T) {
 	eventually(t, "alice's session to end", 5*time.Second, func() bool { st, _ := onApp.get("x/y"); return st == 401 })
 	expect(t, "alice-2 is someone else", status(tablet.get("secret.txt")), "200 secret")
 
-	// a trust link with nothing to share is a share of its own, gone once used
+	// --k-trust on its own, with not even a limit: it adds a trusted device
+	// and shares nothing. What it prints is the trust link and nothing of a share.
+	out, errs, st := e.run("-b", "--no-lan", "--no-qr", "--no-copy", "--no-notify", "--k-trust")
+	if st != 0 || !strings.Contains(out, "trust link open in the background") || !strings.Contains(out, "/__k/t/") ||
+		!strings.Contains(out, "good for 1 use · 10m") || strings.Contains(out, "sharing in background") {
+		t.Fatalf("tshare --k-trust on its own: exit %d\n%s%s", st, out, errs)
+	}
+	var live []stateRec
+	json.Unmarshal([]byte(e.ok("ls", "--json")), &live)
+	var alone stateRec
+	for _, r := range live {
+		if r.Mode == "trust" {
+			alone = r
+		}
+	}
+	if alone.Trust == "" || alone.URL != alone.Trust {
+		t.Fatalf("a trust link on its own is the share's only link: %+v", alone)
+	}
+	if listed := e.ok("ls"); !strings.Contains(listed, alone.Trust) || strings.Contains(listed, "🔑 trust link") {
+		t.Errorf("tshare ls should show the trust link once, as the link:\n%s", listed)
+	}
+	e.ok("rm", alone.ID)
+
+	// with a limit, and gone once it's used
 	bare := e.share("--no-lan", "--k-trust", "1x")
 	if bare.Mode != "trust" || bare.Trust == "" {
 		t.Fatalf("tshare --k-trust 1x: %+v", bare)
@@ -168,7 +191,7 @@ func TestE2EPasskeys(t *testing.T) {
 	}
 	eventually(t, "the bare trust share to end once used", 10*time.Second, func() bool { return !strings.Contains(e.ok("ls"), bare.ID) })
 	// and tshare k trust is the same thing, with the limit as its argument
-	out, errs, st := e.run("k", "trust", "5x,1d", "--name", "dave", "-b", "--json", "--no-lan", "--no-qr", "--no-copy", "--no-notify", "--no-open")
+	out, errs, st = e.run("k", "trust", "5x,1d", "--name", "dave", "-b", "--json", "--no-lan", "--no-qr", "--no-copy", "--no-notify", "--no-open")
 	var kt stateRec
 	if json.Unmarshal([]byte(out[max(0, strings.IndexByte(out, '{')):]), &kt); st != 0 || kt.Mode != "trust" || kt.Trust == "" {
 		t.Fatalf("tshare k trust: exit %d %+v\n%s", st, kt, errs)
@@ -181,9 +204,19 @@ func TestE2EPasskeys(t *testing.T) {
 	if _, errs, st := e.run("--k-lock"); st == 0 || !strings.Contains(errs, "go with something to share") {
 		t.Errorf("--k-lock alone: exit %d %s", st, errs)
 	}
-	if _, errs, st := e.run("--k-trust", "soon", f); st == 0 || !strings.Contains(errs, "a limit is") {
+	if _, errs, st := e.run("--k-trust=soon", f); st == 0 || !strings.Contains(errs, "a limit is") {
 		t.Errorf("a bad limit: exit %d %s", st, errs)
 	}
+	// what follows --k-trust is its limit only if it reads as one: this is a
+	// locked share of a file that isn't there
+	if _, errs, st := e.run("--no-lan", "--k-trust", "soon.txt"); st == 0 || strings.Contains(errs, "a limit is") || !strings.Contains(errs, "soon.txt") {
+		t.Errorf("--k-trust <path>: exit %d %s", st, errs)
+	}
+	withFile := e.share("--no-lan", "--k-trust", f) // no limit, then the target
+	if withFile.Mode != "file" || !withFile.Locked || withFile.Trust == "" || withFile.URL == withFile.Trust {
+		t.Errorf("--k-trust <file> should lock the file and offer a trust link: %+v", withFile)
+	}
+	e.ok("rm", withFile.ID)
 	// the old names of the secret link's flags still work
 	old := e.share("--no-lan", "--name", "blog", f)
 	expect(t, "--name is --s-name", old.URL, fakeOrigin+"/blog/secret.txt")
