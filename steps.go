@@ -440,7 +440,13 @@ func (u *tui) buildStep() []row {
 				label := radioBox(r.on) + " " + r.name
 				chips = append(chips, []cell{u.widget(r.id, onStyle(r.on), label, displayWidth(label), r.press), u.text("33", " "+r.key)})
 			}
-			rows = append(rows, u.flow(chips, 1)...)
+			flowed := u.flow(chips, 1)
+			for _, r := range flowed[1:] { // what didn't fit goes under the first of them, not under "also"
+				if rowWidth(r)+6 <= u.W {
+					r[0] = u.text("", "       ")
+				}
+			}
+			rows = append(rows, flowed...)
 		}
 		rows = append(rows, u.subjectRow())
 	default:

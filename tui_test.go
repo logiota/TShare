@@ -936,7 +936,7 @@ func TestTUIWithoutATerminalPrintsEverything(t *testing.T) {
 	newBuilder(nil).printChecklist(&b)
 	out := b.String()
 	for _, want := range []string{"1 PLATFORM — ", "2 TYPE OF SHARE — ", "3 OPTIONS — ", " 1 (x) internet", " 2 ( ) tailnet ", " 0 [ ] trust a device ",
-		"(x) files ", "( ) app ", "run -- <cmd>", " -da ( ) dashboard ", webSection, "--root", "--persist", "--ollama", "SECURITY FLAGS", "$ tshare"} {
+		"(x) files ", "( ) app ", "run -- <cmd>", " -da  ( ) dashboard ", " -sy⏎ ( ) syncthing ", webSection, "--root", "--persist", "--ollama", "SECURITY FLAGS", "$ tshare"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("checklist is missing %q", want)
 		}

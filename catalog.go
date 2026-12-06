@@ -289,7 +289,7 @@ func catalogOptions() []*option {
 		}
 		o.short = gist(o.desc)
 		for _, n := range o.names {
-			if strings.Contains(n, "pass") || strings.Contains(n, "jwt-key") {
+			if strings.Contains(n, "pass") || strings.HasSuffix(n, "-key") {
 				o.secret = true
 			}
 		}
@@ -626,7 +626,7 @@ func (b *builder) set(name string, v any) error {
 
 // noTargetFlags are the shares that take no path: an inbox, the hub, a room or
 // call, and the services tshare fronts. Every front end reads this one list.
-var noTargetFlags = []string{"upload", "blackhole", "hub", "room", "call", "kuma", "dashboard", "ollama", "k-trust"}
+var noTargetFlags = []string{"upload", "blackhole", "hub", "room", "call", "kuma", "dashboard", "ollama", "syncthing", "k-trust"}
 
 // needsNoTarget: the options ticked so far make a share that needs no path.
 func (b *builder) needsNoTarget() bool {
@@ -734,6 +734,7 @@ var shareTypes = []shareType{
 	{id: "game", name: "game", icon: "🎮", flag: "gamelink", want: "path", ask: "the game's folder or page", need: true},
 	{id: "kuma", name: "kuma", icon: "📈", flag: "kuma"},
 	{id: "dashboard", name: "dashboard", icon: "📱", flag: "dashboard"},
+	{id: "syncthing", name: "syncthing", icon: "🔄", flag: "syncthing", want: "dir", ask: "a folder to sync (none: all of them)"},
 }
 
 func typeNamed(id string) *shareType {

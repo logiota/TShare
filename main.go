@@ -460,6 +460,9 @@ func runSelf(timeout time.Duration, args ...string) (string, error) {
 // tshare's own flags, never the private --__ markers, never the launch flags a
 // front end owns, and every value-taking flag must have its value.
 func checkCallerArgs(args []string) error {
+	if fixArgs != nil {
+		args = fixArgs(args) // read as tshare will read them: -d and --k-trust may come without a value
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") || a == "-" {

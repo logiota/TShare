@@ -116,6 +116,13 @@ type config struct {
 	KumaPort int    // default 7702
 	KumaDir  string // local Uptime Kuma checkout (default ~/.tshare/kuma)
 
+	// --syncthing (syncthing.go): an invite to this machine's Syncthing — its
+	// device and folders — that another device takes with one command.
+	Syncthing     bool
+	SyncthingSolo bool   // devices that join pair with this one only (it isn't their introducer)
+	SyncthingURL  string // where Syncthing's API listens (default: from its config.xml)
+	SyncthingKey  string // its API key (default: from its config.xml)
+
 	// --ollama: share a local Ollama behind the link (ollama.go).
 	Ollama          bool
 	OllamaURL       string // where Ollama listens (default: $OLLAMA_HOST, else http://127.0.0.1:11434)
@@ -305,6 +312,10 @@ func registerFlags(fs *flag.FlagSet, c *config) {
 	fs.StringVar(&c.OllamaModels, "ollama-models", c.OllamaModels, "")
 	fs.BoolVar(&c.OllamaAdmin, "ollama-admin", c.OllamaAdmin, "")
 	fs.Int64Var(&c.OllamaMaxTokens, "ollama-max-tokens", c.OllamaMaxTokens, "")
+	fs.BoolVar(&c.Syncthing, "syncthing", c.Syncthing, "")
+	fs.BoolVar(&c.SyncthingSolo, "syncthing-solo", c.SyncthingSolo, "")
+	fs.StringVar(&c.SyncthingURL, "syncthing-url", c.SyncthingURL, "")
+	fs.StringVar(&c.SyncthingKey, "syncthing-key", c.SyncthingKey, "")
 	fs.StringVar(&c.RSend, "r-send", c.RSend, "")
 	fs.StringVar(&c.RNotify, "r-notify", c.RNotify, "")
 	fs.StringVar(&c.RTrust, "r-trust", c.RTrust, "")
