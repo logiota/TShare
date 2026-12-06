@@ -188,10 +188,25 @@ const trustDefault = "1x,10m"
 
 func init() { fixArgs = optionalLimits }
 
-// optionalLimits writes the default limit in where --k-trust or --r-trust
-// came without one, so `tshare --k-trust` works on its own. What follows the
-// flag is its limit only if it reads as one: `--k-trust ~/album` locks the
-// album, `--k-trust 5x ~/album` does it with a link good for five devices.
+// optionalValue is a flag whose value may be left out: what it is then, and
+// what reads as one when something follows.
+type optionalValue struct {
+	def string
+	is  func(string) bool
+}
+
+var optionalValues = map[string]optionalValue{
+	"k-trust": {trustDefault, isTrustLimit},
+	"r-trust": {trustDefault, isTrustLimit},
+}
+
+func isTrustLimit(s string) bool { _, err := parseTrustLimit(s); return err == nil }
+
+// optionalLimits writes the default in where a flag came without its value
+// (--k-trust and --r-trust without a limit, -d without an idle time), so
+// `tshare --k-trust` works on its own. What follows the flag is its value
+// only if it reads as one: `--k-trust ~/album` locks the album, `--k-trust 5x
+// ~/album` does it with a link good for five devices.
 // Nothing after a bare -- is touched: that is someone else's command line.
 func optionalLimits(args []string) []string {
 	out := make([]string, 0, len(args)+1)
@@ -201,18 +216,17 @@ func optionalLimits(args []string) []string {
 			return append(out, args[i:]...)
 		}
 		name := strings.TrimLeft(a, "-")
-		if a == name || name != "k-trust" && name != "r-trust" {
+		v, optional := optionalValues[name]
+		if a == name || !optional {
 			out = append(out, a)
 			continue
 		}
-		if i+1 < len(args) {
-			if _, err := parseTrustLimit(args[i+1]); err == nil {
-				out = append(out, a, args[i+1])
-				i++
-				continue
-			}
+		if i+1 < len(args) && v.is(args[i+1]) {
+			out = append(out, a, args[i+1])
+			i++
+			continue
 		}
-		out = append(out, "--"+name+"="+trustDefault)
+		out = append(out, "--"+name+"="+v.def)
 	}
 	return out
 }

@@ -22,6 +22,8 @@ USAGE
   tshare -i                           blackhole inbox: accept & count uploads, keep nothing
   tshare --hub [dir]                  homescreen-style 2-way remote: upload + grab URLs + browse
   tshare run [--port N] -- <cmd…>     launch any server (auto-detect its port) & expose it
+  tshare run -d -- <cmd…>             …on demand: it sleeps until the link is opened, and
+                                      the first visitor watches a loading bar while it starts
   tshare tui [path]                   terminal UI: every share (click an emoji to copy its
                                       link), and a new one started right there
   tshare -w [path]                    any share in three steps, a screen each: the platform,
@@ -262,6 +264,27 @@ WEBSITES & APPS
                           list: tshare tmux)
       --dir <path>        working directory for 'tshare run' (else current dir)
 
+ON DEMAND
+  A server tshare starts can sleep until somebody opens the link: an app (run,
+  host), copyparty behind a folder, a MiroTalk --room. The link is tshare, which
+  stays up and costs next to nothing. The first visitor wakes the server and
+  watches a loading bar that runs as long as a start takes — timed at the first
+  setup, and corrected by every start since. Apps and scripts are held instead,
+  and only see a slow first reply. Left alone, the server is stopped again: no
+  RAM, no CPU.
+    tshare run -d --port 8096 -- jellyfin    Jellyfin, only while somebody watches
+    tshare -d 1h ~/Music                     copyparty, until the folder sat closed for 1h
+    tshare -d --room                         MiroTalk, only while the room is in use
+    tshare -s http://localhost:8096 -d --d-start 'docker start jellyfin' \
+           --d-stop 'docker stop jellyfin'   a server something else runs
+  -d, --on-demand [idle]  sleep until the link is opened: its server starts for
+                          the first visitor, and stops after this long with
+                          nobody there (10m). An open page, a stream or a
+                          download is somebody.
+      --d-start <cmd>     the command that starts it (with -s): for a server
+                          tshare doesn't run itself — a container, a service
+      --d-stop <cmd>      the command that stops it again (with -s)
+
 NETWORK & REACH
   -l, --local             LAN only, no tailscale: plain HTTP (testing/offline)
       --lan               also answer directly on the LAN — ON by default
@@ -353,6 +376,7 @@ EXAMPLES
   tshare --root ~/blog                   …at https://<host>/ so /absolute paths work
   tshare host ~/myapp                    run a node/python/php app and publish it
   tshare -s http://localhost:5173        share your running dev server
+  tshare run -d -- npm start             …or an app that only runs while it's used
   tshare "https://youtu.be/…"            yt-dlp download → iOS-ready mp4 link
   tshare -t plan.md                      tailnet-only (not public)
   tshare -b bigfile.iso                  background; later: tshare ls / set / rm

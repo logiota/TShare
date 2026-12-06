@@ -271,7 +271,7 @@ func TestE2EWizardAndNoTerminal(t *testing.T) {
 	tm.waitText("/ ollama")
 	tm.send("\x1b") // clears the filter
 	tm.waitText("--root ")
-	tm.send("-on") // -on is --once, as on the shares screen
+	tm.send("-onc") // letters until one flag fits (-on is --once and --on-demand), as on the shares screen
 	tm.waitText("--once on")
 	tm.send("\x7f") // ⌫ is the step before; what was built stays
 	tm.waitText("▶ 2 TYPE OF SHARE")

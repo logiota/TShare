@@ -199,6 +199,29 @@ A share stopped **on purpose** — Ctrl-C, `tshare rm`, an expiry — is forgott
 
 You don't have to set anything up: the first `--persist` share **installs the login agent itself** (it says so, and `tshare agent uninstall` undoes it), because a resume record restores nothing unless something runs `tshare resume` for you. One thing to know: the agent runs at **login**, not at boot, so a Mac that reboots to the login window restores shares once you log in. On Linux there's no launchd, so tshare tells you to run `resume` from your own session startup instead.
 
+### On demand: asleep until the link is opened (`-d`)
+
+A media server, a file manager or a video room that sits idle still holds its RAM and wakes the CPU. With `-d`, a server tshare starts runs only while somebody is there:
+
+```sh
+tshare run -d --port 8096 -- jellyfin     # Jellyfin, only while somebody watches
+tshare -d ~/Music                         # copyparty behind a folder, only while it's open
+tshare -d 1h --room                       # MiroTalk, until the room sat empty for an hour
+tshare host -d ~/myapp                    # any app `host` can start
+tshare -s http://localhost:8096 -d \
+       --d-start 'docker start jellyfin' --d-stop 'docker stop jellyfin'   # a server something else runs
+```
+
+The link is tshare itself, which stays up and costs next to nothing. Behind it:
+
+- **The first setup times it.** The first time tshare meets a server it starts it at once, to check that it starts and to time how long that takes — until it answers a request, not only until its port opens. That time is the length of the loading bar. It's kept in `~/.tshare/startup.json`, and every later start pulls it halfway to what was just seen. A server that has been timed starts asleep: the share is up at once and nothing runs until the first visitor.
+- **A browser gets a loading page.** Its bar runs to 90% over the time a start takes and creeps after that, so it never claims to be done before it is. The page asks tshare once, and loads the app the moment it's up. (It's a `503` with `Retry-After`, so nothing keeps it as if it were the app's own page.)
+- **Everything else is held.** An app's API call, a WebDAV client, `curl`, a page's own `fetch`: the request waits, and the server answers it once it's up. They only see a slow first reply, so Jellyfin's apps and copyparty's clients need nothing new.
+- **Somebody is there** while a request is in flight — a stream, a download, an open WebSocket — and for the idle time after the last one: 10 minutes for `-d` alone, or say it (`-d 30s`, `-d 2h`). Then the server is stopped as it is when the share ends, and `tshare ls` says `asleep`. One that crashes is asleep too: the next visitor starts it again.
+- **Only who has the link wakes it.** The password and the passkey check come first, so a stranger starts nothing. A MiroTalk room sits at the root of your node, where there's no secret path: there, only a browser that has opened the secret link (or the room's join link) wakes the room or keeps it up, and a scanner that finds the address gets nothing while it sleeps. `--root` has no secret link at all, so with `-d` give it `-p` or `--k-lock` (tshare says so).
+
+Not everything sleeps. Uptime Kuma stays up (asleep, it would watch nothing), and behind a plain file or site there is no server to stop: tshare says so and shares as usual. `--d-start` should return once the server is on its way (`docker start`, `systemctl --user start`, `brew services start`); a command that *is* the server goes after `tshare run -d --`.
+
 ## Video rooms (local MiroTalk, auto-managed)
 
 `--room` turns a secret link into the door to a [MiroTalk](https://github.com/miroslavpejic85/mirotalk) video room running **on your own machine**. One-time setup, then it's fully automatic:
@@ -517,13 +540,13 @@ make interop   # Reticulum against the Python reference, both ways (pip install 
 make vectors   # remake the Reticulum test vectors from the reference
 ```
 
-`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, Ollama, the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages, and an address swap by code), and passkeys with a software authenticator standing in for a phone (a trust link used up, sign-in in front of a file, an app and a server at the root, `--k-only`, `untrust`). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard and yt-dlp, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
+`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, an app, a folder and a service on demand (put to sleep, then woken by a browser and by a script), Ollama, the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages, and an address swap by code), and passkeys with a software authenticator standing in for a phone (a trust link used up, sign-in in front of a file, an app and a server at the root, `--k-only`, `untrust`). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard and yt-dlp, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
 
 Reticulum is held to the reference implementation three ways. Unit tests reproduce vectors made by the Python reference byte for byte (keys, announces, packets, a Link handshake, interface access codes, LXMF messages and stamps), and fuzz every parser. Two tshare nodes run the whole stack against each other in memory, including a medium that drops 8% of packets. `make interop` runs tshare against the reference itself over UDP, in both directions: packets and proofs, a Link's whole life, requests, Resources (compressed too), and LXMF as a packet, over a Link and as a Resource with a file, with the reference demanding stamps and ratchets.
 
 ## Plans
 
-- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 93 of 98 options are four keys or fewer away; `tshare -w` is three steps, with a digit for every row of the first two.
+- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 95 of 101 options are four keys or fewer away; `tshare -w` is three steps, with a digit for every row of the first two.
 - [docs/reticulum-plan.md](docs/reticulum-plan.md) (built, but for an RNode on USB and routing for others): tshare on a [Reticulum](https://reticulum.network) mesh for text messages, alerts and remote control off-grid.
 
 ## Security model
