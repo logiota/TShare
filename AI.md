@@ -116,7 +116,7 @@ Everything the MCP server does is a plain tshare command, and each one has machi
 | One share's live stats | `tshare info <id>` | JSON |
 | Change a running share | `tshare set <id> -p <pw> -e <dur> -n <N>` | a confirmation line |
 | Stop a share | `tshare rm <id>` | a confirmation line |
-| An app that only runs while its link is in use | `tshare run -b --json -d [idle] -- <cmd…>` | the state, with `on_demand` (`asleep`, `waking`, `awake`) and `start_ms`, how long it takes to start; also in `tshare ls --json` |
+| An app that only runs while its link is in use | `tshare run -b --json -d [idle] -- <cmd…>` | the state, with `on_demand` (`asleep`, `waking`, `awake`) and `start_ms`, how long it takes to start; also in `tshare ls --json`. Without `-d` the app starts at once and is stopped after 90 idle minutes all the same (the next request to the link starts it again, and is held until it is up); `-d never` keeps it up for as long as the share |
 | Pair this machine's Syncthing with another device | `tshare syncthing -b --json [folder…]` here; on the other device `tshare syncthing join <link> [dir]` (or `curl -fsS <link>join.sh \| sh`) | the state, as for any share; `join` prints what it added, and exits non-zero if it couldn't |
 | Every platform, type of share and option, a line each | `tshare -w \| cat` | the three steps as text: key, name, flag and what it does |
 

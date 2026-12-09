@@ -65,6 +65,16 @@ func (f *standIn) spec(name string) napSpec {
 	}
 }
 
+// addr is where the stand-in listens now ("" while it is stopped).
+func (f *standIn) addr() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.srv == nil {
+		return ""
+	}
+	return strings.TrimPrefix(f.srv.URL, "http://")
+}
+
 func (f *standIn) counts() (starts, stops int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -298,6 +308,60 @@ func TestOnDemandKnownServersStartAsleep(t *testing.T) {
 	}
 }
 
+// With no -d a server is still behind the door: it starts with its share, as
+// it always did — timed before or not — and is stopped after 90 minutes with
+// nobody there. The next visitor starts it again. -d never is the old way.
+func TestOnDemandIsTheDefault(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	learnStartTime("test jellyfin", "jellyfin", 2*time.Second) // timed before: with -d it would start asleep
+	s, z, f := napRigIn(t, 10*time.Millisecond, "", true)
+	if starts, _ := f.counts(); starts != 1 || z.stateNow() != napAwake || z.asked {
+		t.Fatalf("with no -d the server starts with its share: %d starts, state %d", starts, z.stateNow())
+	}
+	if z.idle != 90*time.Minute {
+		t.Errorf("it may sit idle for 90 minutes, not %s", z.idle)
+	}
+	if at := z.where(); at == nil || at.Host != f.addr() {
+		t.Errorf("where it is up: %v, want %s", at, f.addr())
+	}
+	row := s.demandRow()
+	for _, want := range []string{"jellyfin is up", "stops after 1h30m idle", "-d never"} {
+		if !strings.Contains(row, want) {
+			t.Errorf("the share's block should say %q: %q", want, row)
+		}
+	}
+	if rec := napGet(z, "/"); rec.Code != 200 {
+		t.Fatalf("up, it answers: %d", rec.Code)
+	}
+	// nobody for the idle time: stopped, as with -d
+	z.idleIs(40 * time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
+	z.check() // what its watcher does, a few times a minute
+	if _, stops := f.counts(); stops != 1 || z.stateNow() != napAsleep {
+		t.Fatalf("left alone it should be stopped: %d stops, state %d", stops, z.stateNow())
+	}
+	if z.where() != nil {
+		t.Error("asleep, it is nowhere")
+	}
+	// and the next visitor starts it again, behind the loading page
+	z.idleIs(time.Hour)
+	if rec := napGet(z, "/", "Accept", "text/html"); rec.Code != 503 || !strings.Contains(rec.Body.String(), "jellyfin") {
+		t.Errorf("a browser should get the loading page: %d", rec.Code)
+	}
+	waitFor(t, "the server to be up again", 3*time.Second, func() bool { starts, _ := f.counts(); return starts == 2 && z.stateNow() == napAwake })
+
+	// -d never: nothing is put behind a door at all
+	c := defaultConfig()
+	for _, word := range []string{"never", "off", "Never"} {
+		if c.OnDemand = word; c.onDemand() || c.demandAsked() || !c.demandOff() {
+			t.Errorf("-d %s should keep servers up", word)
+		}
+	}
+	if c.OnDemand = "30m"; !c.onDemand() || !c.demandAsked() || c.demandOff() {
+		t.Error("-d 30m is asked for")
+	}
+}
+
 // A share that closes stops what is up, and what is on its way up; nothing
 // wakes after that.
 func TestOnDemandClosesWithItsShare(t *testing.T) {
@@ -395,11 +459,13 @@ func TestOnDemandFrontDoor(t *testing.T) {
 func TestOnDemandFlags(t *testing.T) {
 	// -d may come without its time: what follows is the time only if it reads as one
 	for _, tc := range []struct{ in, want string }{
-		{"-d ~/Music", "--d=10m ~/Music"},
+		{"-d ~/Music", "--d=90m ~/Music"},
 		{"-d 1h ~/Music", "-d 1h ~/Music"},
-		{"--on-demand", "--on-demand=10m"},
-		{"run -d -- jellyfin -d", "run --d=10m -- jellyfin -d"},
-		{"-d 0 x", "--d=10m 0 x"},
+		{"-d never ~/Music", "-d never ~/Music"},
+		{"-d off", "-d off"},
+		{"--on-demand", "--on-demand=90m"},
+		{"run -d -- jellyfin -d", "run --d=90m -- jellyfin -d"},
+		{"-d 0 x", "--d=90m 0 x"},
 		{"-d=90s x", "-d=90s x"},
 	} {
 		if got := strings.Join(optionalLimits(strings.Fields(tc.in)), " "); got != tc.want {
@@ -407,14 +473,25 @@ func TestOnDemandFlags(t *testing.T) {
 		}
 	}
 	c := defaultConfig()
-	if c.onDemand() {
-		t.Error("off unless asked for")
+	if !c.onDemand() || c.demandAsked() {
+		t.Error("with no flag: on, and not asked for")
 	}
-	if err := parseArgs(optionalLimits([]string{"-d", "x"}), c); err != nil || !c.onDemand() {
+	if d, err := c.idleFor(); err != nil || d != 90*time.Minute {
+		t.Errorf("with no flag a server may sit idle for 90m: %s %v", d, err)
+	}
+	if err := parseArgs(optionalLimits([]string{"-d", "x"}), c); err != nil || !c.onDemand() || !c.demandAsked() {
 		t.Fatalf("-d: %v", err)
 	}
-	if d, err := c.idleFor(); err != nil || d != 10*time.Minute {
-		t.Errorf("-d alone is 10m: %s %v", d, err)
+	if d, err := c.idleFor(); err != nil || d != 90*time.Minute {
+		t.Errorf("-d alone is 90m: %s %v", d, err)
+	}
+	never := defaultConfig()
+	if err := parseArgs(optionalLimits([]string{"-d", "never", "x"}), never); err != nil || never.onDemand() || len(never.Paths) != 1 {
+		t.Fatalf("-d never: %v, on demand %v, paths %v", err, never.onDemand(), never.Paths)
+	}
+	never.DStart, never.DStop = "docker start x", "docker stop x"
+	if err := (&share{cfg: never, mode: "server"}).demandFits(); err == nil || !strings.Contains(err.Error(), "-d never") {
+		t.Errorf("--d-start with -d never: %v", err)
 	}
 	c.OnDemand = "soon"
 	if _, err := c.idleFor(); err == nil || !strings.Contains(err.Error(), "-d takes the time") {
