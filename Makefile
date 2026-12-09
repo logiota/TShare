@@ -32,7 +32,7 @@ test:
 	go test -race .
 
 check: test
-	go vet -tags 'e2e interop' .
+	go vet -tags 'e2e interop mrns' .
 	go test -tags e2e -count=1 -run 'E2E|BuildMatrix' .
 	@echo "check: all good"
 
@@ -47,6 +47,20 @@ interop:
 	go vet -tags interop .
 	TSHARE_PYTHON=$(PYTHON) TSHARE_INTEROP_REQUIRED=1 go test -tags interop -count=1 -run Interop -v .
 
+# Reticulum against microReticulum's own interop programs: its four native
+# senders (a packet each way, a Link's whole life, a request, a Resource),
+# with tshare where their Python peer usually is. Loopback UDP, on the ports
+# compiled into them (14242-14257). MRNS is where they were built: clone
+# github.com/attermann/microReticulum, then, in it,
+#   cmake -S . -B build -DRNS_BUILD_TESTS=OFF -DRNS_BUILD_EXAMPLES=OFF
+#   cmake --build build -j --target packet_interop_sender link_interop_sender \
+#         request_interop_sender resource_interop_sender
+# (its CMake fetches seven libraries it is built on), and
+#   make mrns MRNS=/path/to/microReticulum/build/test_interop
+mrns:
+	go vet -tags mrns .
+	TSHARE_MRNS=$(MRNS) TSHARE_MRNS_REQUIRED=1 go test -tags mrns -count=1 -run MicroReticulum -v .
+
 # Remake testdata/rns/vectors.json from the reference: same input, same bytes.
 vectors:
 	$(PYTHON) -I testdata/rns/gen_vectors.py > testdata/rns/vectors.json.new
@@ -55,4 +69,4 @@ vectors:
 clean:
 	rm -rf $(BIN) dist
 
-.PHONY: build install cross test check interop vectors clean
+.PHONY: build install cross test check interop mrns vectors clean
