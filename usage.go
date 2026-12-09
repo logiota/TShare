@@ -136,7 +136,7 @@ TRUST
                           theirs, then use the share as usual. Goes in front of
                           anything — a file, a site, an app (Jellyfin with -s,
                           a MiroTalk --room). Needs the https link.
-      --k-only <names>    lock it, to these trusted names only (alice,bob)
+      --k-only <names>    lock it to these trusted names only (alice,bob)
       --k-trust [limit]   make a device trusted: a link (and its QR code) that
                           makes a passkey on whatever opens it, trusted from
                           then on, on every locked share here. On its own that

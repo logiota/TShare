@@ -508,9 +508,9 @@ func TestTUIEverythingHasItsOwnKey(t *testing.T) {
 		case id == "p:internet":
 			r.opt("tailnet").on = true
 			if r.keys(rowKeys(r, id)...); r.opt("tailnet").on || r.opt("local").on {
-				fail("its digit should put the link back on the internet: %s", r.commandLine(false))
+				fail("its letter should put the link back on the internet: %s", r.commandLine(false))
 			}
-		case part[0] == "k": // a type of share: its digit, or the keys of its flag
+		case part[0] == "k": // a type of share: its letter, or the keys of its flag
 			was := r.kind().id
 			r.keys(rowKeys(r, id)...)
 			switch {
@@ -591,7 +591,7 @@ func TestTUIEverythingHasItsOwnKey(t *testing.T) {
 			if !o.on || o.value != want {
 				fail("its key should step to %s, got %q", want, o.value)
 			}
-		case part[0] == "q" || part[0] == "o": // an option: its flag's keys — in step 1, its row's digit
+		case part[0] == "q" || part[0] == "o": // an option: its flag's keys — in step 1, its row's
 			o := r.opt(part[1])
 			was := o.on
 			keys := optKeys(r, part[1])
@@ -650,8 +650,8 @@ func TestTUIHasNoCursor(t *testing.T) {
 	// every control shows its key beside it: on the shares screen, and in a step
 	for step, wants := range map[int][]string{
 		0: {"dashboard D", "space", "website mode", " H", "[⏎ Share]", "[! run here]", "[C copy cmd]", " 1 ", "o open · q qr · x stop", "options w"},
-		1: {" 1 (•) internet", " 2 ( ) tailnet", " 0 [ ] trust a device", "space ▸ 2 type of share", "[⏎ Share]"},
-		2: {" 1 (•) files", " 0 ( ) ollama", "( ) blackhole i", "⌫ back", "space ▸ 3 options"},
+		1: {" i  (•) internet", " t  ( ) tailnet", " rt [ ] swap addresses", "space ▸ 2 type of share", "[⏎ Share]"},
+		2: {" f (•) files", " o ( ) ollama", "( ) blackhole i", "⌫ back", "space ▸ 3 options"},
 	} {
 		r.step = step
 		scr := r.frame().all()
@@ -935,7 +935,7 @@ func TestTUIWithoutATerminalPrintsEverything(t *testing.T) {
 	var b bytes.Buffer
 	newBuilder(nil).printChecklist(&b)
 	out := b.String()
-	for _, want := range []string{"1 PLATFORM — ", "2 TYPE OF SHARE — ", "3 OPTIONS — ", " 1 (x) internet", " 2 ( ) tailnet ", " 0 [ ] trust a device ",
+	for _, want := range []string{"1 PLATFORM — ", "2 TYPE OF SHARE — ", "3 OPTIONS — ", " i  (x) internet", " t  ( ) tailnet ", " kt [ ] trust a device ", " f    (x) files ", " o    ( ) ollama ",
 		"(x) files ", "( ) app ", "run -- <cmd>", " -da  ( ) dashboard ", " -sy⏎ ( ) syncthing ", webSection, "--root", "--persist", "--ollama", "SECURITY FLAGS", "$ tshare"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("checklist is missing %q", want)
