@@ -6,9 +6,12 @@ package main
 // carries the link, the type of share behind it, and its options. Space is
 // next, ⌫ is back, and ⏎ shares what the three add up to, from any of them.
 //
-// Steps 1 and 2 are a handful of rows with a digit each; step 3 is every
-// other flag, a line each, with the flag as its key. A letter is its flag in
-// all three. The bar on top shows the three all the time: which one this is,
+// Steps 1 and 2 are a handful of rows with a letter each: its flag's where
+// that is one letter (t is -t), r or k and a letter for the mesh and the
+// passkeys (k t is --k-trust), a letter of its own otherwise. Step 3 is every
+// other flag, a line each, with the flag as its key. A letter that is no row
+// of the step is its flag, in all three. The bar on top shows the three all
+// the time: which one this is,
 // and what each holds so far — so the whole share can be read at a glance
 // before it exists.
 
@@ -24,8 +27,8 @@ import (
 const lastStep = 3
 
 var steps = [lastStep + 1]struct{ name, ask, brief, hint string }{
-	1: {"PLATFORM", "Where does the link work, and who gets in?", "Where, and for whom?", "a digit ticks its row"},
-	2: {"TYPE OF SHARE", "What is behind the link?", "What is behind it?", "a digit picks one"},
+	1: {"PLATFORM", "Where does the link work, and who gets in?", "Where, and for whom?", "a letter ticks its row"},
+	2: {"TYPE OF SHARE", "What is behind the link?", "What is behind it?", "a letter picks one"},
 	3: {"OPTIONS", "Anything else?", "Anything else?", ""},
 }
 
@@ -33,7 +36,8 @@ var steps = [lastStep + 1]struct{ name, ask, brief, hint string }{
 type stepRow struct {
 	id    string // its widget: "o:<flag>" when it is a flag, as in step 3
 	group string // the heading it comes under
-	key   string // a digit; past the tenth row, the keys of its flag
+	key   string // its letter, or the keys of its flag
+	chip  bool   // one of the rarer types: listed small, and picked as its flag is anywhere
 	name  string
 	icon  string
 	about string
@@ -117,19 +121,19 @@ func (u *tui) platformRows() []stepRow {
 			u.status = said
 		}
 	}
-	rows := []stepRow{{id: "p:internet", name: "internet", icon: "🌍", about: "anyone with the link, over Funnel",
+	rows := []stepRow{{id: "p:internet", key: "i", name: "internet", icon: "🌍", about: "anyone with the link, over Funnel",
 		spell: "the default", radio: true, on: !u.isOn("tailnet") && !u.isOn("local"),
 		press: reach("internet · anyone with the link, over Tailscale Funnel", false, false)}}
 	if tailnet != nil {
-		rows = append(rows, stepRow{id: "o:tailnet", name: "tailnet", icon: "🔒", about: tailnet.short, spell: spellOf(tailnet),
+		rows = append(rows, stepRow{id: "o:tailnet", key: "t", name: "tailnet", icon: "🔒", about: tailnet.short, spell: spellOf(tailnet),
 			radio: true, on: tailnet.on && !u.isOn("local"), press: reach("--tailnet on · "+tailnet.short, true, false)})
 	}
 	if local != nil {
-		rows = append(rows, stepRow{id: "o:local", name: "LAN only", icon: "🏠", about: local.short, spell: spellOf(local),
+		rows = append(rows, stepRow{id: "o:local", key: "l", name: "LAN only", icon: "🏠", about: local.short, spell: spellOf(local),
 			radio: true, on: local.on, press: reach("--local on · "+local.short, false, true)})
 	}
 	if lan != nil {
-		rows = append(rows, stepRow{id: "o:lan", name: "LAN as well", icon: "🏠", about: lan.short, spell: spellOf(lan),
+		rows = append(rows, stepRow{id: "o:lan", key: "a", name: "LAN as well", icon: "🏠", about: lan.short, spell: spellOf(lan),
 			on: u.lanToo() || u.isOn("local"), press: func() {
 				switch off := u.find("no-lan"); {
 				case u.isOn("local"):
@@ -146,35 +150,38 @@ func (u *tui) platformRows() []stepRow {
 	}
 	for _, f := range platformFlags {
 		if o := u.find(f.flag); o != nil {
-			r := stepRow{id: "o:" + o.primary, group: f.group, name: f.name, icon: f.icon, about: o.short, spell: spellOf(o),
-				on: o.on, press: func() { u.pressFlag(o, "") }}
+			r := stepRow{id: "o:" + o.primary, key: u.keyOf[o].keys, group: f.group, name: f.name, icon: f.icon, about: o.short,
+				spell: spellOf(o), on: o.on, press: func() { u.pressFlag(o, "") }}
 			if o.on && !o.isBool {
 				r.value = u.shown(o)
 			}
 			rows = append(rows, r)
 		}
 	}
-	return numbered(rows)
+	return rows
 }
 
 // lanToo: the share also answers straight over this network.
 func (u *tui) lanToo() bool { return u.isOn("lan") && !u.isOn("no-lan") }
 
 // kindRows is step 2: every type of share, the one picked ticked. The first
-// ten have a digit; the rest are picked by the keys of their flag.
+// ten have a letter; the rest are picked by the keys of their flag.
 func (u *tui) kindRows() []stepRow {
 	cur := u.kind()
 	var rows []stepRow
 	for i := range shareTypes {
 		t := &shareTypes[i]
-		r := stepRow{id: "k:" + t.id, name: t.name, icon: t.icon, about: t.about, spell: t.spell, radio: true, on: t == cur,
-			press: func() { u.pickKind(t) }}
+		r := stepRow{id: "k:" + t.id, key: t.key, chip: t.key == "", name: t.name, icon: t.icon, about: t.about, spell: t.spell,
+			radio: true, on: t == cur, press: func() { u.pickKind(t) }}
 		if t.flag != "" {
 			o := u.find(t.flag)
 			if o == nil {
 				continue
 			}
-			if r.key = u.keyOf[o].keys; r.about == "" {
+			if r.chip {
+				r.key = u.keyOf[o].keys
+			}
+			if r.about == "" {
 				r.about = o.short
 			}
 			if r.spell == "" {
@@ -185,16 +192,6 @@ func (u *tui) kindRows() []stepRow {
 			r.value = shortPath(u.subject())
 		}
 		rows = append(rows, r)
-	}
-	return numbered(rows)
-}
-
-// numbered gives the first ten rows their digit: 1 to 9, then 0.
-func numbered(rows []stepRow) []stepRow {
-	for i := range rows {
-		if i < 10 {
-			rows[i].key = "1234567890"[i : i+1]
-		}
 	}
 	return rows
 }
@@ -221,22 +218,25 @@ func (u *tui) pickKind(t *shareType) {
 	}
 }
 
-// pressRow is a digit in step 1 or 2: the row that shows it.
-func (u *tui) pressRow(k string) {
+// pressRow is a letter in step 1 or 2: the row that shows it. It says whether
+// the step has such a row — a letter that is none is its flag, as anywhere.
+// (The mesh and the passkeys are two letters, r or k first: those keys are the
+// flags' own. So are the keys of the rarer types.)
+func (u *tui) pressRow(k string) bool {
+	if u.step != 1 && u.step != 2 || len(k) != 1 || k[0] < 'a' || k[0] > 'z' {
+		return false
+	}
 	rows := u.platformRows()
 	if u.step == 2 {
 		rows = u.kindRows()
 	}
 	for _, r := range rows {
-		if r.key == k {
+		if r.key == k && !r.chip {
 			r.press()
-			if u.armed != "" { // digits are rows here, not the start of a value
-				u.armed, u.status = "", strings.TrimSuffix(u.status, " · or type a value")
-			}
-			return
+			return true
 		}
 	}
-	u.status = "no row of this step has " + k
+	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -431,12 +431,18 @@ func (u *tui) buildStep() []row {
 		rows = append(rows, u.drawRows(u.platformRows())...)
 		rows = append(rows, u.reachPicture()...)
 	case 2:
-		all := u.kindRows()
-		digits := min(10, len(all))
-		rows = append(rows, u.drawRows(all[:digits])...)
-		if len(all) > digits { // the rarer types: no digit, the keys of their flag
+		var lettered, rarer []stepRow
+		for _, r := range u.kindRows() {
+			if r.chip {
+				rarer = append(rarer, r)
+			} else {
+				lettered = append(lettered, r)
+			}
+		}
+		rows = append(rows, u.drawRows(lettered)...)
+		if len(rarer) > 0 { // the rarer types: no letter of their own, the keys of their flag
 			chips := [][]cell{{u.text("2", "also")}}
-			for _, r := range all[digits:] {
+			for _, r := range rarer {
 				label := radioBox(r.on) + " " + r.name
 				chips = append(chips, []cell{u.widget(r.id, onStyle(r.on), label, displayWidth(label), r.press), u.text("33", " "+r.key)})
 			}
@@ -499,14 +505,14 @@ func (u *tui) stepTitle() row {
 // drawRows lays the rows of step 1 or 2 out: key, box and name, an icon, what
 // it is (led by what it's set to), and at the right how the command says it.
 func (u *tui) drawRows(list []stepRow) []row {
-	nameW, spellW := 0, 0
+	keyW, nameW, spellW := 0, 0, 0
 	for _, r := range list {
-		nameW, spellW = max(nameW, displayWidth(r.name)), max(spellW, displayWidth(r.spell))
+		keyW, nameW, spellW = max(keyW, displayWidth(r.key)+1), max(nameW, displayWidth(r.name)), max(spellW, displayWidth(r.spell))
 	}
 	if u.W < 76 { // a narrow window: how the command line says it gives way
 		spellW = 0
 	}
-	aboutW := max(0, u.W-(1+2+4+nameW+1+3)-spellW-2)
+	aboutW := max(0, u.W-(1+keyW+4+nameW+1+3)-spellW-2)
 	var rows []row
 	group := ""
 	for _, r := range list {
@@ -521,7 +527,7 @@ func (u *tui) drawRows(list []stepRow) []row {
 		if r.on {
 			nameStyle, aboutStyle = "1;32", ""
 		}
-		cells := row{cell{w: 1}, u.textW("33", r.key, 2),
+		cells := row{cell{w: 1}, u.textW("33", r.key, keyW),
 			u.widget(r.id, nameStyle, box+" "+r.name, 4+nameW, r.press), cell{w: 1}, u.icon(r.icon)}
 		if vw := min(displayWidth(r.value), aboutW*2/3); r.value != "" && vw > 0 { // what it's set to comes first
 			cells = append(cells, u.textW("1;36", tailW(r.value, vw), vw), u.textW("2", " · "+r.about, aboutW-vw))

@@ -140,7 +140,7 @@ claude mcp add tshare -- /usr/local/bin/tshare mcp --allow ~/Shared
 2. **Type of share**: what is behind the link. Files, a website, a server that is already running, an app started by its command (`tshare run -- …`), a download, an inbox, a hub, a video room, a call, Ollama, and the rarer ones. A type that is of something asks for it (a path, a URL, a command), and says what it turned out to be: `a folder · 12 things in it · static`.
 3. **Options**: every other flag, a line each, with its key, its flag and a few words on what it does.
 
-A bar on top shows the three all the time: which one this is, and what each holds so far (`🔒 tailnet 🏠 📡` · `🚀 npm start` · `-p •••••• -e 1d`). In steps 1 and 2 every row has a digit, and the digit ticks it; a letter is its flag in all three, so `p` sets a password from anywhere. ⌫ is the step before, and ⏎ shares what the three add up to from any of them (`!` runs it in this terminal, `C` copies the command). Once it is shared, the screen shows it among the shares. Flags given after `-w` come ticked, and a folder with a site in it starts as a website. With no terminal (`tshare -w | cat`) the three steps are printed as text.
+A bar on top shows the three all the time: which one this is, and what each holds so far (`🔒 tailnet 🏠 📡` · `🚀 npm start` · `-p •••••• -e 1d`). In steps 1 and 2 every row has a letter, and the letter ticks it: the letter of its flag where that is one (`t` is tailnet, `l` LAN only, `s` a server, `u` an inbox), `r` or `k` and a letter for the mesh and the passkeys (`k` `t` is `--k-trust`), and one of its own otherwise (`i` internet, `f` files, `b` a website, `a` an app, `d` a download, `m` a room). Any other letter is its flag in all three, so `p` sets a password from anywhere. ⌫ is the step before, and ⏎ shares what the three add up to from any of them (`!` runs it in this terminal, `C` copies the command). Once it is shared, the screen shows it among the shares. Flags given after `-w` come ticked, and a folder with a site in it starts as a website. With no terminal (`tshare -w | cat`) the three steps are printed as text.
 
 The option list keeps no copy of its own: the rows come from tshare's real flag set, the explanations from `--help` and the keys from the flag names, so it can't fall out of date, and a test fails if an option ever ships without an explanation.
 
@@ -568,7 +568,7 @@ Reticulum is held to the reference implementation three ways. Unit tests reprodu
 
 ## Plans
 
-- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 99 of 105 options are four keys or fewer away; `tshare -w` is three steps, with a digit for every row of the first two.
+- [docs/wizard-plan.md](docs/wizard-plan.md) (built): the terminal UI's keys are the flags, so 99 of 105 options are four keys or fewer away; `tshare -w` is three steps, with a letter for every row of the first two.
 - [docs/reticulum-plan.md](docs/reticulum-plan.md) (built, but for an RNode on USB and routing for others): tshare on a [Reticulum](https://reticulum.network) mesh for text messages, alerts and remote control off-grid.
 
 ## Security model

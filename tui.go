@@ -770,8 +770,8 @@ func (u *tui) buildFoot(bodyH int) []row {
 			" ⏎ share · ⌫ back · a letter is its flag: p is -p · ? keys · esc quit",
 			" ⏎ share · ⌫ back · ? keys · esc quit"), W)}
 	case u.step > 0:
-		line = row{u.textW("2", u.fit(W, " space next · ⌫ back · a digit ticks its row · a letter is its flag: p is -p · ? every key · esc quit",
-			" space next · ⌫ back · digits tick rows · letters are flags · ? keys · esc quit",
+		line = row{u.textW("2", u.fit(W, " space next · ⌫ back · a letter ticks its row · any other letter is its flag: p is -p · ? every key · esc quit",
+			" space next · ⌫ back · a letter is its row, or its flag · ? keys · esc quit",
 			" space next · ⌫ back · ? keys · esc quit"), W)}
 	default: // … how the keys work
 		line = row{u.textW("2", u.fit(W, " letters are flags: p is -p, -pe --persist, k t --k-trust · ? every key · esc quit",
@@ -1047,15 +1047,14 @@ func (u *tui) key(k string) {
 	default:
 		digit := len(k) == 1 && k[0] >= '0' && k[0] <= '9'
 		switch o := u.flagKey(k); {
-		case digit && (u.step == 1 || u.step == 2): // a row of the step
-			u.pressRow(k)
+		case u.pressRow(k): // steps 1 and 2: a letter is the row that shows it
 		case armed != "" && digit: // after a preset: a value of your own
 			if o := u.find(armed); o != nil {
 				u.editOpt(o)
 				u.editBuf = k
 			}
 		case digit && u.step > 0:
-			u.status = "the rows of steps 1 and 2 have digits · here a letter is its flag"
+			u.status = "digits are for the shares (w shows them) · here every row has a letter, and a letter is its flag"
 		case picked != "" && (k == "o" || k == "q" || k == "x"): // after a share's digit: --open, --qr, or stop, for it
 			u.shareKey(picked, k)
 		case k >= "1" && k <= "9":
@@ -1806,11 +1805,12 @@ func (u *tui) help() {
 		"           3 the options: every other flag",
 		"         The bar on top shows which one this is, and what each holds.",
 		"         space  the next step             ⌫  the step before",
-		"         1-9 0  the row with that digit, in steps 1 and 2: it ticks the",
+		"         a letter  the row that shows it, in steps 1 and 2: it ticks the",
 		"                row, or picks the type. A type asks for what it is of (a",
-		"                file, a URL, a command); its digit again changes that.",
+		"                file, a URL, a command); its letter again changes that.",
 		"         ⏎  share it in the background    !  run it in this terminal",
-		"FLAGS    a letter is its flag, in every step: p is -p, t is -t, e is -e.",
+		"FLAGS    a letter is its flag: p is -p, e is -e, n is -n. (A row of step 1",
+		"         or 2 comes first there: d is download in step 2, -d in step 3.)",
 		"         Any other flag is - and letters starting its words: -pe is",
 		"         --persist, -cb --copyparty-bin. It's taken once they fit only one;",
 		"         ⏎ takes the top of the list. A value's key again steps its common",

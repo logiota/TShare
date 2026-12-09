@@ -249,7 +249,7 @@ func TestE2EWizardAndNoTerminal(t *testing.T) {
 	tm.waitText("▶ 1 PLATFORM")
 	tm.waitText("Where does the link work, and who gets in?")
 	tm.waitText("you ━┳━") // the picture of who gets in, and how
-	tm.send("3")           // a row's digit: LAN only
+	tm.send("l")           // a row's letter, and its flag's: LAN only
 	tm.waitText("(•) LAN only")
 	tm.waitText("$ tshare --local --no-notify")
 	// 2: the type of share. Files can't do without a file: space asks for it

@@ -8,7 +8,7 @@ Goal: build any share from `tshare tui` in as few keystrokes or clicks as the te
 
 **The key for an option is its flag.** `-p` on the command line is `p` in the wizard. `--persist` is `-pe`. What you learn in one place works in the other, and the command the wizard is building is always on screen.
 
-**And there is no cursor.** Nothing is moved onto and then pressed: everything on the screen has a key of its own, shown beside it. Flags are lowercase letters; what isn't a flag is a capital, a digit or a sign (section 4).
+**And there is no cursor.** Nothing is moved onto and then pressed: everything on the screen has a key of its own, shown beside it. Flags are lowercase letters, and so are the rows of the first two steps of `tshare -w` (section 8); what is neither is a capital, a digit or a sign (section 4).
 
 ## What was wrong before
 
@@ -79,7 +79,7 @@ The first build had a cursor as well: Tab and the arrows moved a highlight, Spac
 |---|---|
 | Space | On the shares screen, type the target (Tab completes paths). In the three steps (section 8): the next step. |
 | ⌫ | In the three steps: the step before |
-| `1`–`9` `0` | In steps 1 and 2: the row with that digit |
+| a letter | In steps 1 and 2: the row that shows it (section 8) |
 | ⏎ | Share (start it in the background) |
 | `!` | Run in this terminal instead of the background (what `--p2p` needs) |
 | `$` | Edit the command line: type or paste a whole command |
@@ -126,11 +126,11 @@ One screen held everything: the shares, the target, and 98 options in the order 
 `tshare -w` (and `w` on the shares screen) is now three steps, a screen each:
 
 1. **Platform**: where the link works, and who gets in. How far it reaches is one of three (the internet, the tailnet, this network only), with the LAN beside either; then the Reticulum rows and the passkey rows, which go with any of them.
-2. **Type of share**: what is behind the link. One of fourteen: files, a website, a server, an app (`tshare run -- <cmd>`, which the builder could not write before), a download, an inbox, a hub, a room, a call, Ollama; and blackhole, game, Kuma and the dashboard by their flags.
+2. **Type of share**: what is behind the link. One of fifteen: files, a website, a server, an app (`tshare run -- <cmd>`, which the builder could not write before), a download, an inbox, a hub, a room, a call, Ollama; and blackhole, game, Kuma, the dashboard and a Syncthing invite by their flags.
 3. **Options**: every flag that is not a row of step 1 or 2, as before: a line each, the flag as its key.
 
 - **Space is next, ⌫ is back.** Before leaving step 2, Space asks once for what the type cannot do without; Esc and Space again goes on without it. After step 3 there is only sharing left, and Space says so. ⏎ shares from any step. Arrows still only scroll.
-- **A digit for every row of steps 1 and 2.** Ten rows each, `1` to `9` then `0`, shown in front of the row. That is one key per choice, which 98 flags on one screen could never have. A letter is still its flag in every step, so nothing learnt is lost: `t` is `-t` on step 1, where its row lights up, and `p` is `-p` anywhere.
+- **A letter for every row of steps 1 and 2.** Shown in front of the row. *Changed from the first build, which numbered them `1` to `0`:* digits had nothing to do with what a row is, and the rest of the screen is keyed by flags. A row that is a one-letter flag has that letter, so the key means what it means on the command line: `t` tailnet, `l` LAN only, `s` server, `u` inbox, and `i` and `g` among the rarer types. The mesh and the passkeys are their flags' two keys, as everywhere: `r` `s`, `r` `n`, `r` `t`, `k` `l`, `k` `o`, `k` `t`. The rest have a letter of their own: `i` internet and `a` the LAN as well in step 1; `f` files, `b` website, `a` app, `d` download, `h` hub, `m` room, `c` call, `o` ollama in step 2. A row's letter wins in its own step (`d` is download in step 2 and `-d` in step 3); a letter that is no row of the step is still its flag, so `p` is `-p` anywhere. No row is `w`, `r` or `k`. Digits do nothing in the steps, except right after a value's key, where they type a value. A test holds the letters to these rules.
 - **The bar on top is the whole share at a glance.** The three steps, which one this is (`▶`, with `✓` behind it and `○` ahead), and under each what it holds so far: `🔒 tailnet 🏠 📡`, `🚀 npm start`, `-p •••••• -e 1d`. A type that is still missing what it is of shows as `files: which?`.
 - **Each step draws what it adds up to.** Step 1 ends in a picture: a line from `you` for every way in, and whom it lets through. Step 2 ends in what the share is of and what that turned out to be (`a folder · 12 things in it · static`), or that it is not there.
 - **The command has a row of its own** in every step and on the shares screen; the three buttons moved up into the rule above it.

@@ -710,26 +710,27 @@ type shareType struct {
 	ask            string // the words that ask for that
 	need           bool   // it can't start without one
 	spell          string // how the command line says it, where it isn't just the flag
+	key            string // its letter in step 2 of tshare -w: its flag's, where that is one letter
 }
 
-// shareTypes, in the order `tshare -w` lists them: the first ten have a digit
-// there, the rest are picked by their flag.
+// shareTypes, in the order `tshare -w` lists them: the first ten have a
+// letter there, the rest are picked by the keys of their flag.
 var shareTypes = []shareType{
 	{id: "files", name: "files", icon: "📄", about: "a file or a folder, to browse and download",
-		want: "path", ask: "a file or folder", need: true, spell: "<path>"},
+		want: "path", ask: "a file or folder", need: true, spell: "<path>", key: "f"},
 	{id: "site", name: "website", icon: "🌐", about: "a folder as a live site, or the app in it",
-		flag: "site", want: "dir", ask: "its folder", need: true, spell: "--site, host"},
+		flag: "site", want: "dir", ask: "its folder", need: true, spell: "--site, host", key: "b"},
 	{id: "server", name: "server", icon: "🔌", about: "one that is already running, by its URL",
-		flag: "server", want: "url", ask: "its URL, like http://localhost:8000", need: true, spell: "-s <url>"},
+		flag: "server", want: "url", ask: "its URL, like http://localhost:8000", need: true, spell: "-s <url>", key: "s"},
 	{id: "app", name: "app", icon: "🚀", about: "a command that starts a server",
-		want: "cmd", ask: "the command, like npm start", need: true, spell: "run -- <cmd>"},
+		want: "cmd", ask: "the command, like npm start", need: true, spell: "run -- <cmd>", key: "a"},
 	{id: "download", name: "download", icon: "🎬", about: "a video or file URL, fetched first",
-		want: "url", ask: "a URL", need: true, spell: "<url>"},
-	{id: "inbox", name: "inbox", icon: "📥", flag: "upload", want: "dir", ask: "a folder for what arrives (none: ./tshare-inbox)"},
-	{id: "hub", name: "hub", icon: "🔁", flag: "hub", want: "dir", ask: "its folder (none: ./tshare-hub)"},
-	{id: "room", name: "room", icon: "🎥", flag: "room", want: "name", ask: "a name for the room (none: a random one)"},
-	{id: "call", name: "call", icon: "📞", flag: "call"},
-	{id: "ollama", name: "ollama", icon: "🤖", flag: "ollama"},
+		want: "url", ask: "a URL", need: true, spell: "<url>", key: "d"},
+	{id: "inbox", name: "inbox", icon: "📥", flag: "upload", want: "dir", ask: "a folder for what arrives (none: ./tshare-inbox)", key: "u"},
+	{id: "hub", name: "hub", icon: "🔁", flag: "hub", want: "dir", ask: "its folder (none: ./tshare-hub)", key: "h"},
+	{id: "room", name: "room", icon: "🎥", flag: "room", want: "name", ask: "a name for the room (none: a random one)", key: "m"},
+	{id: "call", name: "call", icon: "📞", flag: "call", key: "c"},
+	{id: "ollama", name: "ollama", icon: "🤖", flag: "ollama", key: "o"},
 	{id: "blackhole", name: "blackhole", icon: "🚫", flag: "blackhole"},
 	{id: "game", name: "game", icon: "🎮", flag: "gamelink", want: "path", ask: "the game's folder or page", need: true},
 	{id: "kuma", name: "kuma", icon: "📈", flag: "kuma"},
