@@ -12,12 +12,12 @@ package main
 // of those scripts does, and the program's own verdict (it exits 0) is half of
 // the result.
 //
-// Nothing here downloads or builds them. Build them from a clone of
-// microReticulum (cmake -S . -B build && cmake --build build --target
-// packet_interop_sender link_interop_sender request_interop_sender
-// resource_interop_sender), then:
+// Nothing here downloads or builds them. From a clone of microReticulum:
 //
-//	make mrns MRNS=/path/to/microReticulum/build/test_interop
+//	make mrns-build MRNS_SRC=/path/to/microReticulum   (its CMake fetches seven libraries)
+//	make mrns MRNS_SRC=/path/to/microReticulum
+//
+// Don't build them with a plain `cmake --build`: see mrnsProgram.
 //
 // The ports are the programs' own, so the tests run one at a time, and on
 // 127.0.0.1 only. Each program runs in a directory of its own, since it keeps
@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -38,16 +39,33 @@ import (
 const mrnsApp = "microreticulum_interop"
 
 // mrnsProgram finds one of the four, or skips the test (fails it, where the
-// programs were asked for).
+// programs were asked for). TSHARE_MRNS is where `make mrns-build` put them:
+// a build of its own for each, <dir>/<scenario>/test_interop/<program>.
+//
+// It refuses a program that would talk to the whole network. microReticulum's
+// CMake hands the test's addresses to the program's main.cpp only; its UDP
+// interface is a library of its own and keeps its defaults, so a plain `cmake
+// --build` gives four programs that all bind 0.0.0.0:4242 and send to the
+// broadcast address. `make mrns-build` passes the addresses to everything.
 func mrnsProgram(t *testing.T, name string) string {
 	t.Helper()
 	dir := os.Getenv("TSHARE_MRNS")
-	for _, p := range []string{filepath.Join(dir, name), filepath.Join(dir, "test_interop", name), filepath.Join(dir, "build", "test_interop", name)} {
-		if st, err := os.Stat(p); dir != "" && err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
-			return p
+	scenario := strings.TrimSuffix(name, "_interop_sender")
+	msg := fmt.Sprintf("%s isn't in TSHARE_MRNS=%q: build microReticulum's interop senders with `make mrns-build MRNS_SRC=<its checkout>`", name, dir)
+	for _, p := range []string{filepath.Join(dir, scenario, "test_interop", name), filepath.Join(dir, name), filepath.Join(dir, "test_interop", name)} {
+		st, err := os.Stat(p)
+		if dir == "" || err != nil || st.IsDir() || st.Mode()&0o111 == 0 {
+			continue
 		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(b, []byte("255.255.255.255")) {
+			t.Fatalf("%s was built to send to the broadcast address, not to 127.0.0.1: it would announce to the whole network, on port 4242. Build it with `make mrns-build`", p)
+		}
+		return p
 	}
-	msg := fmt.Sprintf("%s isn't in TSHARE_MRNS=%q: build microReticulum's interop senders and point TSHARE_MRNS at build/test_interop", name, dir)
 	if os.Getenv("TSHARE_MRNS_REQUIRED") != "" {
 		t.Fatal(msg)
 	}
@@ -121,9 +139,12 @@ func mrnsRun(t *testing.T, program string, limit time.Duration) <-chan error {
 		done <- cmd.Wait()
 		close(exited)
 	}()
-	t.Cleanup(func() { // whatever the test made of it, the program doesn't outlive it
-		cancel()
+	// Whatever the test made of it, the program doesn't outlive it by more than
+	// its own patience: it is left to give up by itself, since what it has
+	// printed only reaches us when it exits (its output is buffered).
+	t.Cleanup(func() {
 		<-exited
+		cancel()
 		t.Logf("%s said:\n%s", filepath.Base(program), out.String())
 	})
 	return done

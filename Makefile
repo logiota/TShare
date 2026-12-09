@@ -49,15 +49,21 @@ interop:
 
 # Reticulum against microReticulum's own interop programs: its four native
 # senders (a packet each way, a Link's whole life, a request, a Resource),
-# with tshare where their Python peer usually is. Loopback UDP, on the ports
-# compiled into them (14242-14257). MRNS is where they were built: clone
-# github.com/attermann/microReticulum, then, in it,
-#   cmake -S . -B build -DRNS_BUILD_TESTS=OFF -DRNS_BUILD_EXAMPLES=OFF
-#   cmake --build build -j --target packet_interop_sender link_interop_sender \
-#         request_interop_sender resource_interop_sender
-# (its CMake fetches seven libraries it is built on), and
-#   make mrns MRNS=/path/to/microReticulum/build/test_interop
+# with tshare where their Python peer usually is. Loopback UDP only, on the
+# ports its tests name (14242-14257). About 15 seconds.
+#   make mrns-build MRNS_SRC=/path/to/microReticulum   # a clone of github.com/attermann/microReticulum
+#   make mrns MRNS_SRC=/path/to/microReticulum
+# mrns-build needs CMake and a C++ compiler, and its CMake fetches seven
+# libraries. Don't build the senders with a plain `cmake --build`: they would
+# announce to the whole network (testdata/rns/mrns_build.sh says why).
+MRNS ?= $(if $(MRNS_SRC),$(MRNS_SRC)/build-tshare)
+
+mrns-build:
+	@test -n "$(MRNS_SRC)" || { echo "usage: make mrns-build MRNS_SRC=/path/to/microReticulum [MRNS=/where/to/build]"; exit 1; }
+	sh testdata/rns/mrns_build.sh "$(MRNS_SRC)" "$(MRNS)"
+
 mrns:
+	@test -n "$(MRNS)" || { echo "usage: make mrns MRNS_SRC=/path/to/microReticulum (after make mrns-build), or MRNS=/where/they/were/built"; exit 1; }
 	go vet -tags mrns .
 	TSHARE_MRNS=$(MRNS) TSHARE_MRNS_REQUIRED=1 go test -tags mrns -count=1 -run MicroReticulum -v .
 
@@ -69,4 +75,4 @@ vectors:
 clean:
 	rm -rf $(BIN) dist
 
-.PHONY: build install cross test check interop mrns vectors clean
+.PHONY: build install cross test check interop mrns mrns-build vectors clean
