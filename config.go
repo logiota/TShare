@@ -104,11 +104,24 @@ type config struct {
 	RunName string   // display / tmux window name
 	Tmux    bool     // --tmux: launch managed servers as windows of one 'tshare' tmux session
 
+	// on demand (ondemand.go): a server tshare starts sleeps until the link is
+	// opened, and is stopped again when nobody is left.
+	OnDemand string // -d [idle]: asleep until the link is opened, stopped after this long with nobody there; "": stopped after 90m; never: stays up
+	DStart   string // --d-start <cmd>: with -s, the command that starts that server
+	DStop    string // --d-stop <cmd>: and the one that stops it
+
 	// --kuma: reuse/start a persistent Uptime Kuma monitor and expose it at the
 	// funnel root (Uptime Kuma can't run under a subpath). Native, auto start/stop.
 	Kuma     bool
 	KumaPort int    // default 7702
 	KumaDir  string // local Uptime Kuma checkout (default ~/.tshare/kuma)
+
+	// --syncthing (syncthing.go): an invite to this machine's Syncthing — its
+	// device and folders — that another device takes with one command.
+	Syncthing     bool
+	SyncthingSolo bool   // devices that join pair with this one only (it isn't their introducer)
+	SyncthingURL  string // where Syncthing's API listens (default: from its config.xml)
+	SyncthingKey  string // its API key (default: from its config.xml)
 
 	// --ollama: share a local Ollama behind the link (ollama.go).
 	Ollama          bool
@@ -117,9 +130,17 @@ type config struct {
 	OllamaAdmin     bool   // also allow pull / create / copy / delete / push
 	OllamaMaxTokens int64  // stop the share after ~this many generated tokens (0 = no limit)
 
-	// Reticulum (rns.go): alerts and the link, as LXMF messages to an address.
-	NotifyRNS string
-	RNSTo     string
+	// Trust (trust.go): who gets in besides whoever holds the secret link.
+	// Reticulum (rns.go): the link and the alerts as messages to a mesh
+	// address or a trusted name, and a swap of addresses in person.
+	RSend   string // --r-send <who>
+	RNotify string // --r-notify <who>
+	RTrust  string // --r-trust <limit>: swap addresses in person for this long / this often
+	// Passkeys (passkeys.go): a share only trusted devices get into.
+	KLock  bool   // --k-lock
+	KOnly  string // --k-only <names>: just these (implies --k-lock)
+	KTrust string // --k-trust <limit>: a link that enrolls a passkey, good for a time and/or uses
+	KName  string // --k-name <name>: what a passkey enrolled through that link is called
 
 	// --rar: split the share into RAR volumes before serving (transfer
 	// chunking — e.g. so each part fits an iPhone's in-memory P2P receive)
@@ -196,6 +217,11 @@ func defaultConfig() *config {
 // flags from a launched command's and vet flags a caller passes through.
 func init() { defineFlags = func(fs *flag.FlagSet) { registerFlags(fs, defaultConfig()) } }
 
+// legacyFlags are names from before the letter style (--s-*, --r-*, --k-*).
+// They still parse, on the command line and in a config file, and are left out
+// of --help and every option list.
+var legacyFlags = map[string]string{"name": "s-name", "token-len": "s-len"}
+
 func registerFlags(fs *flag.FlagSet, c *config) {
 	fs.StringVar(&c.Password, "p", c.Password, "")
 	fs.StringVar(&c.Password, "password", c.Password, "")
@@ -204,8 +230,10 @@ func registerFlags(fs *flag.FlagSet, c *config) {
 	fs.Int64Var(&c.MaxDL, "n", c.MaxDL, "")
 	fs.Int64Var(&c.MaxDL, "max", c.MaxDL, "")
 	fs.BoolVar(&c.Once, "once", c.Once, "")
-	fs.IntVar(&c.TokenLen, "token-len", c.TokenLen, "")
-	fs.StringVar(&c.Name, "name", c.Name, "")
+	fs.IntVar(&c.TokenLen, "s-len", c.TokenLen, "")
+	fs.StringVar(&c.Name, "s-name", c.Name, "")
+	fs.IntVar(&c.TokenLen, "token-len", c.TokenLen, "") // legacyFlags
+	fs.StringVar(&c.Name, "name", c.Name, "")           // legacyFlags
 	fs.BoolVar(&c.Tailnet, "t", c.Tailnet, "")
 	fs.BoolVar(&c.Tailnet, "tailnet", c.Tailnet, "")
 	fs.BoolVar(&c.Upload, "u", c.Upload, "")
@@ -275,13 +303,26 @@ func registerFlags(fs *flag.FlagSet, c *config) {
 	fs.BoolVar(&c.Hub, "hub", c.Hub, "")
 	fs.BoolVar(&c.Tmux, "tmux", c.Tmux, "")
 	fs.BoolVar(&c.Kuma, "kuma", c.Kuma, "")
+	fs.StringVar(&c.OnDemand, "d", c.OnDemand, "")
+	fs.StringVar(&c.OnDemand, "on-demand", c.OnDemand, "")
+	fs.StringVar(&c.DStart, "d-start", c.DStart, "")
+	fs.StringVar(&c.DStop, "d-stop", c.DStop, "")
 	fs.BoolVar(&c.Ollama, "ollama", c.Ollama, "")
 	fs.StringVar(&c.OllamaURL, "ollama-url", c.OllamaURL, "")
 	fs.StringVar(&c.OllamaModels, "ollama-models", c.OllamaModels, "")
 	fs.BoolVar(&c.OllamaAdmin, "ollama-admin", c.OllamaAdmin, "")
 	fs.Int64Var(&c.OllamaMaxTokens, "ollama-max-tokens", c.OllamaMaxTokens, "")
-	fs.StringVar(&c.NotifyRNS, "notify-rns", c.NotifyRNS, "")
-	fs.StringVar(&c.RNSTo, "rns-to", c.RNSTo, "")
+	fs.BoolVar(&c.Syncthing, "syncthing", c.Syncthing, "")
+	fs.BoolVar(&c.SyncthingSolo, "syncthing-solo", c.SyncthingSolo, "")
+	fs.StringVar(&c.SyncthingURL, "syncthing-url", c.SyncthingURL, "")
+	fs.StringVar(&c.SyncthingKey, "syncthing-key", c.SyncthingKey, "")
+	fs.StringVar(&c.RSend, "r-send", c.RSend, "")
+	fs.StringVar(&c.RNotify, "r-notify", c.RNotify, "")
+	fs.StringVar(&c.RTrust, "r-trust", c.RTrust, "")
+	fs.BoolVar(&c.KLock, "k-lock", c.KLock, "")
+	fs.StringVar(&c.KOnly, "k-only", c.KOnly, "")
+	fs.StringVar(&c.KTrust, "k-trust", c.KTrust, "")
+	fs.StringVar(&c.KName, "k-name", c.KName, "")
 	fs.IntVar(&c.KumaPort, "kuma-port", c.KumaPort, "")
 	fs.StringVar(&c.KumaDir, "kuma-dir", c.KumaDir, "")
 	fs.BoolVar(&c.Dashboard, "dashboard", c.Dashboard, "")

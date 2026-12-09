@@ -43,3 +43,26 @@ func TestInsertArgsBareShare(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+// A resumed share is recognised by its name however the flag was spelled —
+// and -n is --max-downloads, never a name.
+func TestPersistName(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--s-name", "blog", "x"}, "blog"},
+		{[]string{"--s-name=blog", "x"}, "blog"},
+		{[]string{"-s-name", "blog"}, "blog"},
+		{[]string{"--name", "old", "x"}, "old"},
+		{[]string{"--name=old"}, "old"},
+		{[]string{"-n", "5", "x"}, ""},
+		{[]string{"name", "x"}, ""},
+		{[]string{"--k-name", "alice", "x"}, ""},
+		{nil, ""},
+	} {
+		if got := persistName(c.args); got != c.want {
+			t.Errorf("persistName(%q) = %q, want %q", c.args, got, c.want)
+		}
+	}
+}

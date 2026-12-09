@@ -112,6 +112,21 @@ func fakeTool(role string, args []string) int {
 		http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "hello from webapp %s", r.URL.Path)
 		}))
+	case "copyparty": // a folder backend: tshare gives it -p <port> and the folder
+		port := ""
+		for i, a := range args {
+			if a == "-p" && i+1 < len(args) {
+				port = args[i+1]
+			}
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "copyparty lists %s", r.URL.Path)
+		}))
 	default:
 		return 127
 	}
@@ -260,6 +275,9 @@ func newEnv(t *testing.T) *env {
 		"TAILSCALE=" + filepath.Join(e.fakes, "tailscale"), "FAKE_DIR=" + e.fakes,
 		"TMPDIR=" + root, "TERM=xterm-256color", "LANG=en_US.UTF-8", "NO_COLOR=1",
 		"TSHARE_RNS_SHARED=127.0.0.1:1", "TSHARE_RNS_NO_DEFAULTS=1",
+		// Syncthing is looked for under these: keep them inside the test's home
+		"STCONFDIR=", "STHOMEDIR=", "XDG_STATE_HOME=" + filepath.Join(e.home, ".local", "state"),
+		"XDG_CONFIG_HOME=" + filepath.Join(e.home, ".config"),
 	}
 	t.Cleanup(func() {
 		e.run("panic") // stop every share this test left running (its own HOME only)
@@ -1043,7 +1061,7 @@ func TestBuildMatrix(t *testing.T) {
 			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
 	}
-	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns"}
+	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns", "nokeys", "nosyncthing"}
 	for _, tags := range append(modules, strings.Join(modules, " ")) {
 		t.Run("without "+strings.ReplaceAll(tags, "no", ""), func(t *testing.T) {
 			t.Parallel()

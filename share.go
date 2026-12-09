@@ -15,7 +15,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -89,7 +88,14 @@ type share struct {
 	ytPend        *ytPending   // yt-dlp download still running: hold visitors until ready
 	afterAnnounce func()       // run once after the link/QR is printed (e.g. start the yt-dlp download)
 
-	cpProxy *httputil.ReverseProxy // reverse proxy to copyparty on loopback (its proc is in procs)
+	cpProxy http.Handler // reverse proxy to copyparty on loopback (its proc is in procs), or its nap
+
+	// gate (passkeys.go) answers a request itself — a sign-in page, its own
+	// endpoints — and reports true, or lets a trusted visitor through.
+	gate      func(w http.ResponseWriter, r *http.Request, rel string) bool
+	trustLink func() string      // the link that enrolls a passkey, while it's still good
+	trustRows func() [][2]string // what the gate adds to the block a share prints when it starts
+	mesh      [2]string          // --r-trust: the address (as lxma://) and code on offer; under mu
 
 	srvProxy http.Handler // -s / run / host: the upstream this share fronts (a reverse proxy, or a module's gate around one)
 	srvURL   string       // its target URL (for display)
@@ -103,7 +109,8 @@ type share struct {
 	kumaURL        string // the root dashboard URL
 	mtRootMounted  bool   // we mounted the funnel/serve ROOT path → unmount on exit
 
-	procs []*serverProc // managed local servers we launched (run/host/room) — stopped on exit
+	procs []*serverProc // managed local servers we launched (run/host/room) — stopped on exit; under stateMu once serving
+	naps  []*nap        // -d: the ones that sleep until the link is opened (ondemand.go); under stateMu
 
 	senderKey string  // --p2p: secret that authenticates the local sender tab
 	hub       *rtcHub // --p2p / --call: in-memory WebRTC signaling relay
@@ -191,6 +198,11 @@ func cmdShare(args []string) {
 		}
 		log.Fatal("tshare: this build has no terminal UI (built with -tags notui)")
 	}
+	for _, bare := range bareCommands {
+		if bare(c) {
+			return
+		}
+	}
 	if c.Once {
 		c.MaxDL = 1
 	}
@@ -234,10 +246,14 @@ func runShare(c *config) error {
 	cleanupArmed := false
 	defer func() {
 		if !cleanupArmed {
-			stopAll(s.procs)
+			s.closeNaps()
+			stopAll(s.owned())
 		}
 	}()
 	if err := s.resolveTarget(); err != nil {
+		return err
+	}
+	if err := s.demandFits(); err != nil {
 		return err
 	}
 	if err := s.applyModifiers(); err != nil {
@@ -299,7 +315,7 @@ func prepareConfig(c *config) error {
 	if c.HTTPSPort != 443 && c.HTTPSPort != 8443 && c.HTTPSPort != 10000 {
 		return errors.New("--https-port must be 443, 8443 or 10000")
 	}
-	if c.NotifyRNS != "" || c.RNSTo != "" {
+	if c.RNotify != "" || c.RSend != "" || c.RTrust != "" {
 		if rnsCheck == nil {
 			return errors.New("this build has no Reticulum module (built with -tags norns)")
 		}
@@ -307,8 +323,16 @@ func prepareConfig(c *config) error {
 			return err
 		}
 	}
+	if c.locked() || c.KName != "" {
+		if keysCheck == nil {
+			return errors.New("this build has no passkey module (built with -tags nokeys)")
+		}
+		if err := keysCheck(c); err != nil {
+			return err
+		}
+	}
 	if c.Name != "" && !validSlug(c.Name) {
-		return errors.New("--name may contain only letters, digits, dot, dash, underscore")
+		return errors.New("--s-name may contain only letters, digits, dot, dash, underscore")
 	}
 	if c.Upload && c.Zip {
 		return errors.New("-u and -z don't combine")
@@ -396,14 +420,58 @@ func newShare(c *config) (*share, error) {
 var shareKinds []func(c *config, s *share) (claimed bool, err error)
 
 // shareStarted runs in the process serving a share, once its link is out;
-// rnsCheck vets the Reticulum flags. Both come from rns.go.
+// rnsCheck vets the Reticulum flags (both from rns.go) and keysCheck the
+// passkey ones (passkeys.go). frontGate puts a locked share's passkey gate in
+// front of an app that is mounted on Tailscale directly, and returns the port
+// to mount instead. bareCommands are flags that do something with nothing to
+// share (--r-trust alone swaps addresses): each reports whether it took over.
 var (
 	shareStarted []func(s *share)
+	shareSetup   []func(c *config, s *share) error // before the kind is worked out, for every share
 	rnsCheck     func(c *config) error
+	keysCheck    func(c *config) error
+	frontGate    func(s *share, upstreamPort int) (int, error)
+	bareCommands []func(c *config) bool
 )
+
+// locked: only trusted passkeys get in.
+func (c *config) locked() bool { return c.KLock || c.KOnly != "" || c.KTrust != "" }
+
+// nothingToShare: no target and no mode that needs none.
+func (c *config) nothingToShare() bool {
+	return len(c.Paths) == 0 && len(c.RunCmd) == 0 && !c.Upload && !c.Blackhole && !c.Room && !c.Call &&
+		!c.Hub && !c.Kuma && !c.Dashboard && !c.Ollama && !c.Syncthing && !c.locked()
+}
+
+// frontPort is the port to mount for an app tshare started: the app's own,
+// or — when the share is locked — the gate in front of it.
+func (s *share) frontPort(port int) (int, error) {
+	port, err := s.doorPort(port, false)
+	if err != nil || !s.cfg.locked() {
+		return port, err
+	}
+	if frontGate == nil {
+		return 0, errors.New("this build has no passkey module (built with -tags nokeys)")
+	}
+	return frontGate(s, port)
+}
+
+// doorPort is the port visitors of an app reach: its own, or — when it is on
+// demand (-d) — the front door it sleeps behind.
+func (s *share) doorPort(port int, lan bool) (int, error) {
+	if z := s.napOn(port); z != nil {
+		return z.door(lan)
+	}
+	return port, nil
+}
 
 func (s *share) resolveTarget() error {
 	c := s.cfg
+	for _, setup := range shareSetup {
+		if err := setup(c, s); err != nil {
+			return err
+		}
+	}
 	for _, claim := range shareKinds {
 		if claimed, err := claim(c, s); claimed || err != nil {
 			return err
@@ -411,6 +479,9 @@ func (s *share) resolveTarget() error {
 	}
 	if c.Ollama {
 		return errors.New("this build has no Ollama module (built with -tags noollama)")
+	}
+	if c.Syncthing {
+		return errors.New("this build has no Syncthing module (built with -tags nosyncthing)")
 	}
 	// resolve targets
 	oneInput := !c.Upload && !c.Blackhole && !c.Room && !c.Call && !c.Hub && !c.Kuma && !c.Dashboard && len(c.RunCmd) == 0 && len(c.Paths) == 1
@@ -729,8 +800,9 @@ func (s *share) resolveTarget() error {
 // applyModifiers applies the options that reshape a resolved share.
 func (s *share) applyModifiers() error {
 	c := s.cfg
-	// --full / --ro only apply to a single folder (incl. -u uploads dir).
-	if (c.Full || c.ReadOnly) && s.mode != "dir" && s.mode != "inbox" {
+	// --full / --ro only apply to a single folder (incl. -u uploads dir) — and
+	// --ro to a Syncthing invite: devices that join get a copy to receive.
+	if (c.Full || c.ReadOnly) && s.mode != "dir" && s.mode != "inbox" && !(s.mode == "syncthing" && !c.Full) {
 		return errors.New("--full/--ro apply to a folder share or -u uploads inbox")
 	}
 	if c.Zip && s.mode == "file" {
@@ -1030,7 +1102,8 @@ func (s *share) cleanup(stopReason string) {
 	if s.mtRootMounted {
 		tsUnmount(c, "") // root path we mounted for local MiroTalk / Kuma
 	}
-	stopAll(s.procs) // every managed server: run/host/room/kuma/copyparty
+	s.closeNaps()      // -d: nothing wakes from here on
+	stopAll(s.owned()) // every managed server: run/host/room/kuma/copyparty
 }
 
 // startBackends starts the servers this share fronts and wires them in.
@@ -1044,7 +1117,11 @@ func (s *share) startBackends() error {
 			return err
 		}
 		if c.Local {
-			origin := fmt.Sprintf("http://%s:%d", lanIP(), c.MirotalkPort)
+			door, err := s.doorPort(c.MirotalkPort, true)
+			if err != nil {
+				return err
+			}
+			origin := fmt.Sprintf("http://%s:%d", lanIP(), door)
 			s.roomOrigin = origin
 			var errRoom error
 			s.roomURL, errRoom = s.sealedRoomURL(origin, s.roomName)
@@ -1058,7 +1135,11 @@ func (s *share) startBackends() error {
 			if owner := rootInUse(); owner != "" {
 				return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)
 			}
-			if out, err := tsMount(c, "", c.MirotalkPort); err != nil {
+			front, err := s.frontPort(c.MirotalkPort)
+			if err != nil {
+				return err
+			}
+			if out, err := tsMount(c, "", front); err != nil {
 				return fmt.Errorf("mounting MiroTalk at the %s root failed:\n%s", verb(c), strings.TrimSpace(out))
 			}
 			s.mtRootMounted = true
@@ -1074,6 +1155,9 @@ func (s *share) startBackends() error {
 			}
 		}
 		s.roots[0].Abs = s.roomURL
+		if z := s.napOn(c.MirotalkPort); z != nil {
+			z.open(s.roomURL) // the join link is what people pass on: it wakes the room too
+		}
 		s.updateState() // re-record: join URL + child pid + root mount now exist
 	}
 
@@ -1090,7 +1174,11 @@ func (s *share) startBackends() error {
 			if owner := rootInUse(); owner != "" {
 				return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)
 			}
-			if out, err := tsMount(c, "", c.KumaPort); err != nil {
+			front, err := s.frontPort(c.KumaPort)
+			if err != nil {
+				return err
+			}
+			if out, err := tsMount(c, "", front); err != nil {
 				return fmt.Errorf("mounting Uptime Kuma at the %s root failed:\n%s", verb(c), strings.TrimSpace(out))
 			}
 			s.mtRootMounted = true
@@ -1114,7 +1202,7 @@ func (s *share) startBackends() error {
 			if !c.Quiet {
 				log.Printf("  copyparty failed to start — using native folder server:\n  %v", err)
 			}
-		} else if !c.Quiet {
+		} else if !c.Quiet && p != nil {
 			log.Printf("  ▷ folders served by copyparty (pid %d) behind tshare", p.pid())
 		}
 	} else if (s.mode == "dir" || s.mode == "inbox") && !c.NoCopyparty && s.encKey == nil && !c.Quiet {
@@ -1123,6 +1211,7 @@ func (s *share) startBackends() error {
 		log.Printf("  ℹ using built-in folder server (copyparty not found).")
 		log.Printf("     for resumable uploads/thumbnails: pip install copyparty   (check: tshare doctor)")
 	}
+	s.demandNotes()
 	return nil
 }
 
@@ -1196,7 +1285,7 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 		go s.watchDir()
 	}
 	// interactive: type options into the running share to change them live
-	if !c.daemonChild && !c.NoREPL && s.grow == nil && isatty(os.Stdin) && !c.Quiet {
+	if !c.daemonChild && !c.NoREPL && s.grow == nil && isatty(os.Stdin) && !c.Quiet && s.mode != "trust" {
 		go s.repl()
 	}
 
@@ -1210,7 +1299,7 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 	case err := <-errCh:
 		return "", err // the caller's deferred cleanup runs
 	}
-	if !c.Quiet {
+	if !c.Quiet && s.mode != "trust" { // a trust link has said why it closed
 		log.Printf("⏹  stopping (%s)…", reason)
 	}
 	// A server we launched (run/host) is what holds proxied streams open —
@@ -1219,12 +1308,13 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 	// Stop the upstream first so the drain ends at once; cleanup's stopAll is
 	// then a no-op.
 	if s.srvProxy != nil {
-		stopAll(s.procs)
+		s.closeNaps()
+		stopAll(s.owned())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	srv.Shutdown(ctx)
-	if !c.Quiet {
+	if !c.Quiet && s.mode != "trust" {
 		log.Printf("  done · %d download(s) · %d upload(s) · up %s",
 			s.dl.Load(), s.upCount.Load(), time.Since(started).Round(time.Second))
 	}
@@ -1351,17 +1441,30 @@ func (s *share) announce(port int) {
 			meta["game_join"] = gameJoin
 			meta["game_host"] = gameHost
 		}
+		if c.locked() {
+			meta["locked"] = true
+		}
+		if t := s.trust(); t != "" {
+			meta["trust"] = t
+		}
 		if t := s.getExpires(); !t.IsZero() {
 			meta["expires_at"] = t.Format(time.RFC3339)
 		}
 		j, _ := json.MarshalIndent(meta, "", "  ")
 		fmt.Println(string(j))
 	} else if c.Quiet {
-		if gameJoin != "" { // the join link is the artifact you want to pipe/send
+		switch {
+		case gameJoin != "": // the join link is the artifact you want to pipe/send
 			fmt.Println(gameJoin)
-		} else {
+		case s.mode == "trust": // and here the trust link is
+			fmt.Println(s.trust())
+		default:
 			fmt.Println(link)
 		}
+	} else if s.mode == "trust" && s.trustRows != nil {
+		// --k-trust on its own shares nothing: its card is the trust link, as
+		// `tshare r trust` prints its own
+		trustCard(os.Stdout, "passkey", s.trustRows(), "", false)
 	} else {
 		scope := "public + tailnet (funnel)"
 		if c.Tailnet {
@@ -1401,7 +1504,17 @@ func (s *share) announce(port int) {
 			fmt.Printf("  🎮 join    %s   ← send THIS to the other player\n", gameJoin)
 			fmt.Printf("  🎮 host    %s   (opens here automatically)\n", gameHost)
 		}
-		fmt.Printf("  curl       %s\n", s.curlHint())
+		if s.trustRows != nil {
+			for _, r := range s.trustRows() {
+				fmt.Printf("  %-10s %s\n", r[0], r[1])
+			}
+		}
+		if row := s.demandRow(); row != "" {
+			fmt.Printf("  on demand  %s\n", row)
+		}
+		if s.mode != "trust" {
+			fmt.Printf("  curl       %s\n", s.curlHint())
+		}
 		fmt.Printf("  scope      %-28s id        %s\n", scope, s.id)
 		fmt.Printf("  password   %-28s expires   %s\n", pw, exp)
 		fmt.Printf("  max-dl     %-28s port      %d\n", max, port)
@@ -1413,10 +1526,16 @@ func (s *share) announce(port int) {
 		fmt.Println()
 	}
 	if !c.daemonChild { // daemon child logs to a file; parent handles extras
-		if gameJoin != "" {
+		switch t := s.trust(); {
+		case gameJoin != "":
 			linkExtras(c, gameJoin) // for a game share, the JOIN link is what gets copied/QR'd
-		} else {
+		case t != "":
+			linkExtras(c, t) // and for a trust link, that: it's the one to show in person
+		default:
 			linkExtras(c, link)
+		}
+		if s.mode == "trust" && !c.JSON && !c.Quiet {
+			fmt.Printf("  Ctrl-C closes it · who is trusted: tshare k trusted\n\n")
 		}
 	}
 }
@@ -1486,6 +1605,8 @@ func (s *share) title() string {
 		return "video room"
 	case "kuma":
 		return "Uptime Kuma"
+	case "syncthing":
+		return "Syncthing · " + s.roots[0].Name
 	case "call":
 		return "video call"
 	case "multi":
@@ -1538,6 +1659,8 @@ func (s *share) describe() string {
 		return "video room → " + s.roomURL
 	case "kuma":
 		return "Uptime Kuma → " + s.kumaURL
+	case "syncthing":
+		return s.roots[0].Abs // "Syncthing invite · 2 folders: Notes, Photos"
 	case "dashboard":
 		return "dashboard (all active shares)"
 	case "call":
@@ -1566,6 +1689,11 @@ func (s *share) describe() string {
 }
 
 func (s *share) prettyURL() string {
+	if s.mode == "trust" { // --k-trust on its own: the trust link is all there is
+		if t := s.trust(); t != "" {
+			return t
+		}
+	}
 	if s.mode == "file" {
 		return s.baseURL + "/" + url.PathEscape(s.file().Name)
 	}
@@ -1610,6 +1738,8 @@ func (s *share) curlHint() string {
 		return "open " + s.baseURL + "/   (video room: " + s.roomName + ")"
 	case "kuma":
 		return "open " + s.baseURL + "/   (Uptime Kuma dashboard)"
+	case "syncthing":
+		return "curl -fsS " + auth + "'" + s.baseURL + "/join.sh' | sh   (on each device that joins)"
 	case "dashboard":
 		return "open " + s.baseURL + "/   (your shares — home screen)"
 	case "call":

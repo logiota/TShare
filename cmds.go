@@ -55,6 +55,8 @@ func cmdLs(args []string) {
 		state := "live"
 		if !recAlive(r) {
 			state = "dead"
+		} else if r.Demand != "" { // -d: asleep, waking or awake
+			state = r.Demand
 		}
 		exp := "never"
 		if !r.Expires.IsZero() {
@@ -70,6 +72,12 @@ func cmdLs(args []string) {
 		}
 		fmt.Printf("  %-8s %-6s %-6s %-5s %-9s %s\n", r.ID, r.Mode, state, dl, exp, r.URL)
 		fmt.Printf("  %-8s → %s\n", "", r.Target)
+		if r.Trust != "" && r.Trust != r.URL { // --k-trust on a share: the link to show in person, while it's good
+			fmt.Printf("  %-8s 🔑 trust link: %s\n", "", r.Trust)
+		}
+		if r.Mesh != "" { // --r-trust: the address on offer, and the code to send it
+			fmt.Printf("  %-8s 📡 %s · code %s\n", "", r.Mesh, r.MeshCode)
+		}
 	}
 }
 

@@ -85,6 +85,7 @@ Things to try once it's connected:
 - *What am I sharing right now? Stop anything that's been downloaded.*
 - *Give me a link where Sam can upload the photos into `~/Shared/inbox`, for one day.*
 - *Share my Ollama with a password, only the `gemma4` model, for a day.* (`extra_args: ["--ollama", "--ollama-models", "gemma4"]`)
+- *Make an invite so my laptop can sync `~/Notes` with this machine's Syncthing, for one device.* (`path: "~/Notes"`, `extra_args: ["--syncthing", "-n", "1"]`)
 
 ## Safety
 
@@ -92,7 +93,8 @@ tshare's links are public unless you make them otherwise, so an agent with this 
 
 - **You fence it, not the agent.** `--allow`, `--tailnet-only`, `--read-only` and `--allow-run` live in your client config, outside anything the agent can edit.
 - **Short-lived by default.** Agent shares expire in a day unless the agent explicitly asks for longer.
-- **No code execution by proxy.** Flags that choose a program to run (`--copyparty-bin`, `--tailscale-bin`, `--yt-args` — yt-dlp's own `--exec` runs commands — and the config-loading ones) are refused, and publishing an app folder needs `--allow-run`.
+- **No code execution by proxy.** Flags that choose a program to run (`--copyparty-bin`, `--tailscale-bin`, `--d-start` and `--d-stop`, `--yt-args` — yt-dlp's own `--exec` runs commands — and the config-loading ones) are refused, and publishing an app folder needs `--allow-run`.
+- **Syncthing stays yours.** An agent can't say which Syncthing tshare talks to or with what key (`--syncthing-url`, `--syncthing-key` are refused), and with `--allow` set it can only make an invite to a folder inside the fence, never to every folder Syncthing has.
 - **No accidental mass-stop.** `share_stop` only takes the exact id of a running share; the `all` / `--all` / prefix shortcuts that `tshare rm` accepts from a person are refused.
 - **Nothing hidden.** Every share an agent makes appears in `tshare ls`, `tshare gui` and the dashboard, and stops with `tshare rm <id>`.
 
@@ -114,7 +116,9 @@ Everything the MCP server does is a plain tshare command, and each one has machi
 | One share's live stats | `tshare info <id>` | JSON |
 | Change a running share | `tshare set <id> -p <pw> -e <dur> -n <N>` | a confirmation line |
 | Stop a share | `tshare rm <id>` | a confirmation line |
-| Every option, explained | `tshare -w \| cat` | the full option list as text |
+| An app that only runs while its link is in use | `tshare run -b --json -d [idle] -- <cmd…>` | the state, with `on_demand` (`asleep`, `waking`, `awake`) and `start_ms`, how long it takes to start; also in `tshare ls --json`. Without `-d` the app starts at once and is stopped after 90 idle minutes all the same (the next request to the link starts it again, and is held until it is up); `-d never` keeps it up for as long as the share |
+| Pair this machine's Syncthing with another device | `tshare syncthing -b --json [folder…]` here; on the other device `tshare syncthing join <link> [dir]` (or `curl -fsS <link>join.sh \| sh`) | the state, as for any share; `join` prints what it added, and exits non-zero if it couldn't |
+| Every platform, type of share and option, a line each | `tshare -w \| cat` | the three steps as text: key, name, flag and what it does |
 
 Errors go to stderr prefixed `tshare:`, with a non-zero exit (1 for a failed share, 2 for bad flags). Always pass `-b`: without it a share runs in the foreground until the process is killed.
 

@@ -60,14 +60,15 @@ const tmuxSession = "tshare"
 
 // srvSpec describes a server to launch.
 type srvSpec struct {
-	name string        // label: log file, tmux window, messages
-	dir  string        // working dir ("" = inherit)
-	env  []string      // extra environment (KEY=VAL)
-	argv []string      // command + args
-	port int           // >0: bind/health-check this port (also passed as $PORT); 0: auto-detect
-	wait time.Duration // readiness deadline (0 = 60s)
-	tmux bool          // user-facing server: may run in the shared tmux session (--tmux)
-	tee  bool          // also echo its output to our stderr (unless --quiet)
+	name string            // label: log file, tmux window, messages
+	dir  string            // working dir ("" = inherit)
+	env  []string          // extra environment (KEY=VAL)
+	argv []string          // command + args
+	port int               // >0: bind/health-check this port (also passed as $PORT); 0: auto-detect
+	wait time.Duration     // readiness deadline (0 = 60s)
+	tmux bool              // user-facing server: may run in the shared tmux session (--tmux)
+	tee  bool              // also echo its output to our stderr (unless --quiet)
+	born func(*serverProc) // called with the server as soon as it exists, before it is ready (-d)
 }
 
 // serverProc is a launched server tshare owns and must stop on share exit.
@@ -135,6 +136,9 @@ func (s *share) launchServer(sp srvSpec) (*serverProc, error) {
 		go func() { p.err = cmd.Wait(); lf.Close(); close(p.done) }()
 	}
 
+	if sp.born != nil {
+		sp.born(p)
+	}
 	if err := s.awaitReady(p, sp.wait); err != nil {
 		p.stop()
 		return nil, err
@@ -472,6 +476,23 @@ func setupServer(c *config, s *share) error {
 	s.srvURL = c.Paths[0]
 	s.roots = []rootEnt{{Name: u.Host, Abs: c.Paths[0]}} // placeholder for shared code
 	s.srvProxy = newProxy(u, c, "upstream", false)
+	if c.DStart != "" || c.DStop != "" { // -d: a server these commands start and stop
+		if c.demandOff() {
+			return errNeverWithCommands
+		}
+		if c.DStart == "" || c.DStop == "" {
+			return errors.New("on demand needs both: --d-start '<cmd>' to start that server and --d-stop '<cmd>' to stop it")
+		}
+		if c.Background && !c.daemonChild { // -b: the detached child does this
+			return nil
+		}
+		z, err := s.onDemand(serviceNap(c, u))
+		if err != nil {
+			return err
+		}
+		s.srvProxy = z
+		return nil
+	}
 	// best-effort: warn (don't fail) if nothing is listening yet
 	d := net.Dialer{Timeout: 800 * time.Millisecond}
 	if conn, derr := d.Dial("tcp", hostPort(u)); derr == nil {
@@ -493,7 +514,7 @@ func setupRun(c *config, s *share) error {
 	if dir == "" {
 		dir, _ = os.Getwd()
 	}
-	// --name is an explicit label and must win over the auto-derived name
+	// --s-name is an explicit label and must win over the auto-derived name
 	// (host-<dirname> from `tshare host`, or run-<id>).
 	name := c.Name
 	if name == "" {
@@ -513,13 +534,20 @@ func setupRun(c *config, s *share) error {
 		s.roots = []rootEnt{{Name: name, Abs: strings.Join(c.RunCmd, " ")}}
 		return nil
 	}
-	if !c.Quiet {
+	launching := func() {
+		if c.Quiet {
+			return
+		}
 		how := "as a child process"
 		if s.haveTmux() {
 			how = "in tmux (attach: tmux attach -t " + tmuxSession + ")"
 		}
 		log.Printf("  ▶ launching %s %s …", strings.Join(c.RunCmd, " "), how)
 	}
+	if c.onDemand() {
+		return setupRunOnDemand(c, s, name, dir, wantPort, launching)
+	}
+	launching()
 	p, err := s.launchServer(srvSpec{name: name, dir: dir, argv: c.RunCmd, port: wantPort, tmux: true})
 	if err != nil {
 		return err
@@ -532,6 +560,52 @@ func setupRun(c *config, s *share) error {
 	s.roots = []rootEnt{{Name: name, Abs: s.srvURL}}
 	if !c.Quiet {
 		log.Printf("  ▷ %s listening on :%d — proxied over the funnel", name, p.port)
+	}
+	return nil
+}
+
+// setupRunOnDemand is `tshare run` as it is unless -d never: the command is
+// stopped when nobody is left, and started again when the link is opened.
+// (With -d, one that has been timed isn't started until then.) Its port is
+// looked for again at every start, so an app that picks its own may pick
+// another.
+func setupRunOnDemand(c *config, s *share, name, dir string, wantPort int, launching func()) error {
+	if _, err := exec.LookPath(c.RunCmd[0]); err != nil { // asleep or not, say so now
+		return fmt.Errorf("%s not found on PATH — install it (e.g. brew install %s)", c.RunCmd[0], brewSuggest(c.RunCmd[0]))
+	}
+	if !c.demandAsked() {
+		launching() // it starts now, as it always did
+	}
+	label := demandName(c.RunCmd, filepath.Base(dir), false)
+	if c.RunName != "" {
+		label = strings.TrimPrefix(c.RunName, "host-")
+	}
+	z, err := s.onDemand(napSpec{
+		name: label, key: "run " + dir + " " + strings.Join(c.RunCmd, " "), port: wantPort,
+		launch: func(born func(*serverProc)) (*serverProc, *url.URL, error) {
+			p, err := s.launchServer(srvSpec{name: name, dir: dir, argv: c.RunCmd, port: wantPort, tmux: true, born: born})
+			if err != nil {
+				return nil, nil, err
+			}
+			return p, &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", p.port)}, nil
+		},
+		proxy: func(u *url.URL) http.Handler { return newProxy(u, c, "upstream", false) },
+	})
+	if err != nil {
+		return err
+	}
+	s.mode = "server"
+	s.srvProxy = z
+	s.srvURL = strings.Join(c.RunCmd, " ") // what is behind the link: its port is only known while it is up
+	at := z.where()
+	if wantPort > 0 {
+		s.srvURL = fmt.Sprintf("http://127.0.0.1:%d", wantPort)
+	} else if at != nil && !z.asked { // started with the share: where it is now
+		s.srvURL = at.String()
+	}
+	s.roots = []rootEnt{{Name: name, Abs: s.srvURL}}
+	if at != nil && !z.asked && !c.Quiet {
+		log.Printf("  ▷ %s listening on :%s — proxied over the funnel", name, at.Port()) // when it stops is in the share's block
 	}
 	return nil
 }
@@ -553,7 +627,7 @@ func funnelUnavailable(out string) bool {
 // rest are the command (so `tshare run --port 3000 node app.js` works too).
 // Share flags may also be placed AFTER the command: a trailing run of tshare
 // flags is lifted back onto the share, so `tshare run -- node app.js --tmux
-// --name demo` behaves the same as the flags-before form.
+// --s-name demo` behaves the same as the flags-before form.
 func splitRunArgs(args []string) (flags, cmd []string) {
 	for i, a := range args {
 		if a == "--" {
@@ -588,7 +662,7 @@ func splitRunArgs(args []string) (flags, cmd []string) {
 }
 
 // trailingShareFlags detects a trailing run of tshare flags on a run command
-// (e.g. "-- node app.js --tmux --name demo") and returns them. Nothing is
+// (e.g. "-- node app.js --tmux --s-name demo") and returns them. Nothing is
 // lifted unless the run includes a flag that is unmistakably tshare's (tmux,
 // -b, --persist, …), so an app's own trailing options are left alone.
 func trailingShareFlags(cmd []string) []string {

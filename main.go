@@ -53,6 +53,10 @@ var (
 	commands   = map[string]func(args []string){}
 	defaultRun = builtinShare // bare `tshare [flags] <path>`; the full engine replaces it
 
+	// fixArgs rewrites the command line before anything reads it: the flag
+	// package has no optional values, so a flag whose value may be left out
+	// (--k-trust) gets its default written in.
+	fixArgs func(args []string) []string
 	// defineFlags declares every tshare flag on fs. The flags module sets it;
 	// without one the core knows no flags, and refuses to pass any through.
 	defineFlags func(fs *flag.FlagSet)
@@ -81,6 +85,9 @@ func register(run func(args []string), names ...string) {
 
 func main() {
 	log.SetFlags(0)
+	if fixArgs != nil { // spell out what may be left off, once, for everything that reads the arguments
+		os.Args = append(os.Args[:1:1], fixArgs(os.Args[1:])...)
+	}
 	args := os.Args[1:]
 	if len(args) > 0 {
 		if run, ok := commands[args[0]]; ok {
@@ -124,6 +131,12 @@ type stateRec struct {
 	LAN       string    `json:"lan_url,omitempty"`    // the same share reached directly on the local network
 	GameJoin  string    `json:"game_join,omitempty"`  // --gamelink: the JOIN link (child's live session id)
 	GameHost  string    `json:"game_host,omitempty"`  // --gamelink: the auto-host (#gnhost) link
+	Locked    bool      `json:"locked,omitempty"`     // --k-lock: only trusted passkeys get in
+	Trust     string    `json:"trust,omitempty"`      // --k-trust: the link that enrolls a passkey, while it's good
+	Mesh      string    `json:"mesh,omitempty"`       // --r-trust: this machine's Reticulum address (lxma://…), while it's on offer
+	MeshCode  string    `json:"mesh_code,omitempty"`  // and the code whoever sends back is trusted by
+	Demand    string    `json:"on_demand,omitempty"`  // -d: its server is asleep, waking or awake
+	StartMS   int64     `json:"start_ms,omitempty"`   // -d: how long that server takes to start (the loading bar's length)
 }
 
 // procRec is how a managed server is recorded in the share state so another
@@ -447,6 +460,9 @@ func runSelf(timeout time.Duration, args ...string) (string, error) {
 // tshare's own flags, never the private --__ markers, never the launch flags a
 // front end owns, and every value-taking flag must have its value.
 func checkCallerArgs(args []string) error {
+	if fixArgs != nil {
+		args = fixArgs(args) // read as tshare will read them: -d and --k-trust may come without a value
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") || a == "-" {
