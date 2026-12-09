@@ -22,15 +22,20 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// on demand (-d): a server tshare starts sleeps until somebody opens the link.
+// on demand: a server tshare starts runs only while somebody uses the link.
 //
 // What sleeps is a managed server: an app (run, host), copyparty behind a
 // folder, a MiroTalk room, or a service tshare is told how to start and stop
 // (-s with --d-start and --d-stop). The link is tshare itself, which stays up
-// and costs next to nothing. The first visitor wakes the server and watches a
-// bar that runs for as long as a start takes: timed at the first setup, kept
-// in ~/.tshare/startup.json, and corrected by every start since. Left alone
-// for the idle time (-d 10m), the server is stopped again: no RAM, no CPU.
+// and costs next to nothing. A visitor to a sleeping server wakes it and
+// watches a bar that runs for as long as a start takes: timed at the first
+// setup, kept in ~/.tshare/startup.json, and corrected by every start since.
+// Left alone for the idle time, the server is stopped again: no RAM, no CPU.
+//
+// It is how every such server runs. With no flag it starts with its share, as
+// it always did, and is stopped after 90 minutes with nobody there. -d [idle]
+// goes further: a server that has been timed starts asleep, and the idle time
+// can be set. -d never is the old way: up for as long as the share is.
 //
 // A nap is the door in front of one such server — an http.Handler that is
 // asleep, waking, awake or stopping. Awake, it passes requests through and
@@ -48,7 +53,7 @@ const (
 
 const (
 	wakeHeader  = "X-Tshare-Wake"     // the loading page asking how the wake is going
-	idleDefault = "10m"               // -d on its own
+	idleDefault = "90m"               // with no -d, and -d on its own
 	napRetry    = 5 * time.Second     // after a start that failed, don't try again at once
 	napAsk      = 25 * time.Second    // how long one question from the loading page is held
 	napHold     = 3 * time.Minute     // how long any other request is held
@@ -59,17 +64,34 @@ const (
 
 // -d may come without its idle time, like --k-trust without its limit: what
 // follows is the time only if it reads as one (tshare -d ~/Music, tshare -d 1h
-// ~/Music).
+// ~/Music, tshare -d never ~/Music).
 func init() {
 	for _, name := range []string{"d", "on-demand"} {
-		optionalValues[name] = optionalValue{idleDefault, func(s string) bool { _, err := idleTime(s); return err == nil }}
+		optionalValues[name] = optionalValue{idleDefault, func(s string) bool {
+			_, err := idleTime(s)
+			return err == nil || idleNever(s)
+		}}
 	}
 }
 
-// onDemand: -d, or the commands that go with it.
-func (c *config) onDemand() bool {
-	return c.OnDemand != "" || c.DStart != "" || c.DStop != ""
+// idleNever: the words that mean a server stays up, as -e never means a link does.
+func idleNever(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return s == "never" || s == "off"
 }
+
+// demandOff: -d never. What tshare starts stays up for as long as its share.
+func (c *config) demandOff() bool { return idleNever(c.OnDemand) }
+
+// demandAsked: -d was given, or the commands that go with it. Then a server
+// that has been timed starts asleep, and tshare says so where nothing sleeps.
+func (c *config) demandAsked() bool {
+	return !c.demandOff() && (strings.TrimSpace(c.OnDemand) != "" || c.DStart != "" || c.DStop != "")
+}
+
+// onDemand: a server tshare starts is stopped when nobody is there. That is
+// so unless -d never says otherwise.
+func (c *config) onDemand() bool { return !c.demandOff() }
 
 // idleFor is how long nobody may be there before the server stops.
 func (c *config) idleFor() (time.Duration, error) {
@@ -78,7 +100,7 @@ func (c *config) idleFor() (time.Duration, error) {
 	}
 	d, err := idleTime(c.OnDemand)
 	if err != nil {
-		return 0, fmt.Errorf("-d takes the time it may sit idle, a second or more (30s, 10m, 2h), not %q", c.OnDemand)
+		return 0, fmt.Errorf("-d takes the time it may sit idle, a second or more (30s, 10m, 2h), or never — not %q", c.OnDemand)
 	}
 	return d, nil
 }
@@ -108,12 +130,14 @@ type nap struct {
 	s *share
 	napSpec
 	idle   time.Duration
+	asked  bool   // -d was given: it may start asleep, and says more about itself
 	secret string // what a known visitor's cookie holds, at a front door
 
 	mu     sync.Mutex
 	state  int
 	proc   *serverProc
 	next   http.Handler
+	at     *url.URL      // where it is listening, while it is up
 	since  time.Time     // when it began waking
 	expect time.Duration // how long a start takes: the length of the bar (0: never timed)
 	turn   chan struct{} // closed when the wake or the stop under way is over
@@ -129,18 +153,22 @@ type nap struct {
 	quit   chan struct{}
 }
 
-var errClosing = errors.New("the share is closing")
+var (
+	errClosing           = errors.New("the share is closing")
+	errNeverWithCommands = errors.New("--d-start and --d-stop are how a server is put to sleep and woken: they don't go with -d never")
+)
 
-// onDemand puts a server to sleep behind the share. The first time tshare
-// meets it, it is started at once: to check that it starts at all, and to time
-// it. One that has been timed before starts asleep.
+// onDemand puts a server behind a door that can put it to sleep. It is
+// started at once, with its share — which also checks that it starts at all,
+// and times it. Only where -d was given does one that has been timed before
+// start asleep.
 func (s *share) onDemand(sp napSpec) (*nap, error) {
 	c := s.cfg
 	idle, err := c.idleFor()
 	if err != nil {
 		return nil, err
 	}
-	z := &nap{s: s, napSpec: sp, idle: idle, secret: randToken(22), used: time.Now(), quit: make(chan struct{})}
+	z := &nap{s: s, napSpec: sp, idle: idle, asked: c.demandAsked(), secret: randToken(22), used: time.Now(), quit: make(chan struct{})}
 	if t, ok := startTimeOf(sp.key); ok {
 		z.expect = t.expected()
 	}
@@ -158,12 +186,14 @@ func (s *share) onDemand(sp napSpec) (*nap, error) {
 	s.stateMu.Unlock()
 	switch {
 	case at != nil:
-		z.state, z.next = napAwake, sp.proxy(at)
+		z.state, z.next, z.at = napAwake, sp.proxy(at), at
 		say("  ▷ %s is up already: it is stopped after %s with nobody there", sp.name, spanOf(idle))
-	case z.expect > 0:
+	case z.expect > 0 && z.asked:
 		say("  💤 %s is asleep until the link is opened (it starts in about %s)", sp.name, spanOf(z.expect))
 	default:
-		say("  ⏱  starting %s once, to time it …", sp.name)
+		if z.asked {
+			say("  ⏱  starting %s once, to time it …", sp.name)
+		}
 		z.mu.Lock()
 		turn := z.wake()
 		z.mu.Unlock()
@@ -177,8 +207,10 @@ func (s *share) onDemand(sp napSpec) (*nap, error) {
 			s.stateMu.Unlock()
 			return nil, err
 		}
-		say("  ⏱  %s took %s to start: that is how long its loading bar runs", sp.name, spanOf(took))
-		say("  💤 on demand: it is stopped after %s with nobody there, and the next visitor starts it", spanOf(idle))
+		if z.asked {
+			say("  ⏱  %s took %s to start: that is how long its loading bar runs", sp.name, spanOf(took))
+			say("  💤 on demand: it is stopped after %s with nobody there, and the next visitor starts it", spanOf(idle))
+		}
 	}
 	s.recordNow()
 	go z.watch(idle / 4)
@@ -191,7 +223,8 @@ func (z *nap) wake() chan struct{} {
 	z.state, z.since, z.err = napWaking, time.Now(), nil
 	turn := make(chan struct{})
 	z.turn = turn
-	go z.rouse(turn, z.since, z.wakes > 0 || z.expect > 0)
+	// the start that comes with the share is the share's to announce; a wake is ours
+	go z.rouse(turn, z.since, z.wakes > 0 || z.asked && z.expect > 0)
 	return turn
 }
 
@@ -212,9 +245,9 @@ func (z *nap) rouse(turn chan struct{}, began time.Time, say bool) {
 	var dead *serverProc
 	if err != nil {
 		dead, z.proc = z.proc, nil
-		z.state, z.next, z.err, z.failed = napAsleep, nil, err, time.Now()
+		z.state, z.next, z.at, z.err, z.failed = napAsleep, nil, nil, err, time.Now()
 	} else {
-		z.state, z.proc, z.next, z.used = napAwake, p, z.proxy(at), time.Now()
+		z.state, z.proc, z.next, z.at, z.used = napAwake, p, z.proxy(at), at, time.Now()
 		z.wakes++
 		z.expect = learnStartTime(z.key, z.name, took).expected()
 	}
@@ -314,7 +347,7 @@ func (z *nap) check() {
 		return
 	}
 	p := z.proc
-	z.state, z.proc, z.next = napStopping, nil, nil
+	z.state, z.proc, z.next, z.at = napStopping, nil, nil, nil
 	turn := make(chan struct{})
 	z.turn = turn
 	z.mu.Unlock()
@@ -381,7 +414,7 @@ func (z *nap) enter() (next http.Handler, turn chan struct{}, err error) {
 	}
 	if z.state == napAwake && z.proc != nil && z.proc.exited() { // it died since the last look
 		dead := z.proc
-		z.state, z.proc, z.next = napAsleep, nil, nil
+		z.state, z.proc, z.next, z.at = napAsleep, nil, nil, nil
 		go z.s.disown(dead)
 	}
 	switch z.state {
@@ -405,6 +438,20 @@ func (z *nap) leave() {
 	z.busy--
 	z.used = time.Now()
 	z.mu.Unlock()
+}
+
+// where is the address the server listens on now: nil while it is asleep.
+func (z *nap) where() *url.URL {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return z.at
+}
+
+// running is its process, while it has one.
+func (z *nap) running() *serverProc {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return z.proc
 }
 
 // peek is the way in for a stranger at a front door: through while the server
@@ -755,7 +802,11 @@ func (s *share) demandRow() string {
 	if expect > 0 {
 		row += " · starts in " + spanOf(expect)
 	}
-	return row + " · stops after " + spanOf(idle) + " idle"
+	row += " · stops after " + spanOf(idle) + " idle"
+	if !z.asked { // nobody asked for it: say how it is turned off
+		row += " (-d never: stays up)"
+	}
+	return row
 }
 
 // demandNote is the same for a line of text: " · 💤 asleep".
@@ -809,7 +860,10 @@ func (s *share) owned() []*serverProc {
 // demandFits vets the on-demand flags against what is being shared.
 func (s *share) demandFits() error {
 	c := s.cfg
-	if !c.onDemand() {
+	if c.demandOff() {
+		if c.DStart != "" || c.DStop != "" {
+			return errNeverWithCommands
+		}
 		return nil
 	}
 	if _, err := c.idleFor(); err != nil {
@@ -823,10 +877,10 @@ func (s *share) demandFits() error {
 }
 
 // demandNotes says so when -d was asked for and nothing sleeps, or when what
-// sleeps can be woken by anyone.
+// sleeps can be woken by anyone. Where nobody asked, there is nothing to say.
 func (s *share) demandNotes() {
 	c := s.cfg
-	if !c.onDemand() || c.Quiet {
+	if !c.demandAsked() || c.Quiet {
 		return
 	}
 	if len(s.napList()) == 0 {

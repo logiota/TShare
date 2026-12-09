@@ -477,6 +477,9 @@ func setupServer(c *config, s *share) error {
 	s.roots = []rootEnt{{Name: u.Host, Abs: c.Paths[0]}} // placeholder for shared code
 	s.srvProxy = newProxy(u, c, "upstream", false)
 	if c.DStart != "" || c.DStop != "" { // -d: a server these commands start and stop
+		if c.demandOff() {
+			return errNeverWithCommands
+		}
 		if c.DStart == "" || c.DStop == "" {
 			return errors.New("on demand needs both: --d-start '<cmd>' to start that server and --d-stop '<cmd>' to stop it")
 		}
@@ -531,16 +534,20 @@ func setupRun(c *config, s *share) error {
 		s.roots = []rootEnt{{Name: name, Abs: strings.Join(c.RunCmd, " ")}}
 		return nil
 	}
-	if c.onDemand() {
-		return setupRunOnDemand(c, s, name, dir, wantPort)
-	}
-	if !c.Quiet {
+	launching := func() {
+		if c.Quiet {
+			return
+		}
 		how := "as a child process"
 		if s.haveTmux() {
 			how = "in tmux (attach: tmux attach -t " + tmuxSession + ")"
 		}
 		log.Printf("  ▶ launching %s %s …", strings.Join(c.RunCmd, " "), how)
 	}
+	if c.onDemand() {
+		return setupRunOnDemand(c, s, name, dir, wantPort, launching)
+	}
+	launching()
 	p, err := s.launchServer(srvSpec{name: name, dir: dir, argv: c.RunCmd, port: wantPort, tmux: true})
 	if err != nil {
 		return err
@@ -557,12 +564,17 @@ func setupRun(c *config, s *share) error {
 	return nil
 }
 
-// setupRunOnDemand is `tshare run -d`: the command is started when the link is
-// opened and stopped when nobody is left. Its port is looked for again at
-// every start, so an app that picks its own may pick another.
-func setupRunOnDemand(c *config, s *share, name, dir string, wantPort int) error {
+// setupRunOnDemand is `tshare run` as it is unless -d never: the command is
+// stopped when nobody is left, and started again when the link is opened.
+// (With -d, one that has been timed isn't started until then.) Its port is
+// looked for again at every start, so an app that picks its own may pick
+// another.
+func setupRunOnDemand(c *config, s *share, name, dir string, wantPort int, launching func()) error {
 	if _, err := exec.LookPath(c.RunCmd[0]); err != nil { // asleep or not, say so now
 		return fmt.Errorf("%s not found on PATH — install it (e.g. brew install %s)", c.RunCmd[0], brewSuggest(c.RunCmd[0]))
+	}
+	if !c.demandAsked() {
+		launching() // it starts now, as it always did
 	}
 	label := demandName(c.RunCmd, filepath.Base(dir), false)
 	if c.RunName != "" {
@@ -585,10 +597,16 @@ func setupRunOnDemand(c *config, s *share, name, dir string, wantPort int) error
 	s.mode = "server"
 	s.srvProxy = z
 	s.srvURL = strings.Join(c.RunCmd, " ") // what is behind the link: its port is only known while it is up
+	at := z.where()
 	if wantPort > 0 {
 		s.srvURL = fmt.Sprintf("http://127.0.0.1:%d", wantPort)
+	} else if at != nil && !z.asked { // started with the share: where it is now
+		s.srvURL = at.String()
 	}
 	s.roots = []rootEnt{{Name: name, Abs: s.srvURL}}
+	if at != nil && !z.asked && !c.Quiet {
+		log.Printf("  ▷ %s listening on :%s — proxied over the funnel", name, at.Port()) // when it stops is in the share's block
+	}
 	return nil
 }
 

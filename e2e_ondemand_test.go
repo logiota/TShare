@@ -156,6 +156,10 @@ func TestE2EOnDemandFolderAndService(t *testing.T) {
 	if code == 0 || !strings.Contains(out, "-s <url>") {
 		t.Errorf("--d-start with a file: exit %d\n%s", code, out)
 	}
+	_, out, code = e.tryShare(nil, "-l", "-s", upstream, "-d", "never", "--d-start", start, "--d-stop", stop)
+	if code == 0 || !strings.Contains(out, "don't go with -d never") {
+		t.Errorf("--d-start with -d never: exit %d\n%s", code, out)
+	}
 	// where nothing sleeps, -d says so and the share is a share
 	plain := e.share("-l", "-d", "--no-copyparty", e.file("g.txt", "g"))
 	code, body = httpGet(plain.URL)
@@ -163,4 +167,98 @@ func TestE2EOnDemandFolderAndService(t *testing.T) {
 	if log := e.shareLog(plain.ID); !strings.Contains(log, "nothing here sleeps") {
 		t.Errorf("-d on a file should say nothing sleeps:\n%s", log)
 	}
+	// and where nobody asked, there is nothing to say: a file is a file, a server somebody else runs is theirs
+	quiet := e.share("-l", "--no-copyparty", e.file("h.txt", "h"))
+	theirs := e.share("-l", "-s", upstream)
+	for _, r := range []stateRec{quiet, theirs} {
+		rec, _ := e.state(r.ID)
+		if log := e.shareLog(r.ID); rec.Demand != "" || strings.Contains(log, "-d ") || strings.Contains(log, "on demand") {
+			t.Errorf("a share with nothing to stop shouldn't speak of on demand (%q):\n%s", rec.Demand, log)
+		}
+	}
+}
+
+// With no -d at all, what tshare starts is still stopped when nobody uses it:
+// after 90 minutes. It starts with its share as it always did — timed before
+// or not — and -d never keeps it up for as long as the share. (The stop itself
+// is the one -d makes, which the tests above wait for.)
+func TestE2EOnDemandIsTheDefault(t *testing.T) {
+	e := newEnv(t)
+	state := func(id string) stateRec { rec, _ := e.state(id); return rec }
+
+	for round, why := range []string{"never timed", "timed before"} {
+		r := e.share("run", "-l", "--", "webapp")
+		rec := state(r.ID)
+		if rec.Demand != "awake" || len(rec.Procs) != 1 || !alive(rec.Procs[0].Pid) {
+			t.Fatalf("%s: an app starts with its share: %+v", why, rec)
+		}
+		if !strings.Contains(rec.Target, "http://127.0.0.1:") {
+			t.Errorf("%s: the record should say where the app is: %q", why, rec.Target)
+		}
+		code, body := httpGet(strings.TrimSuffix(r.URL, "/") + "/x")
+		expect(t, "the app behind the link", status(code, body), "200 hello from webapp /x")
+		log := e.shareLog(r.ID)
+		for _, want := range []string{"▶ launching webapp", "listening on :"} {
+			if !strings.Contains(log, want) {
+				t.Errorf("%s: the share should say %q:\n%s", why, want, log)
+			}
+		}
+		for _, not := range []string{"to time it", "asleep until", "⏰ waking"} {
+			if strings.Contains(log, not) {
+				t.Errorf("%s: nobody asked for -d, so no %q:\n%s", why, not, log)
+			}
+		}
+		pid := rec.Procs[0].Pid
+		e.ok("rm", r.ID)
+		eventually(t, "the app to stop with its share", 10*time.Second, func() bool { return !alive(pid) })
+		if round == 0 {
+			if times, _ := os.ReadFile(filepath.Join(e.home, ".tshare", "startup.json")); !strings.Contains(string(times), `"name": "webapp"`) {
+				t.Errorf("the start is timed all the same, for the bar a later visitor sees: %s", times)
+			}
+		}
+	}
+
+	// in a terminal, the share's block says when it stops, and how to keep it up
+	fg := e.start("run", "-l", "--no-qr", "--no-copy", "--no-notify", "--no-open", "--", "webapp")
+	if row := fg.waitFor(t, "on demand "); !strings.Contains(row, "webapp is up") || !strings.Contains(row, "stops after 1h30m idle (-d never: stays up)") {
+		t.Errorf("the share's block: %q", row)
+	}
+	fg.kill()
+
+	// -d never: the app is the share's for as long as it lives, with no door in front
+	k := e.share("run", "-l", "-d", "never", "--", "webapp")
+	rec := state(k.ID)
+	if rec.Demand != "" || len(rec.Procs) != 1 || !alive(rec.Procs[0].Pid) {
+		t.Fatalf("-d never: up, and not on demand: %+v", rec)
+	}
+	code, body := httpGet(k.URL)
+	expect(t, "the app with -d never", status(code, body), "200 hello from webapp /")
+	if log := e.shareLog(k.ID); strings.Contains(log, "stops after") || strings.Contains(log, "on demand") {
+		t.Errorf("-d never shouldn't speak of stopping:\n%s", log)
+	}
+	e.ok("rm", k.ID)
+
+	// a folder's copyparty: the same
+	cp := filepath.Join(e.fakes, "cp-stand-in")
+	os.WriteFile(cp, []byte(fmt.Sprintf("#!/bin/sh\nTSHARE_FAKE=copyparty exec '%s' \"$@\"\n", e2eSelf)), 0o755)
+	dir := filepath.Join(e.work, "Music")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o644)
+	f := e.share("-l", "--copyparty-bin", cp, dir)
+	rec = state(f.ID)
+	if rec.Demand != "awake" || len(rec.Procs) != 1 || !strings.Contains(rec.Target, "copyparty") {
+		t.Fatalf("a folder's copyparty starts with its share: %+v", rec)
+	}
+	if code, body := httpGet(f.URL); code != 200 || !strings.HasPrefix(body, "copyparty lists /") {
+		t.Errorf("the folder: %d %q", code, body)
+	}
+	if log := e.shareLog(f.ID); !strings.Contains(log, "folders served by copyparty (pid ") {
+		t.Errorf("the share should say what serves the folder, as before:\n%s", log)
+	}
+	e.ok("rm", f.ID)
+	n := e.share("-l", "-d", "never", "--copyparty-bin", cp, dir)
+	if rec = state(n.ID); rec.Demand != "" || len(rec.Procs) != 1 {
+		t.Errorf("a folder with -d never: %+v", rec)
+	}
+	e.ok("rm", n.ID)
 }

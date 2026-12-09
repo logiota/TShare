@@ -118,7 +118,7 @@ func (a *nodeApp) start(s *share) error {
 	case "app":
 		if !c.Quiet {
 			log.Printf("  ▷ reusing %s already running on :%d", a.name, port)
-			if c.onDemand() && a.sleeps() {
+			if c.demandAsked() && a.sleeps() {
 				log.Printf("  ⚠ -d: this share didn't start it, so it stays up")
 			}
 		}
@@ -134,9 +134,9 @@ func (a *nodeApp) start(s *share) error {
 		env = append(env, fmt.Sprintf("UPTIME_KUMA_PORT=%d", port)) // Kuma's own port var
 	}
 	spec := srvSpec{name: a.key + "-" + s.id, dir: a.dir(c), env: env, argv: a.run, port: port, tmux: true}
-	if c.onDemand() && a.sleeps() { // -d: it starts when the link is opened (see the front door, ondemand.go)
+	if c.onDemand() && a.sleeps() { // stopped when nobody is there, started by who opens the link (see the front door, ondemand.go)
 		at := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
-		_, err := s.onDemand(napSpec{
+		z, err := s.onDemand(napSpec{
 			name: a.name, key: a.key, port: port,
 			launch: func(born func(*serverProc)) (*serverProc, *url.URL, error) {
 				sp := spec
@@ -147,7 +147,17 @@ func (a *nodeApp) start(s *share) error {
 			// the visitor's Host goes through, as it does when Tailscale mounts the app itself
 			proxy: func(u *url.URL) http.Handler { return newProxy(u, c, a.name, true) },
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		if p := z.running(); p != nil && !z.asked && !c.Quiet { // started with the share, and said as it always was
+			where := "log " + p.logPath
+			if p.tmuxWin != "" {
+				where = "tmux attach -t " + tmuxSession
+			}
+			log.Printf("  ▷ %s up on :%d (native, %s)", a.name, port, where)
+		}
+		return nil
 	}
 	p, err := s.launchServer(spec)
 	if err != nil {

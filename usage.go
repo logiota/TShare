@@ -281,22 +281,25 @@ WEBSITES & APPS
       --dir <path>        working directory for 'tshare run' (else current dir)
 
 ON DEMAND
-  A server tshare starts can sleep until somebody opens the link: an app (run,
-  host), copyparty behind a folder, a MiroTalk --room. The link is tshare, which
-  stays up and costs next to nothing. The first visitor wakes the server and
-  watches a loading bar that runs as long as a start takes — timed at the first
-  setup, and corrected by every start since. Apps and scripts are held instead,
-  and only see a slow first reply. Left alone, the server is stopped again: no
-  RAM, no CPU.
-    tshare run -d --port 8096 -- jellyfin    Jellyfin, only while somebody watches
-    tshare -d 1h ~/Music                     copyparty, until the folder sat closed for 1h
-    tshare -d --room                         MiroTalk, only while the room is in use
+  A server tshare starts runs only while its link is used: an app (run, host),
+  copyparty behind a folder, a MiroTalk --room. It starts with the share, and
+  is stopped after 90 minutes with nobody there: no RAM, no CPU. The link is
+  tshare, which stays up and costs next to nothing. The next visitor wakes the
+  server and watches a loading bar that runs as long as a start takes — timed
+  at its first start, and corrected by every start since. Apps and scripts are
+  held instead, and only see a slow first reply.
+    tshare run --port 8096 -- jellyfin       Jellyfin, stopped after 90 idle minutes
+    tshare run -d --port 8096 -- jellyfin    …and not started until somebody watches
+    tshare -d 10m ~/Music                    copyparty, until the folder sat closed for 10m
+    tshare -d never --room                   MiroTalk, up for as long as the share
     tshare -s http://localhost:8096 -d --d-start 'docker start jellyfin' \
            --d-stop 'docker stop jellyfin'   a server something else runs
-  -d, --on-demand [idle]  sleep until the link is opened: its server starts for
-                          the first visitor, and stops after this long with
-                          nobody there (10m). An open page, a stream or a
+  -d, --on-demand [idle]  sleep until the link is opened: a server that has
+                          started here before isn't started until its first
+                          visitor. It stops after this long with nobody there
+                          (90m, as without -d). An open page, a stream or a
                           download is somebody.
+                          -d never: it stays up for as long as the share
       --d-start <cmd>     the command that starts it (with -s): for a server
                           tshare doesn't run itself — a container, a service
       --d-stop <cmd>      the command that stops it again (with -s)

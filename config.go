@@ -106,7 +106,7 @@ type config struct {
 
 	// on demand (ondemand.go): a server tshare starts sleeps until the link is
 	// opened, and is stopped again when nobody is left.
-	OnDemand string // -d [idle]: on, and stopped after this long with nobody there (10m)
+	OnDemand string // -d [idle]: asleep until the link is opened, stopped after this long with nobody there; "": stopped after 90m; never: stays up
 	DStart   string // --d-start <cmd>: with -s, the command that starts that server
 	DStop    string // --d-stop <cmd>: and the one that stops it
 

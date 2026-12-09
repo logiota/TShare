@@ -136,7 +136,7 @@ func startCopyparty(s *share) (*serverProc, error) {
 	}
 	// keepHost: copyparty builds its links from the visitor's Host header
 	proxy := func(u *url.URL) http.Handler { return newProxy(u, c, "folder backend", true) }
-	if c.onDemand() { // -d: it starts when the folder is opened, on whatever port is free then
+	if c.onDemand() { // stopped when the folder sits closed, started when it is opened — on whatever port is free then
 		z, err := s.onDemand(napSpec{
 			name: s.roots[0].Name, key: "copyparty", proxy: proxy,
 			launch: func(born func(*serverProc)) (*serverProc, *url.URL, error) { return launchCopyparty(s, inv, born) },
@@ -146,6 +146,9 @@ func startCopyparty(s *share) (*serverProc, error) {
 		}
 		s.cpProxy = z
 		s.recordNow() // the record says copyparty, and asleep or awake
+		if p := z.running(); p != nil && !z.asked {
+			return p, nil // started with the share, as it always was
+		}
 		return nil, nil
 	}
 	p, target, err := launchCopyparty(s, inv, nil)
