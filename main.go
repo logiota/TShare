@@ -61,6 +61,14 @@ var (
 	// without one the core knows no flags, and refuses to pass any through.
 	defineFlags func(fs *flag.FlagSet)
 
+	// bootTimeOf asks the kernel when this machine started, where a build has
+	// a way to (boot_darwin.go). main.go alone runs sysctl(8) for it on a Mac.
+	bootTimeOf func() (time.Time, bool)
+
+	// helpFor prints the help for one word (a command's name); the help module
+	// sets it, and `tshare <command> --help` asks it.
+	helpFor func(word string)
+
 	// loginAgent is the macOS login agent that brings --persist shares back
 	// after a reboot, filled in by the agent module; nil when it isn't built in.
 	loginAgent *agentHooks
@@ -73,6 +81,9 @@ type agentHooks struct {
 	ForPersist func(quiet bool) // install it on first --persist, saying what it did
 }
 
+// ownHelp is the commands that answer --help themselves.
+var ownHelp = map[string]bool{"r": true, "rns": true, "k": true, "key": true, "keys": true, "passkey": true, "passkeys": true, "help": true}
+
 // register binds a subcommand handler to one or more first-argument names.
 func register(run func(args []string), names ...string) {
 	for _, n := range names {
@@ -80,8 +91,12 @@ func register(run func(args []string), names ...string) {
 			panic("tshare: command registered twice: " + n)
 		}
 		commands[n] = run
+		canonical[n] = names[0]
 	}
 }
+
+// canonical is the first of a command's names, for each of them: ls for list.
+var canonical = map[string]string{}
 
 func main() {
 	log.SetFlags(0)
@@ -91,6 +106,11 @@ func main() {
 	args := os.Args[1:]
 	if len(args) > 0 {
 		if run, ok := commands[args[0]]; ok {
+			// `tshare ollama --help` is about ollama, not the whole help
+			if helpFor != nil && len(args) == 2 && (args[1] == "--help" || args[1] == "-h") && !ownHelp[args[0]] {
+				helpFor(args[0])
+				return
+			}
 			run(args[1:])
 			return
 		}
@@ -194,6 +214,12 @@ var (
 // in which case callers fall back to the plain pid check).
 func bootTime() time.Time {
 	bootOnce.Do(func() {
+		if bootTimeOf != nil {
+			if t, ok := bootTimeOf(); ok {
+				bootAt = t
+				return
+			}
+		}
 		if runtime.GOOS == "darwin" {
 			// kern.boottime: "{ sec = 1789000000, usec = 0 } Tue Sep  9 ..."
 			out, err := exec.Command("sysctl", "-n", "kern.boottime").Output()

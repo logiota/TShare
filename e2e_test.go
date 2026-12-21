@@ -119,6 +119,14 @@ func fakeTool(role string, args []string) int {
 				port = args[i+1]
 			}
 		}
+		// who was started, and when: "<pid> <unix nanoseconds>" a line
+		if f, err := os.OpenFile(filepath.Join(dir, "cp-started"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			fmt.Fprintf(f, "%d %d\n", os.Getpid(), time.Now().UnixNano())
+			f.Close()
+		}
+		if d, err := time.ParseDuration(os.Getenv("FAKE_CP_SLOW")); err == nil { // slow to come up, as the real one is
+			time.Sleep(d)
+		}
 		ln, err := net.Listen("tcp", "127.0.0.1:"+port)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -166,6 +174,27 @@ func fakeTailscale(dir string, args []string) int {
 	case len(args) < 2 || (args[0] != "funnel" && args[0] != "serve"):
 		return 2
 	}
+	if d, err := time.ParseDuration(os.Getenv("FAKE_TS_SLOW")); err == nil { // a mount takes its time, as the real one does
+		time.Sleep(d)
+	}
+	if os.Getenv("FAKE_TS_DOWN") != "" {
+		fmt.Fprintln(os.Stderr, "failed to connect to local Tailscale service; is Tailscale running?")
+		return 1
+	}
+	if os.Getenv("FAKE_TS_NO_OFF") != "" && args[len(args)-1] == "off" { // mounts, but can't take one down
+		fmt.Fprintln(os.Stderr, "another client is changing the serve config; please try again")
+		return 1
+	}
+	defer func() { // when each mount or unmount was over: "<verb> <unix nanoseconds> <on|off>" a line
+		if f, err := os.OpenFile(filepath.Join(dir, "mount-times"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			what := "on"
+			if args[len(args)-1] == "off" {
+				what = "off"
+			}
+			fmt.Fprintf(f, "%s %d %s\n", args[0], time.Now().UnixNano(), what)
+			f.Close()
+		}
+	}()
 	if args[0] == "funnel" && os.Getenv("FAKE_TS_NO_FUNNEL") != "" {
 		fmt.Fprintln(os.Stderr, "Funnel is not enabled on your tailnet. To enable, visit the admin console.")
 		return 1

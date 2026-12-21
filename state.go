@@ -70,13 +70,26 @@ func (s *share) saveState(port int) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.lastPort = port
-	if s.id == "" { // a share with no id has no record (only tests build one)
+	if s.id == "" || s.stateGone { // a share with no id has no record (only tests build one)
 		return nil
 	}
 	err := writeJSON(stateFile(s.id), s.stateRec(port))
 	s.lastStateWrite = time.Now()
 	s.stateDirty = false
 	return err
+}
+
+// dropState removes the share's record for good. Whatever is still winding
+// down — a server that was starting, a download that just ended — can't write
+// it back: a record that reappeared after its share was gone made `tshare ls`
+// show a share that wasn't there.
+func (s *share) dropState() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.stateGone = true
+	if s.id != "" {
+		os.Remove(stateFile(s.id))
+	}
 }
 
 // updateState keeps the on-disk state fresh for `ls`/`info` but throttles the
@@ -93,7 +106,7 @@ func (s *share) updateState() {
 
 // flushStateLocked writes the state file; caller must hold stateMu.
 func (s *share) flushStateLocked() {
-	if !s.stateDirty || s.id == "" {
+	if !s.stateDirty || s.id == "" || s.stateGone {
 		return
 	}
 	writeJSON(stateFile(s.id), s.stateRec(s.lastPort))
@@ -215,9 +228,18 @@ func daemonize(s *share) error {
 	// a share that launches a server first (run/host/--room/--kuma) only writes
 	// state once that server is up; a child that dies is detected immediately
 	// below, so a healthy-but-slow start is never reported as a failure.
+	// Looked for often at first: a file share is up in a few milliseconds, and
+	// a fixed tenth of a second made every background share cost that much.
 	sf := stateFile(s.id)
-	for i := 0; i < 600; i++ {
-		time.Sleep(100 * time.Millisecond)
+	delay, deadline := 2*time.Millisecond, time.Now().Add(60*time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-exited:
+		case <-time.After(delay):
+		}
+		if delay < 100*time.Millisecond {
+			delay *= 2
+		}
 		b, err := os.ReadFile(sf)
 		var rec stateRec
 		// only state published by THIS child means it's up — a leftover file

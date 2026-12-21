@@ -77,6 +77,39 @@ func tsMount(c *config, mount string, port int) (string, error) {
 
 // tsUnmount removes a funnel/serve mount. Most callers are best-effort
 // cleanup and ignore the result; `tshare cleanup` checks it.
+// tsMounted is what Tailscale serves now, as "<port>/<path>" ("443/" is the
+// root): one question to it, where taking several mounts down is one each.
+// ok is false when it can't be asked.
+func tsMounted(c *config) (mounts map[string]bool, ok bool) {
+	bin, err := tsBin(c)
+	if err != nil {
+		return nil, false
+	}
+	out, err := exec.Command(bin, "serve", "status", "--json").Output()
+	if err != nil {
+		return nil, false
+	}
+	var st struct {
+		Web map[string]struct {
+			Handlers map[string]json.RawMessage
+		}
+	}
+	if json.Unmarshal(out, &st) != nil {
+		return nil, false
+	}
+	mounts = map[string]bool{}
+	for hostPort, web := range st.Web {
+		_, port, err := net.SplitHostPort(hostPort)
+		if err != nil {
+			return nil, false // not what was expected: better to ask for each mount
+		}
+		for path := range web.Handlers {
+			mounts[port+"/"+strings.TrimPrefix(path, "/")] = true
+		}
+	}
+	return mounts, true
+}
+
 func tsUnmount(c *config, mount string) error {
 	bin, err := tsBin(c)
 	if err != nil {

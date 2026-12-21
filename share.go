@@ -67,10 +67,16 @@ type share struct {
 	dl             atomic.Int64
 	upCount        atomic.Int64
 	shutdown       chan string
+	sig            chan os.Signal // SIGINT and SIGTERM, from the first moment (trapSignals)
+	halt           chan struct{}  // closed when one arrives before the share is serving
+	haltSig        os.Signal      // which one; read only after halt is closed
+	serving        chan struct{}  // closed when serve has taken the signals over
+	engine         *engineStart   // a folder's own server, started while Tailscale is asked for the link
 	stateMu        sync.Mutex
 	lastPort       int
 	lastStateWrite time.Time // throttle for state-file writes
 	stateDirty     bool
+	stateGone      bool // the record was removed for good (dropState): nothing writes it again
 	probeMu        sync.Mutex
 	lastProbe      time.Time
 	probeHeld      int
@@ -191,6 +197,10 @@ func cmdShare(args []string) {
 	if err := parseArgs(args, c); err != nil {
 		os.Exit(2)
 	}
+	if len(args) == 0 && c.nothingToShare() { // tshare alone: what is shared now, and where to go from here
+		overview()
+		return
+	}
 	if c.WebWiz { // optional front end: present only when tui.go is built in
 		if run := commands["webwiz"]; run != nil {
 			run(args)
@@ -216,8 +226,86 @@ func cmdShare(args []string) {
 		}
 	}
 	if err := runShare(c); err != nil {
+		var h errHalted
+		if errors.As(err, &h) { // stopped by a signal while it was starting: everything is undone, nothing failed
+			if !c.Quiet && !c.JSON {
+				log.Printf("⏹  %v", err)
+			}
+			code := 1
+			if n, ok := h.sig.(syscall.Signal); ok {
+				code = 128 + int(n)
+			}
+			os.Exit(code)
+		}
 		log.Fatalf("tshare: %v", err)
 	}
+}
+
+// errHalted: SIGINT or SIGTERM arrived while the share was still starting.
+type errHalted struct{ sig os.Signal }
+
+func (e errHalted) Error() string { return "stopped (" + e.sig.String() + ") before the share was up" }
+
+// trapSignals takes SIGINT and SIGTERM from the first moment. Left to their
+// default they kill the process where it stands, and a server it had just
+// launched (copyparty, an app) ran on with nobody to stop it, beside a record
+// of a share that never was. Until the share is serving, a signal stops the
+// stages at the next step — and a wait for a server at once — so that what
+// was started is undone the usual way. From there serve reads them itself.
+func (s *share) trapSignals() {
+	s.sig = make(chan os.Signal, 2)
+	s.halt, s.serving = make(chan struct{}), make(chan struct{})
+	signal.Notify(s.sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		select {
+		case sg := <-s.sig:
+			s.haltSig = sg
+			close(s.halt)
+		case <-s.serving:
+		}
+	}()
+}
+
+// halted reports the signal that arrived while starting, if one did.
+func (s *share) halted() error {
+	select {
+	case <-s.halt: // nil in a share built by hand (tests): never ready
+		return errHalted{s.haltSig}
+	default:
+		return nil
+	}
+}
+
+// engineStart is a folder's own server (copyparty) being started beside the
+// stages: it needs nothing from Tailscale and Tailscale nothing from it, and
+// each takes a moment, so a folder's link is out after the slower of the two
+// instead of after both.
+type engineStart struct {
+	done chan struct{}
+	p    *serverProc
+	err  error
+}
+
+func (s *share) startEngine() {
+	if !s.useCopyparty() {
+		return
+	}
+	e := &engineStart{done: make(chan struct{})}
+	s.engine = e
+	go func() {
+		defer close(e.done)
+		e.p, e.err = startCopyparty(s)
+	}()
+}
+
+// engineUp is the folder's server, started now or — when startEngine went
+// ahead — once that start is over.
+func (s *share) engineUp() (*serverProc, error) {
+	if e := s.engine; e != nil {
+		<-e.done
+		return e.p, e.err
+	}
+	return startCopyparty(s)
 }
 
 // runShare is the life of one share, start to finish. Each stage is a method
@@ -250,7 +338,13 @@ func runShare(c *config) error {
 			stopAll(s.owned())
 		}
 	}()
+	if !c.Background || c.daemonChild { // the -b parent only waits for its child: Ctrl-C ends that as it always did
+		s.trapSignals()
+	}
 	if err := s.resolveTarget(); err != nil {
+		return err
+	}
+	if err := s.halted(); err != nil {
 		return err
 	}
 	if err := s.demandFits(); err != nil {
@@ -276,11 +370,23 @@ func runShare(c *config) error {
 		return daemonize(s)
 	}
 
+	if err := s.halted(); err != nil {
+		return err
+	}
 	ep, err := s.listen()
 	if err != nil {
 		return err
 	}
-	if err := s.publish(ep); err != nil {
+	// The folder's server comes up while Tailscale is asked: two waits side by
+	// side instead of one after the other. Nothing below runs until both are
+	// over, so what the start sets (the proxy, the process) is read by one
+	// goroutine at a time — and a mount that fails still stops what was started.
+	s.startEngine()
+	err = s.publish(ep)
+	if s.engine != nil {
+		<-s.engine.done
+	}
+	if err != nil {
 		return err
 	}
 	if err := s.saveState(ep.port); err != nil {
@@ -291,7 +397,12 @@ func runShare(c *config) error {
 	cleanupArmed = true
 
 	// After the cleanup is armed, so a backend that fails to start can't leak.
-	if err := s.startBackends(); err != nil {
+	err = s.startBackends()
+	if h := s.halted(); h != nil { // a signal while starting: as if it had come a moment later
+		stopReason = h.(errHalted).sig.String()
+		return h
+	}
+	if err != nil {
 		return err
 	}
 	s.ctlServe() // control socket for `tshare set` / `tshare info`
@@ -748,8 +859,7 @@ func (s *share) resolveTarget() error {
 			s.mode, s.upDir = "inbox", abs
 		}
 	case len(c.Paths) == 0:
-		fmt.Print(usageText)
-		return errors.New("nothing to share")
+		return errors.New("nothing to share: give a file or a folder (tshare help)")
 	default:
 		seen := map[string]bool{}
 		for _, p := range c.Paths {
@@ -762,7 +872,7 @@ func (s *share) resolveTarget() error {
 			}
 			abs, err = filepath.EvalSymlinks(abs)
 			if err != nil {
-				return fmt.Errorf("%s: %w", p, err)
+				return notThere(p, err)
 			}
 			fi, err := os.Stat(abs)
 			if err != nil {
@@ -1074,7 +1184,7 @@ func (s *share) cleanup(stopReason string) {
 	if !c.Local {
 		tsUnmount(c, s.token)
 	}
-	os.Remove(stateFile(s.id))
+	s.dropState()
 	if s.ctlPath != "" {
 		os.Remove(s.ctlPath)
 	}
@@ -1195,7 +1305,10 @@ func (s *share) startBackends() error {
 	// on loopback and reverse-proxy to it — tshare keeps the token gate,
 	// password, expiry, byte cap, logging and probe alerts in front.
 	if s.useCopyparty() {
-		if p, err := startCopyparty(s); err != nil {
+		if p, err := s.engineUp(); err != nil {
+			if s.halted() != nil { // stopped while it was starting: runShare says so
+				return nil
+			}
 			if c.Copyparty { // explicitly requested → hard error
 				return err
 			}
@@ -1285,16 +1398,23 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 		go s.watchDir()
 	}
 	// interactive: type options into the running share to change them live
-	if !c.daemonChild && !c.NoREPL && s.grow == nil && isatty(os.Stdin) && !c.Quiet && s.mode != "trust" {
+	if s.typedControls() {
 		go s.repl()
 	}
 
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	sig := s.sig
+	if sig == nil { // a share that didn't come through runShare
+		sig = make(chan os.Signal, 2)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	} else {
+		close(s.serving) // ours from here
+	}
 
 	select {
 	case sg := <-sig:
 		reason = sg.String()
+	case <-s.halt: // it arrived in the moment before the hand-over
+		reason = s.haltSig.String()
 	case reason = <-s.shutdown:
 	case err := <-errCh:
 		return "", err // the caller's deferred cleanup runs
@@ -1319,6 +1439,43 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 			s.dl.Load(), s.upCount.Load(), time.Since(started).Round(time.Second))
 	}
 	return reason, nil
+}
+
+// typedControls: changes can be typed at this share while it runs.
+func (s *share) typedControls() bool {
+	c := s.cfg
+	return !c.daemonChild && !c.NoREPL && s.grow == nil && isatty(os.Stdin) && !c.Quiet && s.mode != "trust"
+}
+
+// reach is who a share is open to and until when, with the limits that are
+// set on it: one line of the block a share prints when it starts.
+func (s *share) reach() string {
+	c := s.cfg
+	who := "anyone with the link"
+	switch {
+	case c.Local:
+		who = "this network only"
+	case c.Tailnet:
+		who = "your tailnet only"
+	}
+	parts := []string{who}
+	if c.Root {
+		parts = append(parts, "at the root, no secret path")
+	}
+	if t := s.getExpires(); t.IsZero() {
+		parts = append(parts, "never expires")
+	} else {
+		parts = append(parts, fmt.Sprintf("until %s (in %s)", t.Format("Jan 2 15:04"), humanDur(time.Until(t))))
+	}
+	if c.Password != "" {
+		parts = append(parts, "password")
+	}
+	if c.MaxDL == 1 {
+		parts = append(parts, "one download")
+	} else if c.MaxDL > 1 {
+		parts = append(parts, fmt.Sprintf("%d downloads", c.MaxDL))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (s *share) trigger(reason string) {
@@ -1466,31 +1623,9 @@ func (s *share) announce(port int) {
 		// `tshare r trust` prints its own
 		trustCard(os.Stdout, "passkey", s.trustRows(), "", false)
 	} else {
-		scope := "public + tailnet (funnel)"
-		if c.Tailnet {
-			scope = "tailnet only (serve)"
-		}
-		if c.Local {
-			scope = "local network only"
-		}
-		if c.Root {
-			scope += " · root, no secret path"
-		}
-		exp := "never"
-		if t := s.getExpires(); !t.IsZero() {
-			exp = fmt.Sprintf("%s (in %s)", t.Format("Jan 2 15:04"), humanDur(time.Until(t)))
-		}
-		max := "∞"
-		if c.MaxDL > 0 {
-			max = strconv.FormatInt(c.MaxDL, 10)
-		}
-		pw := "none"
-		if c.Password != "" {
-			pw = "required"
-		}
-		what := s.describe()
-		fmt.Printf("\n  tshare v%s · %s\n\n", version, s.mode)
-		fmt.Printf("  sharing    %s\n", what)
+		// The block says what is shared, where, to whom and until when — the
+		// limits that are set, not the ones that aren't — and how to stop it.
+		fmt.Printf("\n  sharing    %s\n", s.describe())
 		if s.mode == "file" && isMedia(s.roots[0].Name) && !s.cfg.Inline {
 			fmt.Printf("  view       %s\n", link)
 			fmt.Printf("  download   %s?dl=1\n", link)
@@ -1512,16 +1647,20 @@ func (s *share) announce(port int) {
 		if row := s.demandRow(); row != "" {
 			fmt.Printf("  on demand  %s\n", row)
 		}
-		if s.mode != "trust" {
-			fmt.Printf("  curl       %s\n", s.curlHint())
+		switch s.mode { // a command somebody has to run: the link alone doesn't say it
+		case "syncthing":
+			fmt.Printf("  join       %s\n", s.curlHint())
+		case "inbox":
+			fmt.Printf("  upload     %s\n", s.curlHint())
 		}
-		fmt.Printf("  scope      %-28s id        %s\n", scope, s.id)
-		fmt.Printf("  password   %-28s expires   %s\n", pw, exp)
-		fmt.Printf("  max-dl     %-28s port      %d\n", max, port)
-		if c.Background && c.daemonChild {
+		fmt.Printf("  open to    %s\n", s.reach())
+		switch {
+		case c.Background && c.daemonChild:
 			fmt.Printf("\n  stop with: tshare rm %s\n", s.id)
-		} else {
-			fmt.Printf("\n  Ctrl-C to stop · tshare ls · change live: tshare set %s -p pw -e 2d\n", s.id)
+		case s.typedControls():
+			fmt.Printf("\n  Ctrl-C stops it · change it by typing here: -e 2d · -p <pw> · -x · help   (id %s)\n", s.id)
+		default:
+			fmt.Printf("\n  Ctrl-C stops it · change it: tshare set %s -e 2d -p <pw>\n", s.id)
 		}
 		fmt.Println()
 	}

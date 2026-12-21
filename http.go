@@ -399,7 +399,7 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if isDir {
-			s.renderDir(rec, rel, abs, urlBase)
+			s.renderDir(rec, r, rel, abs, urlBase)
 		} else {
 			s.serveFile(rec, r, abs, path.Base("/"+rel))
 		}

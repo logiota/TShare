@@ -516,9 +516,14 @@ func diskFree(path string) (int64, error) {
 func parseArgs(args []string, c *config) error {
 	for {
 		fs := flag.NewFlagSet("tshare", flag.ContinueOnError)
-		fs.Usage = func() { fmt.Fprint(os.Stderr, usageText) }
+		fs.SetOutput(io.Discard) // what is wrong is said in a line of ours, not above the whole help
 		registerFlags(fs, c)
 		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) { // -h among the options
+				cmdHelp(nil)
+				os.Exit(0)
+			}
+			fmt.Fprintln(os.Stderr, "tshare: "+flagError(err).Error())
 			return err
 		}
 		rest := fs.Args()

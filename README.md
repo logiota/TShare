@@ -42,8 +42,9 @@ tshare -t plan.md                      # tailnet-only (tailscale serve, not publ
 tshare --max-rate 2M report.iso        # throttle served bandwidth to ~2 MB/s
 tshare -b bigfile.iso                  # background; manage with ls / set / rm
 tshare ls                              # active shares
-tshare rm a1b2c3                       # stop one (rm --all stops all)
-tshare extend a1b2c3                   # double the time left (or: extend a1b2c3 3d)
+tshare rm bigfile.iso                  # stop one, by name or id (rm --all stops all;
+                                       #    plain `tshare rm` when only one is running)
+tshare extend bigfile.iso              # double the time left (or: extend bigfile.iso 3d)
 tshare panic                           # kill ALL shares NOW & wipe every token
 ```
 
@@ -71,15 +72,39 @@ tar czf - project/ | tshare - --filename project.tgz -e 2h
 Change a running share without restarting it:
 
 ```sh
-tshare set a1b2c3 -p newpw      # add/rotate password ( -p "" clears it )
+tshare set a1b2c3 -p newpw      # add/rotate password (--no-password clears it)
 tshare set a1b2c3 -e 3d         # new expiry, counted from now (-e never clears)
 tshare set a1b2c3 -n 10         # max downloads
-tshare extend a1b2c3            # DOUBLE the time remaining (never = no-op)
-tshare extend a1b2c3 2d         # or push the existing expiry out by a fixed amount
+tshare set a1b2c3 -x            # DOUBLE the time remaining (never = no-op); -x 2d adds two days
+tshare extend a1b2c3 2d         # the same as set -x 2d
 tshare info a1b2c3              # live stats (downloads, uploads, uptime) as JSON
 ```
 
-In a running foreground share you can also just type `-x` (double the time left) or `-x 2d` at the prompt, alongside the existing `-p`/`-e`/`-n` live controls.
+**Naming a share.** `rm`, `set`, `extend` and `info` take a share's id, what it shares (`report.pdf`, `Photos`), or the start of either: `tshare set rep -e 2d`. A whole id or name wins over the start of another. When what you typed fits several shares nothing is changed or stopped, and they are listed so you can say which. When only one share is running it needs no name at all: `tshare rm`, `tshare extend 1d`, `tshare set -p newpw`.
+
+**The same words everywhere.** `tshare set`, `tshare extend` and what you type at a running foreground share all read one list: `-p <password>`, `--no-password`, `-e <time|never>`, `-x [time]`, `-n <downloads>`. Several can be given at once (`tshare set rep -n 3 -p pw`), and they are checked before any is applied: one bad value changes nothing.
+
+### Help that fits a screen, and Tab
+
+`tshare` alone prints what is shared now and a screen of the commonest commands. The rest is by topic or by word:
+
+```sh
+tshare help                     # the short one
+tshare help trust               # one section, with examples (topics: tshare help topics)
+tshare help zip                 # every option that mentions "zip"
+tshare ollama --help            # the same, for a command
+tshare help all                 # everything
+```
+
+A mistyped option gets a line, not the whole help: `tshare --expirse 2d x` answers `there is no option --expirse — did you mean --expires?`, and `tshare lst` asks whether you meant `tshare ls`.
+
+Tab completion covers commands, options, help topics and, after `rm`, `set`, `extend` and `info`, the shares that are running (by id and by name). It asks the binary itself, so it never goes stale:
+
+```sh
+source <(tshare completion zsh)      # in ~/.zshrc, after compinit
+source <(tshare completion bash)     # in ~/.bashrc
+tshare completion fish | source      # in ~/.config/fish/config.fish
+```
 
 Emergency stop: `tshare panic` SIGKILLs **every** running share, tears down all funnel mounts, and wipes all local state (share records, `--persist` records, control sockets) so no token survives — the big red button when a link leaks.
 
@@ -447,11 +472,13 @@ tshare --no-copyparty ~/Designs  # force the built-in native folder server
 tshare --copyparty-bin ./copyparty-sfx.py ~/x   # explicit binary / sfx
 ```
 
+**Up sooner.** copyparty takes most of a second to start, and Tailscale takes its own time to make the mount, so the two happen side by side: the link is ready when the slower one is, not after both. `-z` (a folder as one zip) is made by tshare itself and starts no copyparty at all. A share stopped while it is still starting (Ctrl-C, `tshare rm`) stops its copyparty too, and leaves no record or mount behind.
+
 tshare's built-in folder server (listing, gallery lightbox, zip-all, native upload + at-rest `--encrypt`) remains as an automatic fallback when copyparty isn't present, and still handles multi-path shares and single files. Native video keeps improving: the player now auto-loads sibling **subtitles** (`movie.srt`/`movie.en.vtt`, `.srt`→WebVTT on the fly) and a **poster** image, on top of the iOS-friendly streaming/seek and `--transcode`/`--hevc`.
 
 ## Power features
 
-Change a running foreground share by just **typing options** at it — `-p secret`, `-e 2d`, `-n 5`, `--no-password`, `info`, or `stop` — no second terminal needed (same effect as `tshare set`, which still works from elsewhere).
+Change a running foreground share by just **typing options** at it — `-p secret`, `-e 2d`, `-x`, `-n 5`, `--no-password`, `info`, `help`, or `stop` — no second terminal needed (the same words as `tshare set`, which still works from elsewhere).
 
 ```sh
 tshare --require-identity report.pdf     # funnel link, but tailnet logins only (blocks anon public)
@@ -537,7 +564,7 @@ Nice defaults (each individually disableable): the link is **copied to your clip
 | `--profile` / `--template` / `--no-config` | config-file presets on/off |
 | `--lan-https` | self-signed HTTPS for `-l` LAN shares |
 
-Full list with defaults: `tshare help`.
+Full list with defaults: `tshare help all` (one section: `tshare help <topic>`).
 
 ## How the code fits together
 
@@ -563,7 +590,8 @@ Deleting the file works too. Every combination builds and passes its tests, and 
 
 ```sh
 make test      # gofmt, go vet, unit tests with the race detector (seconds)
-make check     # all of that, then end to end and the build matrix (about two minutes)
+make check     # all of that, then end to end and the build matrix (about four minutes)
+make bench     # what a visitor waits on, measured: a folder's listing, a small file
 make interop   # Reticulum against the Python reference, both ways (pip install rns lxmf)
 make mrns      # Reticulum against microReticulum's own interop programs (after make mrns-build MRNS_SRC=<a clone>)
 make vectors   # remake the Reticulum test vectors from the reference

@@ -75,4 +75,8 @@ vectors:
 clean:
 	rm -rf $(BIN) dist
 
-.PHONY: build install cross test check interop mrns mrns-build vectors clean
+# What a visitor waits on, measured: a folder's listing and a small file.
+bench:
+	go test -run '^$$' -bench . -benchmem .
+
+.PHONY: build install cross test check bench interop mrns mrns-build vectors clean

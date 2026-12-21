@@ -2,11 +2,427 @@
 
 package main
 
-import "fmt"
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"sort"
+	"strings"
+)
 
 func init() {
 	register(func([]string) { fmt.Println("tshare v" + version) }, "version", "--version", "-v")
-	register(func([]string) { fmt.Print(usageText) }, "help", "--help", "-h")
+	register(cmdHelp, "help", "--help", "-h")
+	helpFor = func(word string) { cmdHelp([]string{word}) }
+}
+
+// ---------------------------------------------------------------------------
+// help, in pieces
+//
+// usageText below is the whole of it and stays the one place an option is
+// explained (the wizard reads its rows from it). Nobody reads 390 lines to
+// find one, so the default is a screen: the commonest commands and the topics.
+// `tshare help <topic>` shows one section with a few examples, `tshare help
+// <word>` every row that mentions the word, `tshare help all` everything.
+
+const helpShort = `tshare v` + version + ` — a secret link to a file, a folder or an app, over Tailscale
+
+  tshare report.pdf                  share a file or a folder (Ctrl-C stops it)
+  tshare -e 2d -p hunter2 ~/Designs  …for two days, behind a password
+  tshare -b big.iso                  …in the background
+  tshare -u                          a link others upload to
+  tshare -w                          any kind of share, in three steps
+  tshare ls                          what is shared now
+  tshare set [share] -e 1w           change a running share: by id, by name, or
+  tshare rm [share]                  with no name when one is running · stop it
+  tshare doctor                      check Tailscale and Funnel
+
+`
+
+// helpTopic is one section of usageText under the word that asks for it.
+type helpTopic struct {
+	name     string   // tshare help <name>
+	heading  string   // what its section's heading in usageText starts with
+	about    string   // a few words, for the list of topics
+	also     []string // other words for it
+	examples []string // "command   what it does": every one must parse (TestHelpExamplesAreRealCommands)
+}
+
+// In the order a share is made: what, how it is protected, where it reaches,
+// what it prints, how it is kept.
+var helpTopics = []helpTopic{
+	{"commands", "USAGE", "every command", []string{"usage"}, []string{
+		"tshare report.pdf            a file: a public secret link",
+		"tshare ls                    what is shared now",
+		"tshare rm report.pdf         stop it, by name or id",
+	}},
+	{"modes", "MODES", "inbox, hub, rooms, calls, ollama, syncthing", []string{"mode", "kinds"}, []string{
+		"tshare -u ~/Inbox            a link others upload to",
+		"tshare --hub                 a two-way remote: upload, grab URLs, browse",
+		"tshare --call                the link is a 1:1 video call",
+		"tshare -t plan.md            only your tailnet can open it",
+	}},
+	{"folders", "FOLDER ENGINE", "copyparty, zips, read-only, uploads", []string{"folder", "copyparty"}, []string{
+		"tshare ~/Photos              a folder to browse",
+		"tshare -z ~/Photos           the folder as one zip",
+		"tshare --allow-upload ~/proj   a folder visitors can add to",
+	}},
+	{"media", "MEDIA", "video, audio and images in the browser", nil, []string{
+		"tshare film.mp4              a page that plays it, and a download link",
+		"tshare --inline scan.pdf     shown in the browser instead of downloaded",
+	}},
+	{"transforms", "MEDIA TRANSFORMS", "transcoding and conversion (ffmpeg)", []string{"transcode", "ffmpeg"}, []string{
+		"tshare --transcode clip.mkv   re-encoded so that every browser plays it",
+	}},
+	{"yt-dlp", "YT-DLP", "share what a video link points to", []string{"ytdlp", "video"}, []string{
+		"tshare https://youtu.be/dQw4w9WgXcQ   download it, then share the file",
+	}},
+	{"downloads", "DOWNLOADS & STREAMS", "URLs, streams, stdin", []string{"streams", "stdin"}, []string{
+		"tshare -                     share what is piped in",
+	}},
+	{"pipes", "PIPES", "share a command's output", []string{"pipe"}, []string{
+		"pg_dump mydb | tshare --filename mydb.sql -   the dump, once it is done",
+	}},
+	{"apps", "WEBSITES & APPS", "websites and running servers", []string{"websites", "site", "server"}, []string{
+		"tshare --site ~/blog         a static website",
+		"tshare -s http://localhost:5173   a server that is already running",
+	}},
+	{"hosting", "ONE-STOP HOSTING", "start a server and share it", []string{"run", "host"}, []string{
+		"tshare host ~/myapp          work out the stack in a folder and run it",
+		"tshare run -- npm start      any server: its port is found by itself",
+	}},
+	{"on-demand", "ON DEMAND", "servers that sleep until the link is opened", []string{"ondemand", "demand"}, []string{
+		"tshare run -d -- npm start   asleep until somebody opens the link",
+		"tshare -d never ~/Photos     its server stays up, as it used to",
+	}},
+	{"protect", "SECURITY FLAGS", "passwords, expiry, download limits", []string{"security", "limits"}, []string{
+		"tshare -p hunter2 -e 24h ~/Designs   a password, and gone in a day",
+		"tshare --once secrets.env    the link dies after one download",
+		"tshare -n 5 -e 1w big.iso    five downloads, a week at most",
+	}},
+	{"trust", "TRUST", "passkeys and trusted devices", []string{"passkeys", "keys"}, []string{
+		"tshare --k-trust             make a device trusted: a link that makes a passkey",
+		"tshare --k-lock ~/Private    only trusted passkeys get in",
+	}},
+	{"network", "NETWORK & REACH", "the LAN, tailnet-only, ports", []string{"reach", "lan"}, []string{
+		"tshare -l notes.txt          this network only, no Tailscale",
+		"tshare --no-lan notes.txt    over Funnel only, not also on the LAN",
+	}},
+	{"output", "OUTPUT & LIFECYCLE", "background, persist, QR, clipboard, JSON", []string{"lifecycle", "background"}, []string{
+		"tshare -b big.iso            in the background: tshare ls, set, rm",
+		"tshare --persist ~/Public    comes back, same link, after a reboot",
+		"tshare --quiet a.txt | pbcopy   the link and nothing else",
+	}},
+	{"examples", "EXAMPLES", "twenty commands to start from", nil, nil},
+}
+
+type helpSection struct{ heading, body string }
+
+// helpSections cuts usageText at its headings: a line of capitals at the margin.
+func helpSections() []helpSection {
+	var out []helpSection
+	for _, line := range strings.Split(usageText, "\n") {
+		if line != "" && line[0] >= 'A' && line[0] <= 'Z' && line == strings.ToUpper(line[:1])+line[1:] && isHeading(line) {
+			out = append(out, helpSection{heading: line})
+			continue
+		}
+		if len(out) > 0 {
+			out[len(out)-1].body += line + "\n"
+		}
+	}
+	for i := range out {
+		out[i].body = strings.TrimRight(out[i].body, "\n") + "\n"
+	}
+	return out
+}
+
+// isHeading: the words before any "(" are all capitals.
+func isHeading(line string) bool {
+	name, _, _ := strings.Cut(line, "(")
+	return strings.TrimSpace(name) != "" && name == strings.ToUpper(name)
+}
+
+func (t helpTopic) section() (helpSection, bool) {
+	for _, s := range helpSections() {
+		if strings.HasPrefix(s.heading, t.heading) && (len(s.heading) == len(t.heading) || s.heading[len(t.heading)] == ' ') {
+			return s, true
+		}
+	}
+	return helpSection{}, false
+}
+
+// topicFor is the topic a word asks for: its name, another word for it, or
+// the start of exactly one name.
+func topicFor(word string) (helpTopic, bool) {
+	word = strings.ToLower(word)
+	var starts []helpTopic
+	for _, t := range helpTopics {
+		if t.name == word {
+			return t, true
+		}
+		for _, a := range t.also {
+			if a == word {
+				return t, true
+			}
+		}
+		if len(word) >= 3 && strings.HasPrefix(t.name, word) {
+			starts = append(starts, t)
+		}
+	}
+	if len(starts) == 1 {
+		return starts[0], true
+	}
+	return helpTopic{}, false
+}
+
+// topicList names the topics in a few lines, or with what each is about.
+func topicList(about bool) string {
+	var b strings.Builder
+	if about {
+		for _, t := range helpTopics {
+			fmt.Fprintf(&b, "  tshare help %-11s %s\n", t.name, t.about)
+		}
+		b.WriteString("  tshare help all         everything\n")
+		b.WriteString("  tshare help <word>      every option that mentions the word: tshare help zip\n")
+		return b.String()
+	}
+	b.WriteString("  More: tshare help <topic>\n   ")
+	width := 3
+	for i, t := range helpTopics {
+		if width+len(t.name)+3 > 78 {
+			b.WriteString("\n   ")
+			width = 3
+		}
+		b.WriteString(" " + t.name)
+		if i < len(helpTopics)-1 {
+			b.WriteString(" ·")
+		}
+		width += len(t.name) + 3
+	}
+	b.WriteString(" · all\n  or any word: tshare help zip · what each topic is: tshare help topics\n")
+	return b.String()
+}
+
+// helpSearch is every row of the help that mentions word, under its heading.
+// A row is a line and the lines that continue it (indented to the
+// explanation column).
+func helpSearch(word string) string {
+	word = strings.ToLower(word)
+	var b strings.Builder
+	for _, s := range helpSections() {
+		if strings.HasPrefix(s.heading, "EXAMPLES") {
+			continue
+		}
+		var rows []string
+		for _, line := range strings.Split(strings.TrimRight(s.body, "\n"), "\n") {
+			indent := len(line) - len(strings.TrimLeft(line, " "))
+			if indent >= 20 && len(rows) > 0 && strings.TrimSpace(line) != "" {
+				rows[len(rows)-1] += "\n" + line
+			} else {
+				rows = append(rows, line)
+			}
+		}
+		first := true
+		for _, row := range rows {
+			if strings.TrimSpace(row) == "" || !strings.Contains(strings.ToLower(row), word) {
+				continue
+			}
+			if first {
+				fmt.Fprintf(&b, "%s\n", s.heading)
+				first = false
+			}
+			b.WriteString(row + "\n")
+		}
+		if !first {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+func cmdHelp(args []string) {
+	if len(args) == 0 {
+		fmt.Print(helpShort + topicList(false))
+		return
+	}
+	word := strings.TrimLeft(strings.Join(args, " "), "-")
+	switch word {
+	case "all", "everything":
+		fmt.Print(usageText)
+		return
+	case "topics", "topic":
+		fmt.Print(topicList(true))
+		return
+	}
+	if t, ok := topicFor(strings.ReplaceAll(word, " ", "-")); ok {
+		if s, ok := t.section(); ok {
+			fmt.Printf("%s\n%s", s.heading, s.body)
+			if len(t.examples) > 0 {
+				fmt.Printf("\nFOR EXAMPLE\n  %s\n", strings.Join(t.examples, "\n  "))
+			}
+			return
+		}
+	}
+	if found := helpSearch(word); found != "" {
+		fmt.Print(found)
+		return
+	}
+	fmt.Printf("nothing in the help mentions %q.\n\n%s", word, topicList(true))
+}
+
+// overview is what `tshare` alone prints: what is shared now, then the short help.
+func overview() {
+	if recs := liveShares(); len(recs) > 0 {
+		fmt.Printf("  %d shared now (tshare ls):\n%s\n\n", len(recs), shareLines(recs))
+	}
+	fmt.Print(helpShort + topicList(false))
+}
+
+// ---------------------------------------------------------------------------
+// what was probably meant
+
+// nearest is the one word among words that got was probably meant to be: a
+// letter or two away (one, for a short word), or the only word got begins.
+func nearest(got string, words []string) string {
+	if all := nearestAll(got, words); len(all) == 1 {
+		return all[0]
+	}
+	return ""
+}
+
+// nearestAll is every word that close, when several are equally so.
+func nearestAll(got string, words []string) []string {
+	got = strings.ToLower(got)
+	limit := 2
+	if len(got) <= 4 {
+		limit = 1
+	}
+	bestD := limit + 1
+	var best, starts []string
+	for _, w := range words {
+		if len(got) >= 2 && strings.HasPrefix(w, got) {
+			starts = append(starts, w)
+		}
+		switch d := editDistance(got, strings.ToLower(w)); {
+		case d < bestD:
+			best, bestD = []string{w}, d
+		case d == bestD && d <= limit:
+			best = append(best, w)
+		}
+	}
+	if len(best) > 0 {
+		return best
+	}
+	return starts
+}
+
+// editDistance counts the letters to add, drop, change or swap with their
+// neighbour to make a into b.
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	prev2 := make([]int, len(rb)+1)
+	prev := make([]int, len(rb)+1)
+	cur := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+			if i > 1 && j > 1 && ra[i-1] == rb[j-2] && ra[i-2] == rb[j-1] {
+				cur[j] = min(cur[j], prev2[j-2]+1)
+			}
+		}
+		prev2, prev, cur = prev, cur, prev2
+	}
+	return prev[len(rb)]
+}
+
+// dashes writes an option the way it is typed: -e, --expires.
+func dashes(name string) string {
+	if len(name) == 1 {
+		return "-" + name
+	}
+	return "--" + name
+}
+
+// commandNames is tshare's commands as words (not the ones spelled as flags).
+func commandNames() []string {
+	var out []string
+	for name := range commands {
+		if !strings.HasPrefix(name, "-") && !strings.HasPrefix(name, "_") {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// flagNames is every option of a share, as words.
+func flagNames() []string {
+	set := flag.NewFlagSet("names", flag.ContinueOnError)
+	registerFlags(set, defaultConfig())
+	var out []string
+	set.VisitAll(func(f *flag.Flag) {
+		if !strings.HasPrefix(f.Name, "__") {
+			out = append(out, f.Name)
+		}
+	})
+	return out
+}
+
+// flagError puts what the flag package says about a bad argument into a line
+// of ours: which option, the one that was probably meant, where to look. It
+// used to be one line followed by the whole help, which scrolled it away.
+func flagError(err error) error {
+	msg := err.Error()
+	if name, ok := strings.CutPrefix(msg, "flag provided but not defined: -"); ok {
+		if near := nearest(name, flagNames()); near != "" {
+			return fmt.Errorf("there is no option %s — did you mean %s? (tshare help %s)", dashes(name), dashes(near), near)
+		}
+		return fmt.Errorf("there is no option %s (tshare help <word> finds one)", dashes(name))
+	}
+	if name, ok := strings.CutPrefix(msg, "flag needs an argument: -"); ok {
+		if len(name) == 1 {
+			return fmt.Errorf("-%s needs a value", name)
+		}
+		return fmt.Errorf("--%s needs a value (tshare help %s)", name, name)
+	}
+	return errors.New(msg)
+}
+
+// notThere says that a path given to share doesn't exist — and, when it reads
+// like one of tshare's commands, which one was probably meant.
+func notThere(p string, err error) error {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s: %w", p, err)
+	}
+	msg := fmt.Sprintf("there is no file or folder called %q here", p)
+	if !strings.ContainsAny(p, "/.") {
+		// ls and list are one command: equally near is no tie between them
+		if near := nearestAll(p, commandNames()); len(near) > 0 {
+			same := true
+			for _, n := range near {
+				same = same && canonical[n] == canonical[near[0]]
+			}
+			if same {
+				cmd := near[0]
+				for _, n := range near {
+					if n == canonical[n] { // the name it is listed under
+						cmd = n
+					}
+				}
+				msg += " — did you mean: tshare " + cmd + "?"
+			}
+		}
+	}
+	return errors.New(msg)
 }
 
 const version = "1.10.0"
@@ -52,11 +468,15 @@ USAGE
   tshare kuma                         expose your Uptime Kuma monitor at the funnel root
   tshare kuma install                 one-time: install Uptime Kuma natively (git + npm)
   tshare --call                       the link IS a 1:1 video call (built-in WebRTC)
-  tshare set <id> [-p pw] [-e dur] [-n N]   change options on a RUNNING share
-  tshare extend <id> [dur]            push out expiry (no dur = DOUBLE the time left)
-  tshare info <id>                    live stats for a running share
+  tshare set [share] [-p pw] [--no-password] [-e dur] [-x [dur]] [-n N]
+                                      change a RUNNING share. A share is named by its id,
+                                      by what it shares (report.pdf) or by the start of
+                                      either, and needs no name when only one is running
+  tshare extend [share] [dur]         push out expiry (no dur = DOUBLE the time left)
+  tshare info [share]                 live stats for a running share
   tshare ls [--json]                  list active shares
-  tshare rm <id>... | --all           stop share(s), remove funnel mount
+  tshare rm [share]... | --all        stop share(s), remove funnel mount. A name that
+                                      fits several shares stops none: it lists them
   tshare panic                        kill ALL shares NOW & wipe every token/state
   tshare cleanup [-n]                 clear what dead shares left: Tailscale mounts pointing
                                       at nothing, stale records, orphaned downloads (-n: preview)
@@ -64,9 +484,14 @@ USAGE
   tshare resume                       restart shares saved with --persist
   tshare decrypt [-p pw] <f.enc>...   decrypt files received by an --encrypt inbox
   tshare doctor                       check tailscale / funnel / tools
+  tshare help [topic | word | all]    a section of this (tshare help trust), every option
+                                      that mentions a word (tshare help zip), or all of it;
+                                      tshare alone, and tshare help, show the short one
+  tshare completion zsh|bash|fish     Tab completion: commands, options, and the shares
+                                      that are running after rm, set, extend and info
   tshare version                      print version
 
-  While a foreground share runs you can TYPE options to change it live, e.g.
+  While a foreground share runs you can TYPE the same changes at it, e.g.
   "-p secret", "-e 2d", "-x" (double expiry), "-n 5", "--no-password", "info", "stop".
 
 MEDIA

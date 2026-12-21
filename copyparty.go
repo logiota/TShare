@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,6 +24,9 @@ import (
 func (s *share) useCopyparty() bool {
 	c := s.cfg
 	if c.NoCopyparty {
+		return false
+	}
+	if c.Zip { // the folder is one zip, which tshare streams itself: nothing for copyparty to serve
 		return false
 	}
 	if s.blackhole { // sentinel upDir, no real folder — must stay native/discard
@@ -60,6 +64,27 @@ func copypartyInvocation(c *config) []string {
 	if explicit == "" {
 		explicit = os.Getenv("TSHARE_COPYPARTY")
 	}
+	// Asked several times while a share starts, and the last resort below runs
+	// Python to find out: once per process is enough.
+	cpFound.Lock()
+	defer cpFound.Unlock()
+	if inv, ok := cpFound.by[explicit]; ok {
+		return inv
+	}
+	inv := findCopyparty(explicit)
+	if cpFound.by == nil {
+		cpFound.by = map[string][]string{}
+	}
+	cpFound.by[explicit] = inv
+	return inv
+}
+
+var cpFound struct {
+	sync.Mutex
+	by map[string][]string // --copyparty-bin (or "") → how to launch it, nil when it isn't there
+}
+
+func findCopyparty(explicit string) []string {
 	if explicit != "" {
 		if strings.HasSuffix(explicit, ".py") || strings.HasSuffix(explicit, ".pyz") {
 			if py := pythonBin(); py != "" {

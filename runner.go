@@ -171,6 +171,8 @@ func (s *share) awaitReady(p *serverProc, limit time.Duration) error {
 		}
 		select {
 		case <-p.done:
+		case <-s.halt: // SIGINT or SIGTERM while starting: the caller stops p and undoes the rest
+			return s.halted()
 		case <-time.After(delay):
 		}
 		if delay < 400*time.Millisecond {

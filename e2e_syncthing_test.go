@@ -132,7 +132,7 @@ func TestE2ESyncthingAnnounces(t *testing.T) {
 	host := stStudio(t)
 	host.lives(studio.home)
 	p := studio.start("syncthing", "-l", "--no-qr", "--no-copy", "--no-notify", "--no-open", "--no-repl")
-	cmd := p.waitFor(t, "  curl  ")
+	cmd := p.waitFor(t, "  join  ")
 	if !strings.HasPrefix(cmd, "curl -fsS 'http") || !strings.Contains(cmd, "/join.sh' | sh") {
 		t.Errorf("the one command: %q", cmd)
 	}
