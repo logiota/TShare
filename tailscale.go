@@ -3,10 +3,12 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -75,12 +77,11 @@ func tsMount(c *config, mount string, port int) (string, error) {
 	return string(out), err
 }
 
-// tsUnmount removes a funnel/serve mount. Most callers are best-effort
-// cleanup and ignore the result; `tshare cleanup` checks it.
 // tsMounted is what Tailscale serves now, as "<port>/<path>" ("443/" is the
-// root): one question to it, where taking several mounts down is one each.
-// ok is false when it can't be asked.
-func tsMounted(c *config) (mounts map[string]bool, ok bool) {
+// root) and the address behind it ("" for a file or a text): one question to
+// it, where taking several mounts down is one each. ok is false when it can't
+// be asked.
+func tsMounted(c *config) (mounts map[string]string, ok bool) {
 	bin, err := tsBin(c)
 	if err != nil {
 		return nil, false
@@ -91,25 +92,70 @@ func tsMounted(c *config) (mounts map[string]bool, ok bool) {
 	}
 	var st struct {
 		Web map[string]struct {
-			Handlers map[string]json.RawMessage
+			Handlers map[string]struct{ Proxy string }
 		}
 	}
 	if json.Unmarshal(out, &st) != nil {
 		return nil, false
 	}
-	mounts = map[string]bool{}
+	mounts = map[string]string{}
 	for hostPort, web := range st.Web {
 		_, port, err := net.SplitHostPort(hostPort)
 		if err != nil {
 			return nil, false // not what was expected: better to ask for each mount
 		}
-		for path := range web.Handlers {
-			mounts[port+"/"+strings.TrimPrefix(path, "/")] = true
+		for path, h := range web.Handlers {
+			mounts[port+"/"+strings.TrimPrefix(path, "/")] = h.Proxy
 		}
 	}
 	return mounts, true
 }
 
+// rootTaken is why the root of this node can't be had: a mount replaces what
+// is there, and taking it down afterwards doesn't bring that back. A mount
+// with nothing listening behind it is left from a crash, and may go.
+func rootTaken(c *config) error {
+	if owner := rootInUse(); owner != "" {
+		return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)
+	}
+	mounts, _ := tsMounted(c)
+	to, there := mounts[fmt.Sprintf("%d/", c.HTTPSPort)]
+	if !there || to != "" && !proxyAnswers(to) {
+		return nil
+	}
+	return fmt.Errorf("the root of this node is already in use, and not by tshare: it serves %s\n"+
+		"  use another port (--https-port 8443), or take that down first (tailscale serve --https=%d --set-path=/ off)",
+		cmp.Or(to, "a file or a text"), c.HTTPSPort)
+}
+
+// proxyAnswers reports whether a mount's target accepts connections. Anything
+// that isn't a loopback address can't be judged from here, so it counts as
+// answering (and is left alone).
+func proxyAnswers(target string) bool {
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" {
+		return true
+	}
+	host, port := u.Hostname(), u.Port()
+	if port == "" {
+		port = map[string]string{"https": "443", "https+insecure": "443"}[u.Scheme]
+		if port == "" {
+			port = "80"
+		}
+	}
+	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return true
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 700*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+// tsUnmount removes a funnel/serve mount. Most callers are best-effort
+// cleanup and ignore the result; `tshare cleanup` checks it.
 func tsUnmount(c *config, mount string) error {
 	bin, err := tsBin(c)
 	if err != nil {

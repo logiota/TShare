@@ -595,8 +595,9 @@ MODES
       --mirotalk-dir <p>  where the local MiroTalk is installed
       --mirotalk-port <n> the port the local MiroTalk uses
       --mirotalk-jwt-key <k>
-                          seal room join links as a signed JWT (must match
-                          MiroTalk's jwt.key), so the room never sits in the URL
+                          sign room join links with this key (for a MiroTalk
+                          changed to take sealed links; default: the JWT_KEY in
+                          its .env, or a key of this machine's own)
       --kuma              publish your Uptime Kuma monitor (at the funnel root;
                           same as: tshare kuma · one-time: tshare kuma install)
       --kuma-dir <p>      where Uptime Kuma is installed

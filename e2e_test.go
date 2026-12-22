@@ -76,7 +76,7 @@ func buildE2EBinary() (teardown func()) {
 // ---------------------------------------------------------------------------
 // the fake tools
 
-var fakeTools = []string{"tailscale", "launchctl", "pbcopy", "open", "xdg-open", "osascript", "notify-send", "yt-dlp", "webapp"}
+var fakeTools = []string{"tailscale", "launchctl", "pbcopy", "open", "xdg-open", "osascript", "notify-send", "yt-dlp", "webapp", "npm"}
 
 const fakeHost = "node.fake.ts.net"
 
@@ -115,6 +115,8 @@ func fakeTool(role string, args []string) int {
 		http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "hello from webapp %s", r.URL.Path)
 		}))
+	case "npm": // npm start, in a MiroTalk
+		return fakeMirotalk()
 	case "copyparty": // a folder backend: tshare gives it -p <port> and the folder
 		port := ""
 		for i, a := range args {

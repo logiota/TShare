@@ -777,18 +777,16 @@ func (s *share) resolveTarget() error {
 		}
 		s.mode = "room"
 		s.roomName = name
-		s.mirotalkJWTKey = c.MirotalkJWTKey
 		base := strings.TrimRight(c.MirotalkURL, "/")
 		switch {
 		case base != "":
 			if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 				return errors.New("--mirotalk-url must be an http(s) URL")
 			}
-			s.roomOrigin = base
-			var errRoom error
-			s.roomURL, errRoom = s.sealedRoomURL(base, name)
-			if errRoom != nil {
-				return errRoom
+			s.roomOrigin, s.mirotalkJWTKey = base, c.MirotalkJWTKey
+			var err error
+			if s.roomURL, err = s.joinURL(""); err != nil {
+				return err
 			}
 		default:
 			// local instance: resolved/started later (needs the funnel host for the
@@ -1097,11 +1095,13 @@ func (s *share) publish(ep *endpoint) error {
 		if host == "" {
 			return errors.New("no MagicDNS name; enable MagicDNS + HTTPS in the Tailscale admin console")
 		}
+		if c.Root || s.roomLocal || s.kuma { // a room and Kuma go to the root too, once they are up (startBackends)
+			if err := rootTaken(c); err != nil {
+				return err
+			}
+		}
 		mount := s.token
 		if c.Root {
-			if owner := rootInUse(); owner != "" {
-				return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)
-			}
 			mount = ""
 		} else if nameInUse(s.token) {
 			return fmt.Errorf("path /%s is already used by another tshare share", s.token)
@@ -1201,6 +1201,7 @@ func (s *share) startBackends() error {
 	// it at the funnel/serve ROOT path, and point the join URL at that origin.
 	// Runs after `defer cleanup()` so a failure can't leak the child process.
 	if s.roomLocal {
+		s.mirotalkJWTKey = roomKey(c)
 		if err := mirotalkApp.start(s); err != nil {
 			return err
 		}
@@ -1209,20 +1210,11 @@ func (s *share) startBackends() error {
 			if err != nil {
 				return err
 			}
-			origin := fmt.Sprintf("http://%s:%d", lanIP(), door)
-			s.roomOrigin = origin
-			var errRoom error
-			s.roomURL, errRoom = s.sealedRoomURL(origin, s.roomName)
-			if errRoom != nil {
-				return errRoom
-			}
+			s.roomOrigin = fmt.Sprintf("http://%s:%d", lanIP(), door)
 			if !c.Quiet {
 				log.Printf("  ⚠ --local room: browsers block cam/mic on plain HTTP except on this machine — use funnel/serve for real calls")
 			}
 		} else {
-			if owner := rootInUse(); owner != "" {
-				return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)
-			}
 			front, err := s.frontPort(c.MirotalkPort)
 			if err != nil {
 				return err
@@ -1236,11 +1228,10 @@ func (s *share) startBackends() error {
 				return err
 			}
 			s.roomOrigin = u.Scheme + "://" + u.Host
-			var errRoom error
-			s.roomURL, errRoom = s.sealedRoomURL(s.roomOrigin, s.roomName)
-			if errRoom != nil {
-				return errRoom
-			}
+		}
+		var err error
+		if s.roomURL, err = s.joinURL(""); err != nil {
+			return err
 		}
 		s.roots[0].Abs = s.roomURL
 		if z := s.napOn(c.MirotalkPort); z != nil {
@@ -1259,9 +1250,6 @@ func (s *share) startBackends() error {
 		if c.Local { // LAN-only: reach Kuma directly, no funnel root mount
 			s.kumaURL = fmt.Sprintf("http://%s:%d/", lanIP(), c.KumaPort)
 		} else {
-			if owner := rootInUse(); owner != "" {
-				return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)
-			}
 			front, err := s.frontPort(c.KumaPort)
 			if err != nil {
 				return err
@@ -1514,17 +1502,26 @@ func makeJWT(key string, claims map[string]interface{}, expiry time.Duration) (s
 	return signingInput + "." + sig, nil
 }
 
-// sealedRoomURL builds a room join URL where all secret params (room, name, etc.)
-// are sealed inside a JWT token instead of visible as query parameters.
-func (s *share) sealedRoomURL(origin, roomName string) (string, error) {
-	claims := map[string]interface{}{
-		"room": roomName,
+// joinURL is where a room is joined. With a signing key, the room and the
+// visitor's name (which may be "") are sealed in a JWT, for a MiroTalk that
+// reads one (see roomKey); without, it is MiroTalk's own /join?room=….
+func (s *share) joinURL(name string) (string, error) {
+	if s.mirotalkJWTKey == "" {
+		q := url.Values{"room": {s.roomName}}
+		if name != "" {
+			q.Set("name", name)
+		}
+		return s.roomOrigin + "/join?" + q.Encode(), nil
+	}
+	claims := map[string]interface{}{"room": s.roomName}
+	if name != "" {
+		claims["name"] = name
 	}
 	token, err := makeJWT(s.mirotalkJWTKey, claims, 0)
 	if err != nil {
 		return "", err
 	}
-	return origin + "/join?token=" + url.PathEscape(token), nil
+	return s.roomOrigin + "/join?token=" + url.PathEscape(token), nil
 }
 
 // randSid mints a GIGA-NET/1-L session id — lowercase alphanumeric only, since

@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -187,32 +186,6 @@ func staleMounts(tsBinPath string, owned, known map[string]bool, deadRoot bool) 
 		}
 	}
 	return items
-}
-
-// proxyAnswers reports whether a mount's target accepts connections. Anything
-// that isn't a loopback address can't be judged from here, so it counts as
-// answering (and is left alone).
-func proxyAnswers(target string) bool {
-	u, err := url.Parse(target)
-	if err != nil || u.Host == "" {
-		return true
-	}
-	host, port := u.Hostname(), u.Port()
-	if port == "" {
-		port = map[string]string{"https": "443", "https+insecure": "443"}[u.Scheme]
-		if port == "" {
-			port = "80"
-		}
-	}
-	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-		return true
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 700*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	conn.Close()
-	return true
 }
 
 var tokenAlphabetRe = regexp.MustCompile(`^[A-Za-z0-9_-]{12,64}$`)

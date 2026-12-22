@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -95,6 +96,90 @@ func (a *nodeApp) alive(port int) string {
 	return "other"
 }
 
+// roomKey is what the local MiroTalk checks a sealed join link with, or "" for
+// one that takes the room in the link, as MiroTalk does as it comes: only a
+// server.js changed for it reads the room from the token. The key is the one
+// given, else the one in its .env, else — where that is the example everybody
+// can read — one of this machine's own, which start hands to it.
+func roomKey(c *config) string {
+	dir := mirotalkApp.dir(c)
+	src, err := os.ReadFile(filepath.Join(dir, "app", "src", "server.js"))
+	switch {
+	case err != nil: // it runs from somewhere else: go by what we were told
+		return c.MirotalkJWTKey
+	case !strings.Contains(string(src), "decoded.room"):
+		if c.MirotalkJWTKey != "" && !c.Quiet {
+			log.Printf("  ⚠ --mirotalk-jwt-key: this MiroTalk doesn't read sealed links, so the room is in the link")
+		}
+		return ""
+	case c.MirotalkJWTKey != "":
+		return c.MirotalkJWTKey
+	}
+	example := cmp.Or(envValue(filepath.Join(dir, ".env.template"), "JWT_KEY"), "mirotalk_jwt_secret")
+	key := cmp.Or(envValue(filepath.Join(dir, ".env"), "JWT_KEY"), example)
+	if key != example {
+		return key
+	}
+	own := ownRoomKey()
+	if port := mirotalkApp.portOf(c); portListening(port) && !opensRoom(port, own) { // up already, and not by us
+		if !c.Quiet {
+			log.Printf("  ⚠ the MiroTalk that is running signs with its example key, so anybody can make a link into it: set JWT_KEY in %s", filepath.Join(dir, ".env"))
+		}
+		return example
+	}
+	return own
+}
+
+// ownRoomKey is made once and kept, so a join link outlives a restart.
+func ownRoomKey() string {
+	file := filepath.Join(filepath.Dir(stateDir()), "mirotalk.key")
+	if b, err := os.ReadFile(file); err == nil && len(b) >= 32 {
+		return string(b)
+	}
+	key := randToken(43)
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		f.WriteString(key)
+		f.Close()
+	}
+	return key
+}
+
+// opensRoom: the MiroTalk on this port takes a link sealed with key.
+func opensRoom(port int, key string) bool {
+	link, err := (&share{roomName: "tshare", mirotalkJWTKey: key, roomOrigin: fmt.Sprintf("http://127.0.0.1:%d", port)}).joinURL("")
+	if err != nil {
+		return false
+	}
+	cl := &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := cl.Get(link)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return strings.HasPrefix(resp.Header.Get("Location"), "/join/params")
+}
+
+// envValue reads one value from a .env file: NAME=value, quoted or not, with
+// or without a comment after it. "" if it isn't there.
+func envValue(file, name string) string {
+	b, _ := os.ReadFile(file)
+	for _, line := range strings.Split(string(b), "\n") {
+		v, ok := strings.CutPrefix(strings.TrimSpace(line), name+"=")
+		if !ok {
+			continue
+		}
+		if v != "" && strings.ContainsRune("'\"`", rune(v[0])) {
+			if end := strings.IndexByte(v[1:], v[0]); end >= 0 {
+				return v[1 : 1+end]
+			}
+		}
+		v, _, _ = strings.Cut(v, "#")
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
 // preflight fails fast (before any funnel mount) if the app can't be brought up.
 func (a *nodeApp) preflight(c *config) error {
 	switch a.alive(a.portOf(c)) {
@@ -132,6 +217,13 @@ func (a *nodeApp) start(s *share) error {
 	env := append([]string{}, a.env...)
 	if a.key == "kuma" {
 		env = append(env, fmt.Sprintf("UPTIME_KUMA_PORT=%d", port)) // Kuma's own port var
+	}
+	if a.key == "mirotalk" {
+		// its pages would load a script that reports their address, and so the room, to MiroTalk's maker
+		env = append(env, "STATS_ENABLED=false")
+		if s.mirotalkJWTKey != "" {
+			env = append(env, "JWT_KEY="+s.mirotalkJWTKey)
+		}
 	}
 	spec := srvSpec{name: a.key + "-" + s.id, dir: a.dir(c), env: env, argv: a.run, port: port, tmux: true}
 	if c.onDemand() && a.sleeps() { // stopped when nobody is there, started by who opens the link (see the front door, ondemand.go)

@@ -898,33 +898,23 @@ func (s *share) reportAlert(who, label string) {
 }
 
 // ---------------------------------------------------------------------------
-// room token endpoint: POST with {name: "..."} returns a sealed join URL
-// containing a JWT with room + visitor name, so neither appears in the URL.
+// The room page asks for the join link of a visitor who gave a name: POST
+// {"name": "…"}, answered with {"url": "…"}.
 func (s *share) handleRoomToken(rec http.ResponseWriter, r *http.Request) {
-	if s.mirotalkJWTKey == "" {
-		http.Error(rec, "403 room token sealing not configured", http.StatusForbidden)
-		return
-	}
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&req); err != nil {
 		http.Error(rec, "400 bad request", http.StatusBadRequest)
 		return
 	}
-	claims := map[string]interface{}{
-		"room": s.roomName,
-	}
-	if req.Name != "" {
-		claims["name"] = req.Name
-	}
-	token, err := makeJWT(s.mirotalkJWTKey, claims, 0)
+	link, err := s.joinURL(req.Name)
 	if err != nil {
 		http.Error(rec, "500 internal error", http.StatusInternalServerError)
 		return
 	}
 	rec.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(rec, `{"url":"%s/join?token=%s"}`, s.roomOrigin, url.PathEscape(token))
+	json.NewEncoder(rec).Encode(map[string]string{"url": link})
 }
 
 func (s *share) handleZip(w *respRec, r *http.Request, dirRel string) {

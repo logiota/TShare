@@ -200,7 +200,7 @@ func stopShares(targets []stateRec) {
 	// moment can get in each other's way there) and only a mount that is
 	// still up is taken down from here: one question, where there used to be
 	// a second unmount for every share.
-	var mounted map[string]bool
+	var mounted map[string]string
 	known := false
 	for i, r := range targets {
 		if !r.Local && asked[i] && !killed[i] {
@@ -223,10 +223,10 @@ func stopShares(targets []stateRec) {
 			port := strconv.Itoa(r.HTTPSPort)
 			tidied := asked[i] && !killed[i] && known
 			c := &config{Tailnet: r.Tailnet, HTTPSPort: r.HTTPSPort}
-			if !tidied || mounted[port+"/"+r.Token] {
+			if _, up := mounted[port+"/"+r.Token]; up || !tidied {
 				tsUnmount(c, r.Token)
 			}
-			if r.RootMount && dead && (!tidied || mounted[port+"/"]) {
+			if _, up := mounted[port+"/"]; r.RootMount && dead && (up || !tidied) {
 				tsUnmount(c, "")
 			}
 		}
