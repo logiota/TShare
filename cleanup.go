@@ -215,7 +215,7 @@ func staleSockets(live map[string]bool) []cleanupItem {
 	}
 	var items []cleanupItem
 	for _, de := range des {
-		id := strings.TrimSuffix(de.Name(), ".sock")
+		id := strings.TrimSuffix(de.Name(), filepath.Ext(de.Name())) // .sock, .door
 		p := filepath.Join(ctlDir(), de.Name())
 		if live[id] || newestChange(p).After(time.Now().Add(-time.Minute)) {
 			continue

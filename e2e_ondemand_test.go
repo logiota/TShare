@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -189,6 +190,65 @@ func TestE2EOnDemandFolderAndService(t *testing.T) {
 		if log := e.shareLog(r.ID); rec.Demand != "" || strings.Contains(log, "-d ") || strings.Contains(log, "on demand") {
 			t.Errorf("a share with nothing to stop shouldn't speak of on demand (%q):\n%s", rec.Demand, log)
 		}
+	}
+}
+
+// Two links to one app: `run` for the app, and -s to its port for a part of
+// it. The second counts as much as the first, wakes the app as the first does,
+// and still does after a restart, when nothing has been opened yet.
+func TestE2EOnDemandASecondLink(t *testing.T) {
+	e := newEnv(t)
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	e.vars = append(e.vars, fmt.Sprintf("PORT=%d", port)) // the app's own choice: tshare isn't told
+	app := e.share("run", "-l", "-d", "3s", "--", "webapp")
+	state := func() stateRec { rec, _ := e.state(app.ID); return rec }
+	if rec := state(); rec.ServerPort != port {
+		t.Fatalf("the record should say where the app is: %+v", rec)
+	}
+	upstream := fmt.Sprintf("http://127.0.0.1:%d/part/", port)
+	part := e.share("-l", "-s", upstream)
+	link := strings.TrimSuffix(part.URL, "/")
+	if log := e.shareLog(part.ID); !strings.Contains(log, "share "+app.ID+" runs that server") {
+		t.Errorf("the second share should say whose server it is:\n%s", log)
+	}
+
+	httpGet(link) // up, asleep by now or not
+	pid := state().Procs[0].Pid
+	for i := 0; i < 18; i++ { // four and a half seconds of visits, by the second link only
+		if code, body := httpGet(link + "/x"); code != 200 || body != "hello from webapp /part/x" {
+			t.Fatalf("visit %d: %d %q", i, code, body)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if rec := state(); rec.Demand != "awake" || len(rec.Procs) != 1 || rec.Procs[0].Pid != pid {
+		t.Errorf("the app should have stayed up for them: %+v", rec)
+	}
+	asleep := func() bool { return state().Demand == "asleep" && !alive(pid) }
+	eventually(t, "the app to be put to sleep", 15*time.Second, asleep)
+	code, body := httpGet(link + "/y")
+	expect(t, "woken by the second link", status(code, body), "200 hello from webapp /part/y")
+
+	// again from the start, asleep, with the second share there before the first
+	e.ok("rm", app.ID, part.ID)
+	part = e.share("-l", "-s", upstream)
+	code, _ = httpGet(part.URL)
+	expect(t, "the second link with no app", fmt.Sprint(code), "502")
+	app = e.share("run", "-l", "-d", "2s", "--", "webapp")
+	if rec := state(); rec.Demand != "asleep" || rec.ServerPort != port {
+		t.Fatalf("an app timed before starts asleep, and its port is known: %+v", rec)
+	}
+	code, body = httpGet(part.URL)
+	expect(t, "the first visitor, by the second link", status(code, body), "200 hello from webapp /part/")
+
+	// killed outright, its sockets are left: rm sweeps them up
+	eventually(t, "sleep again", 15*time.Second, func() bool { return state().Demand == "asleep" })
+	syscall.Kill(state().PID, syscall.SIGKILL)
+	eventually(t, "the share to die", 5*time.Second, func() bool { return !alive(state().PID) })
+	e.ok("rm", app.ID)
+	if left, _ := filepath.Glob(filepath.Join(e.home, ".tshare", "ctl", app.ID+".*")); len(left) > 0 {
+		t.Errorf("left behind: %v", left)
 	}
 }
 

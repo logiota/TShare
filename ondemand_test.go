@@ -634,15 +634,15 @@ func TestOnDemandAStartThatFails(t *testing.T) {
 // first visitor gets the bar at the length that was learnt.
 func TestOnDemandKnownServersStartAsleep(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	learnStartTime("test jellyfin", "jellyfin", 4*time.Second)
-	learnStartTime("test jellyfin", "jellyfin", 2*time.Second) // a faster start pulls it halfway
+	learnStartTime("test jellyfin", "jellyfin", 0, 4*time.Second)
+	learnStartTime("test jellyfin", "jellyfin", 0, 2*time.Second) // a faster start pulls it halfway
 	began := time.Now()
 	s, z, f := napRigIn(t, 300*time.Millisecond, "10m", true)
 	if starts, _ := f.counts(); starts != 0 || z.stateNow() != napAsleep || time.Since(began) > 250*time.Millisecond {
 		t.Fatalf("a server timed before shouldn't be started at setup: %d starts, state %d", starts, z.stateNow())
 	}
 	s.stateMu.Lock()
-	state, start := s.demandLocked()
+	state, start, _ := s.demandLocked()
 	s.stateMu.Unlock()
 	if state != "asleep" || start != 3*time.Second {
 		t.Errorf("the record: %q, a start of %s (want asleep, 3s)", state, start)
@@ -663,7 +663,7 @@ func TestOnDemandKnownServersStartAsleep(t *testing.T) {
 // nobody there. The next visitor starts it again. -d never is the old way.
 func TestOnDemandIsTheDefault(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	learnStartTime("test jellyfin", "jellyfin", 2*time.Second) // timed before: with -d it would start asleep
+	learnStartTime("test jellyfin", "jellyfin", 0, 2*time.Second) // timed before: with -d it would start asleep
 	s, z, f := napRigIn(t, 10*time.Millisecond, "", true)
 	if starts, _ := f.counts(); starts != 1 || z.stateNow() != napAwake || z.asked {
 		t.Fatalf("with no -d the server starts with its share: %d starts, state %d", starts, z.stateNow())
@@ -803,6 +803,147 @@ func TestOnDemandFrontDoor(t *testing.T) {
 	}
 	if resp, _ := get("/join?token=wrong", nil); resp.StatusCode != 200 { // it is up now: through, as a stranger
 		t.Errorf("up again, anyone gets through: %d", resp.StatusCode)
+	}
+}
+
+// Another share's -s to the port of a server that sleeps goes in by the side
+// door: its visitors are waited for and counted like the first share's own.
+func TestOnDemandASecondLink(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "tsdoor-") // a socket's path has to be short
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	t.Setenv("HOME", home)
+
+	// the first share: an app with a port of its own
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	at := &url.URL{Scheme: "http", Host: "127.0.0.1:" + strconv.Itoa(port)}
+	var starts atomic.Int32
+	var app *http.Server
+	hold := make(chan struct{})
+	c := defaultConfig()
+	c.Quiet, c.OnDemand = true, "1h"
+	first := &share{cfg: c, id: "keeper", mode: "server", token: "one", createdAt: time.Now(), lastStateWrite: time.Now()}
+	z, err := first.onDemand(napSpec{
+		name: "notes", key: "test notes", port: port,
+		launch: func(func(*serverProc)) (*serverProc, *url.URL, error) {
+			ln, err := net.Listen("tcp", at.Host)
+			if err != nil {
+				return nil, nil, err
+			}
+			starts.Add(1)
+			app = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/s/old":
+					http.Redirect(w, r, "http://"+r.Host+"/s/new?x=1", http.StatusFound)
+				case "/s/stream":
+					w.(http.Flusher).Flush()
+					<-hold
+				}
+				io.WriteString(w, "notes at "+r.URL.RequestURI())
+			})}
+			go app.Serve(ln)
+			return nil, at, nil
+		},
+		proxy: func(u *url.URL) http.Handler { return newProxy(u, c, "upstream", false) },
+		halt:  func(*serverProc) { app.Close() },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.closeNaps()
+	record := func() (rec stateRec) {
+		b, _ := os.ReadFile(stateFile("keeper"))
+		json.Unmarshal(b, &rec)
+		return rec
+	}
+	put := func(state string) { // to sleep, now
+		t.Helper()
+		z.idleIs(time.Millisecond)
+		waitFor(t, "the app to be "+state, 5*time.Second, func() bool { return record().Demand == state })
+		z.idleIs(time.Hour)
+	}
+
+	// the second: -s to a part of the same app, by another name for this machine
+	second := func() (*share, *httptest.Server) {
+		c2 := defaultConfig()
+		c2.Quiet, c2.Server, c2.Paths = true, true, []string{"http://localhost:" + strconv.Itoa(port) + "/s/"}
+		s := &share{cfg: c2, id: "second", token: "two"}
+		if err := setupServer(c2, s); err != nil {
+			t.Fatal(err)
+		}
+		link := httptest.NewServer(s)
+		t.Cleanup(link.Close)
+		return s, link
+	}
+	get := func(link *httptest.Server, path string) (string, string) {
+		t.Helper()
+		resp, err := http.Get(link.URL + "/two" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return string(b), resp.Request.URL.RequestURI()
+	}
+	put("asleep")
+	if rec := record(); rec.ServerPort != port {
+		t.Fatalf("the record says where the server was: %+v", rec)
+	}
+	s2, link := second()
+	if s2.keptBy != "keeper" || len(s2.napList()) != 0 {
+		t.Errorf("the second share should know whose server it is (%q), and not sleep itself", s2.keptBy)
+	}
+	if body, _ := get(link, "/a?q=1"); body != "notes at /s/a?q=1" || starts.Load() != 2 {
+		t.Errorf("the second link wakes the app: %q, %d starts", body, starts.Load())
+	}
+	// its redirects stay in the link they were followed from
+	if body, end := get(link, "/old"); body != "notes at /s/new?x=1" || end != "/two/new?x=1" {
+		t.Errorf("a redirect ended at %s with %q", end, body)
+	}
+
+	// used by the second link only, it stays up past its idle time; left alone, it doesn't
+	z.idleIs(300 * time.Millisecond)
+	for i := 0; i < 10; i++ {
+		get(link, "/x")
+		time.Sleep(80 * time.Millisecond)
+	}
+	stream, err := http.Get(link.URL + "/two/stream") // and an open stream is somebody
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if z.stateNow() != napAwake || starts.Load() != 2 {
+		t.Errorf("in use through the second link, it should stay up: state %d, %d starts", z.stateNow(), starts.Load())
+	}
+	close(hold)
+	io.Copy(io.Discard, stream.Body)
+	stream.Body.Close()
+	waitFor(t, "it to sleep once the second link is left alone", 5*time.Second, func() bool { return record().Demand == "asleep" })
+
+	// something else has taken the port meanwhile: that is what -s means then
+	other, err := net.Listen("tcp", at.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "something else") })}
+	go srv.Serve(other)
+	_, fresh := second()
+	if body, _ := get(fresh, "/x"); body != "something else" || starts.Load() != 2 {
+		t.Errorf("with something else on the port: %q, %d starts", body, starts.Load())
+	}
+	srv.Close()
+
+	// the first share is over: the port is just a port, and its side door is gone
+	first.closeNaps()
+	if _, err := os.Stat(sideDoorOf("keeper")); !os.IsNotExist(err) {
+		t.Errorf("the side door should go with its share: %v", err)
+	}
+	if body, _ := get(fresh, "/x"); body != "502 upstream not reachable\n" {
+		t.Errorf("with nothing there: %q", body)
 	}
 }
 

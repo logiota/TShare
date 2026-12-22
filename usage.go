@@ -725,7 +725,8 @@ ON DEMAND
                           started here before isn't started until its first
                           visitor. It stops after this long with nobody there
                           (90m, as without -d). An open page, a stream or a
-                          download is somebody.
+                          download is somebody. So is a visitor to another
+                          share's -s to that server: it wakes it, too.
                           -d never: it stays up for as long as the share
       --d-start <cmd>     the command that starts it (with -s): for a server
                           tshare doesn't run itself — a container, a service

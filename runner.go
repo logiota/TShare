@@ -455,7 +455,7 @@ func newProxy(u *url.URL, c *config, what string, keepHost bool) *httputil.Rever
 		Director: func(req *http.Request) {
 			req.URL.Scheme = u.Scheme
 			req.URL.Host = u.Host
-			if !keepHost {
+			if !keepHost && !bySideDoor(req) {
 				req.Host = u.Host
 			}
 			if base != "" {
@@ -469,7 +469,9 @@ func newProxy(u *url.URL, c *config, what string, keepHost bool) *httputil.Rever
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			ownRedirect(resp, u.Host, base)
+			if !bySideDoor(resp.Request) {
+				ownRedirect(resp, u.Host, base)
+			}
 			return nil
 		},
 		Transport:     proxyTransport,
@@ -515,7 +517,9 @@ func setupServer(c *config, s *share) error {
 	s.mode = "server"
 	s.srvURL = c.Paths[0]
 	s.roots = []rootEnt{{Name: u.Host, Abs: c.Paths[0]}} // placeholder for shared code
-	s.srvProxy = newProxy(u, c, "upstream", false)
+	rp := newProxy(u, c, "upstream", false)
+	rp.Transport = serverTransport(u)
+	s.srvProxy = rp
 	if c.DStart != "" || c.DStop != "" { // -d: a server these commands start and stop
 		if c.demandOff() {
 			return errNeverWithCommands
@@ -531,6 +535,13 @@ func setupServer(c *config, s *share) error {
 			return err
 		}
 		s.srvProxy = z
+		return nil
+	}
+	if keeper, _, ok := keeperOf(portOf(u)); ok && rp.Transport != proxyTransport {
+		s.keptBy = keeper.ID
+		if !c.Quiet {
+			log.Printf("  ▷ reverse-proxying %s — share %s runs that server: this link wakes it too, and keeps it up", s.srvURL, keeper.ID)
+		}
 		return nil
 	}
 	// best-effort: warn (don't fail) if nothing is listening yet

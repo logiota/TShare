@@ -55,6 +55,7 @@ type share struct {
 	tmpFile   string // temp file to delete on exit
 	tmpDir    string // temp dir to delete on exit (yt-dlp / playlist)
 	ctlPath   string // unix control socket (tshare set / info)
+	keptBy    string // -s: the share that runs that server, if one here does
 	createdAt time.Time
 
 	// runtime-mutable via `tshare set` (mu guards password & expiresAt;

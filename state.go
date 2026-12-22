@@ -27,7 +27,7 @@ func (s *share) stateRec(port int) stateRec {
 	}
 	gameJoin, gameHost := s.gameLinks()
 	mesh, meshCode := s.getMesh()
-	demand, startup := s.demandLocked()
+	demand, startup, serverPort := s.demandLocked()
 	target += demandNote(demand)
 	return stateRec{
 		ID: s.id, PID: os.Getpid(), Token: s.token, Mode: s.mode, Title: s.title(),
@@ -39,7 +39,7 @@ func (s *share) stateRec(port int) stateRec {
 		LAN:      s.lanLink(),
 		GameJoin: gameJoin, GameHost: gameHost,
 		Locked: s.cfg.locked(), Trust: s.trust(), Mesh: mesh, MeshCode: meshCode,
-		Demand: demand, StartMS: startup.Milliseconds(),
+		Demand: demand, StartMS: startup.Milliseconds(), ServerPort: serverPort,
 	}
 }
 

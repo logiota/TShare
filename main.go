@@ -157,6 +157,8 @@ type stateRec struct {
 	MeshCode  string    `json:"mesh_code,omitempty"`  // and the code whoever sends back is trusted by
 	Demand    string    `json:"on_demand,omitempty"`  // -d: its server is asleep, waking or awake
 	StartMS   int64     `json:"start_ms,omitempty"`   // -d: how long that server takes to start (the loading bar's length)
+
+	ServerPort int `json:"server_port,omitempty"` // -d: the port that server listens on, or did last; another share's -s to it comes in by this one's side door
 }
 
 // procRec is how a managed server is recorded in the share state so another

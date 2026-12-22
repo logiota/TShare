@@ -233,6 +233,7 @@ func stopShares(targets []stateRec) {
 		os.Remove(stateFile(r.ID))
 		os.Remove(persistFile(r.ID))
 		os.Remove(filepath.Join(ctlDir(), r.ID+".sock"))
+		os.Remove(sideDoorOf(r.ID))
 		fmt.Printf("  ✓ stopped %s (%s)\n", r.ID, r.URL)
 	}
 }
@@ -361,6 +362,7 @@ func cmdPanic() {
 		os.Remove(stateFile(r.ID))
 		os.Remove(persistFile(r.ID))
 		os.Remove(filepath.Join(ctlDir(), r.ID+".sock"))
+		os.Remove(sideDoorOf(r.ID))
 	}
 	// belt & braces: clear any orphaned records/sockets left by crashed shares.
 	wipeDir := func(dir string) {

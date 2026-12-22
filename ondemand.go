@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -154,6 +155,8 @@ type nap struct {
 	wakes  int
 	opened map[string]bool // request URIs that are as good as the secret link (a room's join link)
 	ln     net.Listener    // the front door, if it has one
+	side   net.Listener    // the side door, if it has one
+	last   int             // the port it listens on, or did last: the side door is found by it
 	closed bool
 }
 
@@ -170,7 +173,11 @@ func (s *share) onDemand(sp napSpec) (*nap, error) {
 	if err != nil {
 		return nil, err
 	}
-	return z, z.begin()
+	if err := z.begin(); err != nil {
+		return z, err
+	}
+	z.sideDoor()
+	return z, nil
 }
 
 // newNap makes the door and sets the server going. Only where -d was given
@@ -184,7 +191,10 @@ func (s *share) newNap(sp napSpec) (*nap, error) {
 	z := &nap{s: s, napSpec: sp, idle: idle, asked: c.demandAsked(), secret: randToken(22)}
 	z.doze = time.AfterFunc(idle, z.nobody)
 	if t, ok := startTimeOf(sp.key); ok {
-		z.expect = t.expected()
+		z.expect, z.last = t.expected(), t.Port
+	}
+	if sp.port > 0 {
+		z.last = sp.port
 	}
 	var at *url.URL
 	if sp.up != nil {
@@ -193,7 +203,7 @@ func (s *share) newNap(sp napSpec) (*nap, error) {
 	z.mu.Lock()
 	switch {
 	case at != nil:
-		z.state, z.next, z.at = napAwake, sp.proxy(at), at
+		z.state, z.next, z.at, z.last = napAwake, sp.proxy(at), at, portOf(at)
 		z.settle()
 		z.say("  ▷ %s is up already: it is stopped after %s with nobody there", sp.name, spanOf(idle))
 	case z.expect > 0 && z.asked:
@@ -263,7 +273,7 @@ func (z *nap) rouse(turn chan struct{}, began time.Time, aloud bool) {
 	var learned startTime
 	if err == nil {
 		answering(at, p, napAnswer)
-		learned = learnStartTime(z.key, z.name, time.Since(began))
+		learned = learnStartTime(z.key, z.name, portOf(at), time.Since(began))
 	}
 	took := time.Since(began)
 	var next http.Handler
@@ -282,7 +292,7 @@ func (z *nap) rouse(turn chan struct{}, began time.Time, aloud bool) {
 		dead, z.proc = z.proc, nil // it was born, and then didn't make it
 		z.state, z.err, z.failed = napAsleep, err, time.Now()
 	} else {
-		z.state, z.proc, z.next, z.at = napAwake, p, next, at
+		z.state, z.proc, z.next, z.at, z.last = napAwake, p, next, at, portOf(at)
 		z.wakes++
 		z.expect = learned.expected()
 		z.settle()
@@ -447,10 +457,12 @@ func (z *nap) close() {
 	}
 	z.closed = true
 	z.doze.Stop()
-	p, state, turn, ln := z.proc, z.state, z.turn, z.ln
+	p, state, turn, doors := z.proc, z.state, z.turn, []net.Listener{z.ln, z.side}
 	z.mu.Unlock()
-	if ln != nil {
-		ln.Close()
+	for _, ln := range doors {
+		if ln != nil {
+			ln.Close()
+		}
 	}
 	if state == napWaking && p == nil && z.halt != nil { // a service on its way up: let the start finish, then stop it
 		select {
@@ -804,6 +816,92 @@ func (z *nap) open(link string) {
 }
 
 // ---------------------------------------------------------------------------
+// the side door: a second link to the same server. One share runs an app, and
+// another points at its port (tshare -s http://localhost:8096/music/). Left to
+// itself, that one can't tell a server that is asleep from one that isn't
+// there, and the first never hears of its visitors: the server would be
+// stopped while they use it, and their link would be dead until somebody
+// opened the other. So a server that sleeps has a side door, a socket beside
+// its share's control socket, where it is what the share's own visitors get:
+// woken, waited for and counted. That is where -s goes for it.
+
+func sideDoorOf(id string) string { return filepath.Join(ctlDir(), id+".door") }
+
+type sideDoorKey struct{}
+
+// bySideDoor: the request came in there. It is passed on as it is, and so is
+// the answer: the share it comes from has seen to its Host, and will see to
+// where a redirect leads.
+func bySideDoor(r *http.Request) bool { return r.Context().Value(sideDoorKey{}) != nil }
+
+func (z *nap) sideDoor() {
+	path := sideDoorOf(z.s.id)
+	os.Remove(path) // left by a crash
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		z.say("  ⚠ no side door to %s: another share's -s to it won't wake it (%v)", z.name, err)
+		return
+	}
+	z.mu.Lock()
+	z.side = ln
+	z.mu.Unlock()
+	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		z.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sideDoorKey{}, true)))
+	}))
+}
+
+// keeperOf is the share here whose on-demand server has this port: up on it
+// now or, failing that, last seen on it.
+func keeperOf(port int) (keeper stateRec, up, ok bool) {
+	for _, r := range loadStates() {
+		if port <= 0 || r.ServerPort != port || !recAlive(r) {
+			continue
+		}
+		if r.Demand != "asleep" || len(r.Procs) > 0 { // (still stopping: it isn't gone yet)
+			return r, true, true
+		}
+		keeper, ok = r, true
+	}
+	return keeper, false, ok
+}
+
+// serverTransport is how -s reaches its server. The way is chosen whenever a
+// connection is made, so it doesn't matter which share was there first: in by
+// the side door if another share keeps that server, else straight to the port.
+func serverTransport(u *url.URL) *http.Transport {
+	if u.Scheme != "http" || !isLocalServerURL(u.String()) {
+		return proxyTransport
+	}
+	port, t := portOf(u), proxyTransport.Clone()
+	straight := t.DialContext
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		keeper, up, ok := keeperOf(port)
+		if ok && !up { // asleep, so what answers there is something else — or it, woken since
+			if conn, err := straight(ctx, network, addr); err == nil {
+				if _, up, _ = keeperOf(port); !up {
+					return conn, nil
+				}
+				conn.Close()
+			}
+		}
+		if ok {
+			if conn, err := (&net.Dialer{}).DialContext(ctx, "unix", sideDoorOf(keeper.ID)); err == nil {
+				return conn, nil
+			}
+		}
+		return straight(ctx, network, addr)
+	}
+	return t
+}
+
+// portOf is a URL's port, its scheme's own where it names none.
+func portOf(u *url.URL) int {
+	_, p, _ := net.SplitHostPort(hostPort(u))
+	n, _ := strconv.Atoi(p)
+	return n
+}
+
+// ---------------------------------------------------------------------------
 // the share's side
 
 // napOn is the nap of the server on a port, if it has one.
@@ -845,16 +943,20 @@ func (s *share) knock(w http.ResponseWriter, r *http.Request) {
 }
 
 // demandLocked is what the share's record says about on demand: asleep,
-// waking or awake ("" for a share with nothing that sleeps), and how long a
-// start takes. The caller holds stateMu.
-func (s *share) demandLocked() (state string, start time.Duration) {
+// waking or awake ("" for a share with nothing that sleeps), how long a start
+// takes, and the port its side door stands in for (0: there is none). The
+// caller holds stateMu.
+func (s *share) demandLocked() (state string, start time.Duration, port int) {
 	if len(s.naps) == 0 {
-		return "", 0
+		return "", 0, 0
 	}
 	z := s.naps[0]
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	return [...]string{"asleep", "waking", "awake", "asleep"}[z.state], z.expect
+	if z.side != nil {
+		port = z.last
+	}
+	return [...]string{"asleep", "waking", "awake", "asleep"}[z.state], z.expect, port
 }
 
 // demandRow is the line about it in the block a share prints when it starts.
@@ -957,6 +1059,8 @@ func (s *share) demandNotes() {
 			log.Printf("  ⚠ -d: that MiroTalk runs elsewhere (--mirotalk-url): there is nothing here to put to sleep")
 		case s.mode == "room":
 			// said where it was found running
+		case s.keptBy != "":
+			log.Printf("  ℹ -d: share %s runs that server, and says how long it may sit idle", s.keptBy)
 		case s.mode == "server" && !c.Ollama:
 			log.Printf("  ⚠ -d: tshare didn't start that server, so it can't stop it — say how (--d-start, --d-stop),")
 			log.Printf("     or let tshare run it: tshare run -d -- <command>")
@@ -1116,6 +1220,7 @@ type startTime struct {
 	First int64     `json:"first_ms"` // its first start: the first setup
 	Est   int64     `json:"ms"`       // what a start is expected to take now
 	Last  int64     `json:"last_ms"`
+	Port  int       `json:"port,omitempty"` // where it listened
 	N     int       `json:"starts"`
 	At    time.Time `json:"at"`
 }
@@ -1150,7 +1255,7 @@ func startTimeOf(key string) (startTime, bool) {
 // learnStartTime files a start. The first is the bar's length as it stands;
 // each one after pulls it halfway to what was just seen, so one slow morning
 // doesn't set it and a server that got faster isn't waited for.
-func learnStartTime(key, name string, took time.Duration) startTime {
+func learnStartTime(key, name string, port int, took time.Duration) startTime {
 	startTimesMu.Lock()
 	defer startTimesMu.Unlock()
 	all := loadStartTimes()
@@ -1160,7 +1265,7 @@ func learnStartTime(key, name string, took time.Duration) startTime {
 	} else {
 		t.Est = (t.Est + ms) / 2
 	}
-	t.Name, t.Last, t.N, t.At = name, ms, t.N+1, time.Now().UTC()
+	t.Name, t.Port, t.Last, t.N, t.At = name, port, ms, t.N+1, time.Now().UTC()
 	all[key] = t
 	os.MkdirAll(filepath.Dir(startTimesFile()), 0o700)
 	writeJSON(startTimesFile(), all)
