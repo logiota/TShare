@@ -499,6 +499,64 @@ func TestFolderEngineHoldsTheFirstVisitor(t *testing.T) {
 
 // A busy page doesn't use up the machine's ports: connections to the server
 // behind a share are kept between requests, not made anew for most of them.
+// An app redirects to the address it was asked by, which is its own port here
+// (Jellyfin: /web to http://127.0.0.1:8096/web/). A visitor stays in the link.
+func TestProxyRedirectsStayInTheLink(t *testing.T) {
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			w.Header().Set("Location", "web/")
+			w.WriteHeader(http.StatusFound)
+		case "/web", "/a/b/c":
+			http.Redirect(w, r, "http://"+r.Host+"/web/?q=a%20b#top", http.StatusMovedPermanently)
+		case "/out":
+			http.Redirect(w, r, "https://example.com/web/", http.StatusFound)
+		default:
+			io.WriteString(w, "app at "+r.URL.RequestURI())
+		}
+	}))
+	defer app.Close()
+	c := defaultConfig()
+	c.Quiet = true
+	for _, base := range []string{"", "/sub"} { // -s http://host:port, and http://host:port/sub
+		u, _ := url.Parse(app.URL)
+		if base != "" {
+			sub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/sub/a/b" {
+					http.Redirect(w, r, "http://"+r.Host+"/sub/web/?q=a%20b", http.StatusFound)
+					return
+				}
+				io.WriteString(w, "app at "+strings.TrimPrefix(r.URL.RequestURI(), base))
+			}))
+			defer sub.Close()
+			u, _ = url.Parse(sub.URL + base)
+		}
+		s := &share{cfg: c, mode: "server", token: "tok", srvProxy: newProxy(u, c, "upstream", false)}
+		link := httptest.NewServer(s)
+		defer link.Close()
+		want := map[string]string{"/tok/": "/tok/web/", "/tok/web": "/tok/web/?q=a%20b", "/tok/web/": "/tok/web/", "/tok/a/b/c": "/tok/web/?q=a%20b", "/tok/x/y": "/tok/x/y"}
+		if base != "" {
+			want = map[string]string{"/tok/a/b": "/tok/web/?q=a%20b", "/tok/x/": "/tok/x/"}
+		}
+		for ask, end := range want {
+			resp, err := http.Get(link.URL + ask)
+			if err != nil {
+				t.Errorf("%s%s: %v", base, ask, err)
+				continue
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if got := resp.Request.URL; "http://"+got.Host != link.URL || got.RequestURI() != end || string(body) != "app at "+strings.TrimPrefix(end, "/tok") {
+				t.Errorf("%s%s ended at %s with %q, want %s in the link", base, ask, got, body, end)
+			}
+		}
+		cl := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		if resp, err := cl.Get(link.URL + "/tok/out"); base == "" && (err != nil || resp.Header.Get("Location") != "https://example.com/web/") {
+			t.Errorf("a redirect to somewhere else is the app's business: %v %v", resp, err)
+		}
+	}
+}
+
 func TestProxyKeepsItsConnections(t *testing.T) {
 	var made atomic.Int32
 	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

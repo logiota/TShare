@@ -246,9 +246,13 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// -s: reverse-proxy to a user-run server. Forward the token-stripped path
 	// straight through (the upstream expects root-relative paths), preserving
-	// method, body, query and WebSocket upgrades.
+	// method, body, query and WebSocket upgrades. So is a slash at the end:
+	// without it, an app would redirect to the address it was asked for.
 	if s.srvProxy != nil {
 		r.URL.Path = "/" + rel
+		if rel != "" && strings.HasSuffix(p, "/") {
+			r.URL.Path += "/"
+		}
 		r.URL.RawPath = ""
 		s.srvProxy.ServeHTTP(rec, r)
 		return

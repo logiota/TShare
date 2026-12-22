@@ -424,6 +424,27 @@ func brewSuggest(cmd string) string {
 	}
 }
 
+// ownRedirect makes a redirect to the server's own address a relative one. An
+// app builds it from the Host it was asked by, and that is where tshare finds
+// it: http://127.0.0.1:8096/web/ would send visitors to their own machine.
+// Relative, it is right under /<token>/, at the root and on the LAN alike.
+func ownRedirect(resp *http.Response, host, base string) {
+	to, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || to.Host != host {
+		return
+	}
+	asked := strings.TrimPrefix(resp.Request.URL.EscapedPath(), base)
+	up := strings.Repeat("../", max(0, strings.Count(asked, "/")-1))
+	loc := "./" + up + strings.TrimPrefix(strings.TrimPrefix(to.EscapedPath(), base), "/")
+	if to.RawQuery != "" {
+		loc += "?" + to.RawQuery
+	}
+	if to.Fragment != "" {
+		loc += "#" + to.EscapedFragment()
+	}
+	resp.Header.Set("Location", loc)
+}
+
 // newProxy builds the reverse proxy tshare puts in front of any upstream — -s,
 // `run`/`host`, and the copyparty backend. keepHost=false presents the
 // upstream's own Host (dev-server host checks pass); keepHost=true forwards
@@ -446,6 +467,10 @@ func newProxy(u *url.URL, c *config, what string, keepHost bool) *httputil.Rever
 			if _, ok := req.Header["User-Agent"]; !ok {
 				req.Header.Set("User-Agent", "") // don't inject Go's default UA
 			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			ownRedirect(resp, u.Host, base)
+			return nil
 		},
 		Transport:     proxyTransport,
 		FlushInterval: 250 * time.Millisecond, // stream downloads
