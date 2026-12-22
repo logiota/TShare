@@ -391,7 +391,47 @@ func nextGuard(id string, httpsPort int) bool {
 	return false
 }
 
-// guardLine is what `tshare doctor` says about it.
+type checkLine struct {
+	ok   bool
+	text string
+}
+
+// portLines is what `tshare doctor` says about the HTTPS ports shares are on:
+// whether wrong addresses are ignored there, and whether public links are.
+func portLines() (out []checkLine) {
+	ports, public := map[int]bool{}, map[int][]string{}
+	for _, r := range loadStates() {
+		if r.Local || !recAlive(r) {
+			continue
+		}
+		ports[r.HTTPSPort] = true
+		if !r.Tailnet {
+			public[r.HTTPSPort] = append(public[r.HTTPSPort], r.ID)
+		}
+	}
+	if len(ports) == 0 {
+		ports[443] = true
+	}
+	for _, p := range []int{443, 8443, 10000} { // all that Funnel has
+		if !ports[p] {
+			continue
+		}
+		on := ""
+		if len(ports) > 1 || p != 443 {
+			on = fmt.Sprintf(" on port %d", p)
+		}
+		ok, line := guardLine(&config{HTTPSPort: p})
+		out = append(out, checkLine{ok, "wrong addresses" + on + " " + line})
+		if st, err := tsServing(&config{HTTPSPort: p}); err == nil && len(public[p]) > 0 && !st.public(p) {
+			out = append(out, checkLine{false, fmt.Sprintf("Funnel is off on port %d, so these links work on your tailnet only: %s\n"+
+				"    something was put there with `tailscale serve`, which turns it off (tshare ls shows what is tailnet-only)\n"+
+				"    stop that, then start one of these again: that turns it on for all of them", p, strings.Join(public[p], ", "))})
+		}
+	}
+	return out
+}
+
+// guardLine is what portLines says about wrong addresses.
 func guardLine(c *config) (ok bool, text string) {
 	st, err := tsServing(c)
 	if err != nil {

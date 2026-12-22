@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -35,7 +36,7 @@ func (s *share) stateRec(port int) stateRec {
 		HTTPSPort: s.cfg.HTTPSPort, Port: port, Password: s.getPassword() != "",
 		MaxDL: s.maxDL.Load(), Downloads: s.dl.Load(), Uploads: s.upCount.Load(),
 		Created: s.createdAt, Expires: s.getExpires(),
-		Procs: procs, RootMount: s.mtRootMounted, Guard: s.guard != nil,
+		Procs: procs, RootMount: s.mtRootMounted, Guard: s.guard != nil, FellBack: s.fellBack,
 		LAN:      s.lanLink(),
 		GameJoin: gameJoin, GameHost: gameHost,
 		Locked: s.cfg.locked(), Trust: s.trust(), Mesh: mesh, MeshCode: meshCode,
@@ -444,6 +445,11 @@ func cmdResume(args []string) {
 			break
 		}
 	}
+
+	// Public shares first: a tailnet-only one keeps off their port (ownPort), so
+	// they have the port they had whichever is recorded first.
+	tailnet := func(r persistRec) bool { return hasArg(r.Args, "-t") || hasArg(r.Args, "--tailnet") }
+	sort.SliceStable(recs, func(i, j int) bool { return !tailnet(recs[i]) && tailnet(recs[j]) })
 
 	exe, _ := os.Executable()
 	n := 0

@@ -487,8 +487,9 @@ func cmdDoctor() {
 			strings.TrimSpace(string(out)))
 	}
 
-	ok, line := guardLine(c)
-	fmt.Printf("  %s wrong addresses %s\n", okm(ok), line)
+	for _, l := range portLines() {
+		fmt.Printf("  %s %s\n", okm(l.ok), l.text)
+	}
 	if n := len(loadBans()); n > 0 {
 		fmt.Printf("  ✓ banned: %d %s (tshare ban)\n", n, plural(n, "address or range", "addresses and ranges"))
 	}

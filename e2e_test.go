@@ -226,6 +226,9 @@ func fakeTailscale(dir string, args []string) int {
 	}
 	var kept []string
 	for _, m := range mounts {
+		if m[1] == port && !off { // Funnel is on or off for the whole port
+			m[0] = args[0]
+		}
 		if m[1] != port || m[2] != path {
 			kept = append(kept, strings.Join(m, " "))
 		}
@@ -753,6 +756,35 @@ func TestE2ETailscaleMounts(t *testing.T) {
 		t.Errorf("no Funnel should fall back to serve: exit %d tailnet=%v mounts=%q\n%s", code, fb.Tailnet, mounts(), out)
 	}
 	e.ok("rm", fb.ID)
+
+	// Public and tailnet-only on one port would undo each other: Funnel is on
+	// or off for the whole port. Whichever comes second takes another.
+	pub := e.share("--no-lan", f)
+	e.guardLine()
+	tn = e.share("--no-lan", "-t", f)
+	if log := e.shareLog(tn.ID); tn.HTTPSPort != 8443 || !strings.HasPrefix(tn.URL, "https://"+fakeHost+":8443/") || !strings.Contains(log, "it is on port 8443") {
+		t.Errorf("a tailnet-only share beside a public one: %s\n%s", tn.URL, log)
+	}
+	if m := mounts(); !strings.Contains(m, "funnel 443 /"+pub.Token+" ") || !strings.Contains(m, "serve 8443 /"+tn.Token+" ") {
+		t.Errorf("the public link must stay public, the other not: %q", m)
+	}
+	if _, out, code := e.tryShare(nil, "--no-lan", "--https-port", "8443", f); code == 0 || !strings.Contains(out, "put those on the internet") {
+		t.Errorf("Funnel on a port with tailnet-only links should be refused: exit %d\n%s", code, out)
+	}
+	e.ok("rm", pub.ID, tn.ID)
+	expect(t, "mounts after both", mounts(), "")
+	tn = e.share("--no-lan", "-t", f)
+	pub = e.share("--no-lan", f)
+	if m := mounts(); tn.HTTPSPort != 443 || pub.HTTPSPort != 8443 || !strings.Contains(m, "serve 443 /"+tn.Token+" ") || !strings.Contains(m, "funnel 8443 /"+pub.Token+" ") {
+		t.Errorf("a public share beside a tailnet-only one must not publish that: %q", m)
+	}
+	e.ok("rm", pub.ID, tn.ID)
+	fb, _, _ = e.tryShare([]string{"FAKE_TS_NO_FUNNEL=1"}, "--no-lan", f)
+	fb2, _, _ := e.tryShare([]string{"FAKE_TS_NO_FUNNEL=1"}, "--no-lan", f)
+	if fb.HTTPSPort != 443 || fb2.HTTPSPort != 443 {
+		t.Errorf("without Funnel there is nothing to keep apart: ports %d and %d", fb.HTTPSPort, fb2.HTTPSPort)
+	}
+	e.ok("rm", fb.ID, fb2.ID)
 
 	// one share holds the root; a second is refused instead of replacing it
 	e.file("site/index.html", "<!doctype html>ROOT")

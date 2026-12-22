@@ -147,6 +147,7 @@ type stateRec struct {
 	Created   time.Time `json:"created"`
 	Expires   time.Time `json:"expires,omitempty"`
 	Procs     []procRec `json:"procs,omitempty"`      // managed servers we own (run/host/room) → reap on rm/panic
+	FellBack  bool      `json:"fell_back,omitempty"`  // tailnet-only because Funnel can't be had here
 	RootMount bool      `json:"root_mount,omitempty"` // we hold the funnel/serve root path
 	Guard     bool      `json:"guard,omitempty"`      // can take over the guard at the root (silence.go) when the share that keeps it ends
 	LAN       string    `json:"lan_url,omitempty"`    // the same share reached directly on the local network

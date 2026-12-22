@@ -115,6 +115,7 @@ type share struct {
 	mirotalkJWTKey string // MiroTalk JWT signing key for sealed room tokens
 	kuma           bool   // --kuma: exposing Uptime Kuma at the funnel root
 	kumaURL        string // the root dashboard URL
+	fellBack       bool   // it would be public, but Funnel can't be had here
 	mtRootMounted  bool   // we mounted the funnel/serve ROOT path → unmount on exit
 
 	procs []*serverProc // managed local servers we launched (run/host/room) — stopped on exit; under stateMu once serving
@@ -1085,6 +1086,11 @@ func (s *share) publish(ep *endpoint) error {
 		if host == "" {
 			return errors.New("no MagicDNS name; enable MagicDNS + HTTPS in the Tailscale admin console")
 		}
+		if note, err := ownPort(c); err != nil {
+			return err
+		} else if note != "" {
+			fmt.Fprintln(os.Stderr, "  ℹ "+note)
+		}
 		if c.Root || s.roomLocal || s.kuma { // a room and Kuma go to the root too, once they are up (startBackends)
 			if err := rootTaken(c); err != nil {
 				return err
@@ -1102,7 +1108,7 @@ func (s *share) publish(ep *endpoint) error {
 			// the user explicitly asked for funnel-only behavior.
 			if !c.Tailnet && funnelUnavailable(out) {
 				if out2, err2 := tsMount(&config{Tailnet: true, HTTPSPort: c.HTTPSPort, TSBin: c.TSBin}, mount, port); err2 == nil {
-					c.Tailnet = true
+					c.Tailnet, s.fellBack = true, true
 					fmt.Fprintln(os.Stderr, "  ⚠ Funnel unavailable — fell back to tailnet-only (serve).")
 					fmt.Fprintln(os.Stderr, "    enable Funnel for public links: https://tailscale.com/kb/1223/funnel")
 				} else {

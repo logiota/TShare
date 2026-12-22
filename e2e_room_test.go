@@ -177,7 +177,7 @@ func TestE2ERootIsNotTakenFromSomethingElse(t *testing.T) {
 	os.WriteFile(filepath.Join(site, "index.html"), []byte("hi"), 0o644)
 	other := httptest.NewServer(http.NotFoundHandler())
 	defer other.Close()
-	theirs := "serve 443 / " + other.URL
+	theirs := "funnel 443 / " + other.URL
 	dir := mirotalkIn(e, "mirotalk", false, "example_key")
 	for _, args := range [][]string{{"--root", site}, {"--room", "--mirotalk-dir", dir, "--mirotalk-port", aPort(t)}} {
 		os.WriteFile(mounts, []byte(theirs+"\n"), 0o600)
@@ -188,6 +188,15 @@ func TestE2ERootIsNotTakenFromSomethingElse(t *testing.T) {
 			t.Errorf("%v: the other mount should be as it was: %q", args, b)
 		}
 	}
+	// theirs for the tailnet only: Funnel there would publish it, so tshare goes elsewhere
+	private := "serve 443 / " + other.URL
+	os.WriteFile(mounts, []byte(private+"\n"), 0o600)
+	p := e.share("--root", site)
+	if b, _ := os.ReadFile(mounts); p.HTTPSPort != 8443 || !strings.HasPrefix(string(b), private+"\n") {
+		t.Errorf("a public root beside their private one: port %d %q", p.HTTPSPort, b)
+	}
+	e.ok("rm", p.ID)
+	os.WriteFile(mounts, []byte(theirs+"\n"), 0o600)
 	other.Close() // nothing behind it any more: left from a crash, as far as anybody can tell
 	r := e.share("--root", site)
 	if b, _ := os.ReadFile(mounts); !strings.Contains(string(b), "funnel 443 / ") {

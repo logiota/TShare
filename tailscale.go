@@ -150,6 +150,51 @@ func tsMounted(c *config) (mounts map[string]string, ok bool) {
 // rootTaken is why the root of this node can't be had: a mount replaces what
 // is there, and taking it down afterwards doesn't bring that back. A mount
 // with nothing listening behind it is left from a crash, and may go.
+// ownPort keeps public and tailnet-only shares off each other's HTTPS ports.
+// Funnel is on or off for a whole port: `tailscale serve` on one takes every
+// public link there off the internet, and `tailscale funnel` puts every
+// tailnet-only one on it. Unless a port was asked for, the share takes the next
+// that fits; it returns what to say about that.
+func ownPort(c *config) (note string, err error) {
+	st, err := tsServing(c)
+	if err != nil {
+		return "", nil // the mount will say what is wrong
+	}
+	// Shares that would be public if Funnel could be had here don't count, nor
+	// does the guard: it is as public as its port.
+	wanted := map[string]bool{}
+	for _, r := range loadStates() {
+		if r.FellBack && recAlive(r) {
+			wanted[fmt.Sprintf("%d/%s", r.HTTPSPort, r.Token)] = true
+			wanted[fmt.Sprintf("%d/", r.HTTPSPort)] = r.RootMount
+		}
+	}
+	used := map[int]bool{}
+	for m, to := range st.mounts() {
+		p, _, _ := strings.Cut(m, "/")
+		n, _ := strconv.Atoi(p)
+		used[n] = used[n] || !wanted[m] && !isGuard(n, to)
+	}
+	fits := func(p int) bool { return !used[p] || st.public(p) != c.Tailnet }
+	if fits(c.HTTPSPort) {
+		return "", nil
+	}
+	was, has, would := c.HTTPSPort, "tailnet-only", "put those on the internet"
+	ports := []int{443, 8443, 10000} // the ones Funnel has
+	if c.Tailnet {
+		has, would = "public", "take those off the internet"
+	}
+	if was == 443 {
+		for _, p := range ports {
+			if fits(p) {
+				c.HTTPSPort = p
+				return fmt.Sprintf("port 443 has %s links, and this one there would %s: it is on port %d", has, would, p), nil
+			}
+		}
+	}
+	return "", fmt.Errorf("port %d has %s links, and this one there would %s — use another with --https-port, or stop those first (tshare ls)", was, has, would)
+}
+
 func rootTaken(c *config) error {
 	if owner := rootInUse(); owner != "" {
 		return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)

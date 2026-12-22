@@ -389,6 +389,10 @@ The list is `~/.tshare/bans.json`, and a change to it counts in every running sh
 
 **What can't be hidden:** `<host>.ts.net` resolves, and Tailscale itself completes the TLS handshake with a certificate that carries your node's name, before tshare hears of the visitor. Someone who already knows the name can tell that a node with Funnel is there, but not whether it shares anything, or what. `tshare doctor` says whether wrong addresses are being ignored.
 
+## Public and tailnet-only side by side
+
+Funnel is on or off for a whole port. A `tailscale serve` on port 443 therefore takes every public link there off the internet, and a Funnel link there would put tailnet-only ones on it. So whichever kind comes second goes to a port of its own (8443, then 10000), and tshare says so; with `--https-port` it refuses instead. After a restart, `tshare resume` starts the public ones first, so they keep port 443. If something else did it, `tshare doctor` lists the public links that are off the internet.
+
 ## Uptime Kuma monitor (`tshare kuma`)
 
 Expose your [Uptime Kuma](https://github.com/louislam/uptime-kuma) status monitor over the funnel with one command:
