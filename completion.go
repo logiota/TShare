@@ -36,6 +36,7 @@ var subcommands = map[string][]string{
 	"room":       {"install", "status"},
 	"kuma":       {"install", "status"},
 	"syncthing":  {"join"},
+	"node":       {"add", "join", "copy", "skip", "apps", "resume", "remove"},
 }
 
 // completions is what fits where the cursor is: words are the arguments typed
@@ -112,6 +113,12 @@ func completions(words []string) []string {
 			add(rangeText(b.Range))
 		}
 		add("--all")
+	case first == "node" && len(words) == 3 && (words[1] == "copy" || words[1] == "skip"):
+		for _, r := range liveShares() {
+			add(r.ID)
+		}
+	case first == "node" && len(words) == 3 && words[1] == "apps":
+		add("on", "off")
 	case subcommands[first] != nil && len(words) == 2:
 		add(subcommands[first]...)
 		if first == "syncthing" {

@@ -125,7 +125,11 @@ func (s *share) launchServer(sp srvSpec) (*serverProc, error) {
 		}
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = sp.dir
-		cmd.Env = append(withoutEnv(os.Environ(), daemonEnv), env...)
+		base := withoutEnv(os.Environ(), daemonEnv)
+		if s.cfg.copyOf != "" { // a copy is given its password that way: that is not the app's business
+			base = withoutEnv(withoutEnv(base, "TSHARE_PASSWORD"), "TSHARE_NODE")
+		}
+		cmd.Env = append(base, env...)
 		cmd.Stdout, cmd.Stderr = out, out
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // spawns children → kill the group
 		if err := cmd.Start(); err != nil {
@@ -577,7 +581,7 @@ func setupRun(c *config, s *share) error {
 	// In run mode --port is the UPSTREAM (node) port; tshare's own backend
 	// listener must NOT reuse it, so free c.Port for auto-pick after capturing.
 	wantPort := c.Port
-	c.Port = 0
+	c.Port, c.wantPort = 0, wantPort
 	// -b: the detached child re-runs this and owns the server. Launching here
 	// too would double-start it (a port clash with --port) and orphan ours.
 	if c.Background && !c.daemonChild {

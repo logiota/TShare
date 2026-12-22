@@ -197,6 +197,8 @@ type config struct {
 	encKeyHex    string // passed to bg child so it inherits the inbox key
 	tokenSeed    string // --__token: serve this exact secret path again (daemon child / resume) so handed-out links survive a restart
 	expiresPin   string // --__expires: absolute RFC3339 deadline (resume) so a restart doesn't silently extend the share
+	copyOf       string // --__copy: this is a copy of another node's share (node.go)
+	wantPort     int    // run/host: the --port the app was given (Port is cleared for tshare's own)
 	bindPort     int    // --__bindport: rebind tshare's own backend port (resume) so a --local link is identical too
 }
 
@@ -369,6 +371,7 @@ func registerFlags(fs *flag.FlagSet, c *config) {
 	fs.StringVar(&c.tokenSeed, "__token", c.tokenSeed, "")
 	fs.StringVar(&c.expiresPin, "__expires", c.expiresPin, "")
 	fs.IntVar(&c.bindPort, "__bindport", c.bindPort, "")
+	fs.StringVar(&c.copyOf, "__copy", c.copyOf, "")
 }
 
 // durFlag accepts 30m / 2h / 1d / 1w / never, and records explicit use.

@@ -160,9 +160,13 @@ func fakeTailscale(dir string, args []string) int {
 			}
 		}
 	}
+	fakeHost := fakeHost
+	if h := os.Getenv("FAKE_TS_HOST"); h != "" { // another node
+		fakeHost = h
+	}
 	switch {
 	case len(args) >= 1 && args[0] == "status":
-		fmt.Printf(`{"BackendState":"Running","Self":{"DNSName":"%s."}}`+"\n", fakeHost)
+		fmt.Printf(`{"BackendState":"Running","Self":{"DNSName":"%s.","TailscaleIPs":["127.0.0.1"]}}`+"\n", fakeHost)
 		return 0
 	case len(args) >= 2 && (args[0] == "serve" || args[0] == "funnel") && args[1] == "status":
 		type handler struct{ Proxy string }
@@ -248,7 +252,8 @@ func fakeTailscale(dir string, args []string) int {
 		fmt.Fprintln(os.Stderr, "Another client is changing the serve config; please try again.")
 		return 1
 	}
-	os.WriteFile(file, []byte(strings.Join(kept, "\n")+"\n"), 0o600)
+	os.WriteFile(file+".new", []byte(strings.Join(kept, "\n")+"\n"), 0o600)
+	os.Rename(file+".new", file) // whoever reads it meanwhile sees the one or the other
 	return 0
 }
 
@@ -1150,7 +1155,7 @@ func TestBuildMatrix(t *testing.T) {
 			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
 	}
-	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns", "nokeys", "nosyncthing"}
+	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns", "nokeys", "nosyncthing", "nonode"}
 	for _, tags := range append(modules, strings.Join(modules, " ")) {
 		t.Run("without "+strings.ReplaceAll(tags, "no", ""), func(t *testing.T) {
 			t.Parallel()

@@ -150,6 +150,8 @@ type stateRec struct {
 	FellBack  bool      `json:"fell_back,omitempty"`  // tailnet-only because Funnel can't be had here
 	RootMount bool      `json:"root_mount,omitempty"` // we hold the funnel/serve root path
 	Guard     bool      `json:"guard,omitempty"`      // can take over the guard at the root (silence.go) when the share that keeps it ends
+	CopyOf    string    `json:"copy_of,omitempty"`    // a copy of another node's share (node.go): "<node>/<its id there>/<the node's name>"
+	Also      string    `json:"also,omitempty"`       // where a second node has a copy of it
 	LAN       string    `json:"lan_url,omitempty"`    // the same share reached directly on the local network
 	GameJoin  string    `json:"game_join,omitempty"`  // --gamelink: the JOIN link (child's live session id)
 	GameHost  string    `json:"game_host,omitempty"`  // --gamelink: the auto-host (#gnhost) link
@@ -355,7 +357,9 @@ var reservedFlags = map[string]bool{
 }
 
 // launchShare starts a share in the background and returns its published state.
-func launchShare(argv []string) (stateRec, error) {
+func launchShare(argv []string) (stateRec, error) { return launchShareEnv(argv) }
+
+func launchShareEnv(argv []string, env ...string) (stateRec, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return stateRec{}, err
@@ -364,6 +368,7 @@ func launchShare(argv []string) (stateRec, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, insertArgs(argv, launchFlags...)...)
+	cmd.Env = append(os.Environ(), env...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	runErr := cmd.Run()

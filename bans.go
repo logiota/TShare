@@ -52,7 +52,8 @@ type ban struct {
 	Since time.Time    `json:"since"`
 	Until time.Time    `json:"until"` // zero: until somebody lifts it
 	Why   string       `json:"why"`
-	Auto  bool         `json:"auto"` // counted, not set by hand
+	Auto  bool         `json:"auto"`           // counted, not set by hand
+	From  string       `json:"from,omitempty"` // the second node it was made on (node.go), "" for this one
 }
 
 func (b ban) over(now time.Time) bool { return !b.Until.IsZero() && !now.Before(b.Until) }
@@ -645,7 +646,11 @@ func listBans(asJSON bool) {
 	}
 	for _, b := range list {
 		why := strconv.QuoteToGraphic(b.Why) // the file is the owner's, but a note may be anybody's words
-		fmt.Printf("  %-*s  %-20s %s\n", width, rangeText(b.Range), untilText(b.Until), why[1:len(why)-1])
+		from := ""
+		if b.From != "" {
+			from = "  (banned on " + b.From + ")"
+		}
+		fmt.Printf("  %-*s  %-20s %s%s\n", width, rangeText(b.Range), untilText(b.Until), why[1:len(why)-1], from)
 	}
 	fmt.Println("\n  lift one: tshare unban " + rangeText(list[0].Range))
 }
@@ -674,6 +679,9 @@ func cmdUnban(args []string) {
 	}
 	for _, b := range gone {
 		fmt.Printf("  ✓ %s is let in again\n", rangeText(b.Range))
+		if b.From != "" {
+			fmt.Printf("    it was banned on %s, and comes back from there: lift it there too\n", b.From)
+		}
 	}
 	missed := false
 	for _, p := range lift {

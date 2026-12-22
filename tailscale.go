@@ -23,7 +23,9 @@ type tsInfo struct {
 	BackendState string
 	Self         struct {
 		DNSName string
-		Addrs   []string // where other nodes find this one, its public address among them
+
+		TailscaleIPs []string
+		Addrs        []string // where other nodes find this one, its public address among them
 	}
 	CertDomains []string
 }

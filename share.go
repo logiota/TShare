@@ -115,6 +115,7 @@ type share struct {
 	mirotalkJWTKey string // MiroTalk JWT signing key for sealed room tokens
 	kuma           bool   // --kuma: exposing Uptime Kuma at the funnel root
 	kumaURL        string // the root dashboard URL
+	also           string // the same share on a second node (node.go)
 	fellBack       bool   // it would be public, but Funnel can't be had here
 	mtRootMounted  bool   // we mounted the funnel/serve ROOT path → unmount on exit
 
@@ -378,6 +379,9 @@ func runShare(c *config) error {
 	}
 	if !c.Local {
 		s.guard = &guard{s: s, done: make(chan struct{})}
+	}
+	if secondNode != nil {
+		s.also = secondNode.Also(s)
 	}
 	if err := s.saveState(ep.port); err != nil { // from here on it is a share: -b reports it, ls lists it
 		log.Printf("warn: %v", err)
@@ -1187,6 +1191,9 @@ func (s *share) cleanup(stopReason string) {
 	// record themselves, so stopping a share on purpose still forgets it.
 	if !keepsResumeRecord(stopReason) {
 		os.Remove(persistFile(s.id))
+		if secondNode != nil {
+			secondNode.Ended(s.id)
+		}
 	}
 	s.stopServers() // run/host/room/kuma/copyparty
 }
@@ -1606,6 +1613,9 @@ func (s *share) announce(port int) {
 			fmt.Printf("  download   %s?dl=1\n", link)
 		} else {
 			fmt.Printf("  link       %s\n", link)
+		}
+		if s.also != "" {
+			fmt.Printf("  also       %s   (a copy on the second node)\n", s.also)
 		}
 		if s.lanURL != "" {
 			fmt.Printf("  lan        %s   (same network, faster, no internet)\n", s.lanLink())

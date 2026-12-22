@@ -36,7 +36,7 @@ func (s *share) stateRec(port int) stateRec {
 		HTTPSPort: s.cfg.HTTPSPort, Port: port, Password: s.getPassword() != "",
 		MaxDL: s.maxDL.Load(), Downloads: s.dl.Load(), Uploads: s.upCount.Load(),
 		Created: s.createdAt, Expires: s.getExpires(),
-		Procs: procs, RootMount: s.mtRootMounted, Guard: s.guard != nil, FellBack: s.fellBack,
+		Procs: procs, RootMount: s.mtRootMounted, Guard: s.guard != nil, FellBack: s.fellBack, CopyOf: s.cfg.copyOf, Also: s.also,
 		LAN:      s.lanLink(),
 		GameJoin: gameJoin, GameHost: gameHost,
 		Locked: s.cfg.locked(), Trust: s.trust(), Mesh: mesh, MeshCode: meshCode,
@@ -282,6 +282,9 @@ func daemonize(s *share) error {
 			}
 			fmt.Printf("\n  ✓ sharing in background  (id %s, pid %d)\n", rec.ID, pid)
 			fmt.Printf("  link     %s\n", rec.URL)
+			if rec.Also != "" {
+				fmt.Printf("  also     %s   (a copy on the second node)\n", rec.Also)
+			}
 			if rec.GameJoin != "" {
 				fmt.Printf("  🎮 join  %s   ← send THIS to the other player\n", rec.GameJoin)
 				fmt.Printf("  🎮 host  %s\n", rec.GameHost)
@@ -386,6 +389,9 @@ func savePersist(s *share) error {
 func init() { register(cmdResume, "resume") }
 
 func cmdResume(args []string) {
+	if secondNode != nil {
+		secondNode.Start()
+	}
 	des, err := os.ReadDir(persistDir())
 	if err != nil || len(des) == 0 {
 		fmt.Println("no persisted shares to resume")

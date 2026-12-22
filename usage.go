@@ -110,6 +110,10 @@ var helpTopics = []helpTopic{
 		"tshare -l notes.txt          this network only, no Tailscale",
 		"tshare --no-lan notes.txt    over Funnel only, not also on the LAN",
 	}},
+	{"node", "SECOND NODE", "copies on another machine, for when this one is off", []string{"second", "redundancy", "sync", "failover"}, []string{
+		"tshare node add              pair a second machine: prints what to run there",
+		"tshare node                  what it has, and what it can't have",
+	}},
 	{"output", "OUTPUT & LIFECYCLE", "background, persist, QR, clipboard, JSON", []string{"lifecycle", "background"}, []string{
 		"tshare -b big.iso            in the background: tshare ls, set, rm",
 		"tshare --persist ~/Public    comes back, same link, after a reboot",
@@ -484,6 +488,8 @@ USAGE
   tshare ban [-e dur] [addr|range]... who gets no answer from any share here: the list, or
                                       more for it (203.0.113.7, 203.0.113.0/24)
   tshare unban <addr|range>... --all  let them in again (--all: everybody)
+  tshare node [add | join <code>]     a second machine of your tailnet keeps copies of what
+                                      you share, at its own address (tshare help node)
   tshare template save/ls/rm          manage reusable flag presets (templates)
   tshare resume                       restart shares saved with --persist
   tshare decrypt [-p pw] <f.enc>...   decrypt files received by an --encrypt inbox
@@ -497,6 +503,27 @@ USAGE
 
   While a foreground share runs you can TYPE the same changes at it, e.g.
   "-p secret", "-e 2d", "-x" (double expiry), "-n 5", "--no-password", "info", "stop".
+
+SECOND NODE
+  Another machine of your tailnet keeps copies of what is shared here and serves
+  them at its own address, behind the same secret path: a link that still works
+  while this machine sleeps or is offline. Give people both links, since a Funnel
+  address belongs to one machine and can't move to another by itself.
+  tshare node                         how the copies are doing, and why one isn't there
+  tshare node add                     here: prints the command to run on the other machine
+                                      (its code is good once, for ten minutes)
+  tshare node join <code>             there: keep copies of what the first one shares
+  tshare node copy <share>            copy an app's folder, or more than 20 GB, too
+  tshare node skip <share>            leave this one out
+  tshare node apps on|off             there: start the first one's apps while it is away.
+                                      That runs its commands on this machine (default: off)
+  tshare node resume                  there: serve copies again after a tshare panic
+  tshare node remove [name]           no more copies; the ones there are deleted
+  Files, folders and websites are up on both, and changes follow within seconds.
+  An app runs on one of the two at a time; what it writes on the second is put
+  aside in ~/.tshare/node/changed when the first is back. Not copied: inboxes and
+  anything else that takes uploads, links with a download limit, passkey locks,
+  servers shared with -s, rooms, calls. Bans count on both nodes.
 
 MEDIA
   Images/video/audio play in the browser (streamable, seekable); every folder
