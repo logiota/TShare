@@ -32,6 +32,8 @@ type standIn struct {
 	stops  int
 	fail   error
 	slow   chan struct{} // a request to /slow waits for this
+	loads  time.Duration // for this long after it is up, only its front page works
+	asked  atomic.Int32  // how often it had to say so
 }
 
 func (f *standIn) spec(name string) napSpec {
@@ -45,7 +47,13 @@ func (f *standIn) spec(name string) napSpec {
 				return nil, nil, f.fail
 			}
 			f.starts++
+			ready := time.Now().Add(f.loads)
 			f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/" && time.Now().Before(ready) {
+					f.asked.Add(1)
+					http.Error(w, "still loading", http.StatusServiceUnavailable)
+					return
+				}
 				if r.URL.Path == "/slow" {
 					<-f.slow
 				}
@@ -321,6 +329,89 @@ func TestOnDemandAVisitorWhileItStops(t *testing.T) {
 
 // A server that stops on its own is asleep the moment it does, whatever the
 // idle time, and is off the share's record; the next visitor starts it again.
+// Jellyfin's front page answers seconds before its API does: whoever asks for
+// that in between waits a little longer, and doesn't get "503 … is loading".
+func TestOnDemandAFrontPageBeforeTheRest(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	c := defaultConfig()
+	c.Quiet = true
+	s := &share{cfg: c, mode: "server", token: "tok"}
+	f := &standIn{t: t, loads: 400 * time.Millisecond}
+	sp, p := f.spec("jellyfin"), &serverProc{name: "jellyfin", done: make(chan struct{})}
+	listen := sp.launch
+	sp.launch = func(func(*serverProc)) (*serverProc, *url.URL, error) { _, at, err := listen(nil); return p, at, err }
+	z, err := s.onDemand(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.closeNaps(); f.spec("").halt(nil) })
+	r := httptest.NewRequest("POST", "/api", strings.NewReader("a body"))
+	w := httptest.NewRecorder()
+	if z.ServeHTTP(w, r); w.Code != 503 || f.asked.Load() != 1 {
+		t.Errorf("what has a body goes through once, as it is: %d, asked %d times", w.Code, f.asked.Load())
+	}
+	began := time.Now()
+	if w := napGet(z, "/"); w.Code != 200 || time.Since(began) > 200*time.Millisecond {
+		t.Errorf("what works already isn't held: %d after %s", w.Code, time.Since(began))
+	}
+	if w := napGet(z, "/api"); w.Code != 200 || w.Body.String() != "app says hello at /api" || f.asked.Load() < 3 {
+		t.Errorf("an early call should wait for its answer: %d %q, asked %d times", w.Code, w.Body, f.asked.Load())
+	}
+
+	// once that time is over a 503 is the server's own answer, and one that has died isn't waited for
+	busy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
+	defer busy.Close()
+	ask := func(at string, p *serverProc, left time.Duration) (code int, took time.Duration) {
+		u, _ := url.Parse(at)
+		px := newProxy(u, &config{Quiet: true}, "upstream", false)
+		px.Transport = &warming{px.Transport, p, time.Now(), time.Now().Add(left)}
+		began := time.Now()
+		return napGet(px, "/api").Code, time.Since(began)
+	}
+	if code, took := ask(busy.URL, nil, -time.Second); code != 503 || took > 200*time.Millisecond {
+		t.Errorf("later, a 503 goes through: %d after %s", code, took)
+	}
+	if code, took := ask(busy.URL, nil, 300*time.Millisecond); code != 503 || took < 300*time.Millisecond || took > 2*time.Second {
+		t.Errorf("a server that only says 503 is given its time: %d after %s", code, took)
+	}
+	close(p.done)
+	gone := httptest.NewServer(nil)
+	gone.Close()
+	if code, took := ask(gone.URL, p, time.Minute); code != 502 || took > 2*time.Second {
+		t.Errorf("one that died: %d after %s", code, took)
+	}
+}
+
+// …and before that it says 503 from a small server of its own, for as long as
+// it takes, and closes the port to hand it over: it isn't up in between.
+func TestOnDemandAPortThatClosesOnceMore(t *testing.T) {
+	t.Parallel()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := &url.URL{Scheme: "http", Host: ln.Addr().String()}
+	starting := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) })}
+	go starting.Serve(ln)
+	var real atomic.Bool
+	go func() {
+		time.Sleep(napSilent + 200*time.Millisecond)
+		starting.Close()
+		time.Sleep(400 * time.Millisecond)
+		ln, err := net.Listen("tcp", at.Host)
+		if err != nil {
+			t.Errorf("the port again: %v", err)
+			return
+		}
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { real.Store(true) })}
+		t.Cleanup(func() { srv.Close() })
+		srv.Serve(ln)
+	}()
+	if answering(at, nil, napAnswer); !real.Load() {
+		t.Error("it was taken to be up while its port was closed")
+	}
+}
+
 func TestOnDemandAServerThatDies(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	c := defaultConfig()

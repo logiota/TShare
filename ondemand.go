@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -61,6 +62,7 @@ const (
 	napHold     = 3 * time.Minute     // how long any other request is held
 	napGlance   = time.Second         // a wake expected to be over this soon is waited out: no loading page
 	napAnswer   = 20 * time.Second    // how long a listening server may keep saying 5xx
+	napSilent   = 3 * time.Second     // how long it may then refuse to be asked
 	guessStart  = 8 * time.Second     // the bar's length while nothing has been timed
 	knownFor    = 30 * 24 * time.Hour // how long a visitor stays known at a front door
 )
@@ -264,6 +266,13 @@ func (z *nap) rouse(turn chan struct{}, began time.Time, aloud bool) {
 		learned = learnStartTime(z.key, z.name, time.Since(began))
 	}
 	took := time.Since(began)
+	var next http.Handler
+	if err == nil {
+		next = z.proxy(at)
+		if rp, ok := next.(*httputil.ReverseProxy); ok {
+			rp.Transport = &warming{rp.Transport, p, began, time.Now().Add(napAnswer)}
+		}
+	}
 	z.mu.Lock()
 	if err == nil && z.closed {
 		err = errClosing
@@ -273,7 +282,7 @@ func (z *nap) rouse(turn chan struct{}, began time.Time, aloud bool) {
 		dead, z.proc = z.proc, nil // it was born, and then didn't make it
 		z.state, z.err, z.failed = napAsleep, err, time.Now()
 	} else {
-		z.state, z.proc, z.next, z.at = napAwake, p, z.proxy(at), at
+		z.state, z.proc, z.next, z.at = napAwake, p, next, at
 		z.wakes++
 		z.expect = learned.expected()
 		z.settle()
@@ -309,27 +318,62 @@ func (z *nap) born(p *serverProc) {
 
 // answering waits, once the port is open, for the server to answer a request
 // with something better than a 5xx: a big app listens well before it can
-// serve. It gives up quietly — a server that only ever says 500 is still up.
+// serve, and may close its port once more in between (Jellyfin has a small
+// server that says "starting" until the real one takes over). It gives up
+// quietly — a server that only ever says 500 is still up.
 func answering(at *url.URL, p *serverProc, limit time.Duration) {
 	if at == nil {
 		return
 	}
 	cl := &http.Client{Timeout: 2 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	for began := time.Now(); ; {
+	began := time.Now()
+	for heard := began; ; {
 		looked := time.Now()
 		resp, err := cl.Get(at.String())
 		if err == nil {
+			heard = time.Now()
 			resp.Body.Close()
 			if resp.StatusCode < 500 {
 				return
 			}
 		}
-		waited := time.Since(began)
-		if waited > limit || err != nil && waited > 3*time.Second || p != nil && p.exited() {
+		if time.Since(began) > limit || time.Since(heard) > napSilent || p != nil && p.exited() {
 			return
 		}
 		time.Sleep(nextLook(began, looked))
+	}
+}
+
+// warming is the way to a server that has just woken. Its front page may work
+// before the rest does: for seconds, Jellyfin's says 302 and its API "503 …
+// is loading". So until then is over, a GET that gets a 503 or no answer is
+// asked again, and the visitor sees a slow reply instead of an error. What
+// has a body can't be sent twice, and goes through as it is.
+type warming struct {
+	http.RoundTripper
+	p     *serverProc
+	since time.Time // when it began waking
+	until time.Time
+}
+
+func (t *warming) RoundTrip(r *http.Request) (*http.Response, error) {
+	for {
+		looked := time.Now()
+		resp, err := t.RoundTripper.RoundTrip(r)
+		if err == nil && resp.StatusCode != http.StatusServiceUnavailable || r.Body != nil ||
+			r.Method != http.MethodGet && r.Method != http.MethodHead ||
+			time.Now().After(t.until) || t.p != nil && t.p.exited() {
+			return resp, err
+		}
+		if err == nil {
+			resp.Body.Close()
+		}
+		select {
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		case <-time.After(nextLook(t.since, looked)):
+		}
 	}
 }
 
