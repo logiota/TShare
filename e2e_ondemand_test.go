@@ -24,6 +24,8 @@ func portOpen(port int) bool {
 // On demand (-d): the app behind a link runs only while somebody is there.
 func TestE2EOnDemand(t *testing.T) {
 	e := newEnv(t)
+	quick := e.vars
+	e.vars = append(quick[:len(quick):len(quick)], "FAKE_APP_SLOW=1200ms") // long enough for a loading page
 	demand := func(id string) stateRec { rec, _ := e.state(id); return rec }
 
 	// the first setup starts the app, to check it and to time it
@@ -83,6 +85,15 @@ func TestE2EOnDemand(t *testing.T) {
 	expect(t, "woken by its first visitor", status(code, body), "200 hello from webapp /")
 	e.ok("rm", again.ID)
 
+	// one that starts in under a second has no loading page: the browser waits, and gets the app
+	e.vars = quick
+	os.Remove(filepath.Join(e.home, ".tshare", "startup.json"))
+	fast := e.share("run", "-l", "-d", "1s", "--", "webapp")
+	eventually(t, "the quick app to sleep", 15*time.Second, func() bool { return demand(fast.ID).Demand == "asleep" })
+	code, body = httpGet(fast.URL, "Accept", "text/html", "Sec-Fetch-Dest", "document")
+	expect(t, "a browser waking a quick app", status(code, body), "200 hello from webapp /")
+	e.ok("rm", fast.ID)
+
 	// an app that can't start says so at the first setup, as without -d
 	_, out, code := e.tryShare(nil, "run", "-l", "-d", "--", "sh", "-c", "echo boom: bad config >&2; exit 3")
 	if code == 0 || !strings.Contains(out, "boom: bad config") {
@@ -104,7 +115,10 @@ func TestE2EOnDemandFolderAndService(t *testing.T) {
 	os.MkdirAll(dir, 0o755)
 	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o644)
 
-	r := e.share("-l", "-d", "3s", "--copyparty-bin", cp, dir)
+	r, out, code := e.tryShare([]string{"FAKE_CP_SLOW=1200ms"}, "-l", "-d", "3s", "--copyparty-bin", cp, dir)
+	if code != 0 {
+		t.Fatalf("the folder: exit %d\n%s", code, out)
+	}
 	var rec stateRec
 	eventually(t, "the folder's copyparty to be started once, to time it", 10*time.Second, func() bool {
 		rec, _ = e.state(r.ID)
@@ -118,8 +132,8 @@ func TestE2EOnDemandFolderAndService(t *testing.T) {
 	if code, page := httpGet(r.URL, "Accept", "text/html"); code != 503 || !strings.Contains(page, "Waking Music…") {
 		t.Errorf("a browser opening the folder gets the loading page: %d %.200s", code, page)
 	}
-	code, body := httpGet(r.URL)
-	if code != 200 || !strings.HasPrefix(body, "copyparty lists /") {
+	var body string
+	if code, body = httpGet(r.URL); code != 200 || !strings.HasPrefix(body, "copyparty lists /") {
 		t.Errorf("then the folder: %d %q", code, body)
 	}
 	e.ok("rm", r.ID)
@@ -148,7 +162,7 @@ func TestE2EOnDemandFolderAndService(t *testing.T) {
 	eventually(t, "the server to stop with its share", 10*time.Second, func() bool { return !portOpen(port) })
 
 	// one command without the other can't work, and neither can they with a file
-	_, out, code := e.tryShare(nil, "-l", "-s", upstream, "-d", "--d-start", start)
+	_, out, code = e.tryShare(nil, "-l", "-s", upstream, "-d", "--d-start", start)
 	if code == 0 || !strings.Contains(out, "needs both") {
 		t.Errorf("--d-start without --d-stop: exit %d\n%s", code, out)
 	}
@@ -245,19 +259,17 @@ func TestE2EOnDemandIsTheDefault(t *testing.T) {
 	os.MkdirAll(dir, 0o755)
 	os.WriteFile(filepath.Join(dir, "a.txt"), []byte("a"), 0o644)
 	f := e.share("-l", "--copyparty-bin", cp, dir)
-	rec = state(f.ID)
-	if rec.Demand != "awake" || len(rec.Procs) != 1 || !strings.Contains(rec.Target, "copyparty") {
-		t.Fatalf("a folder's copyparty starts with its share: %+v", rec)
-	}
-	if code, body := httpGet(f.URL); code != 200 || !strings.HasPrefix(body, "copyparty lists /") {
+	if code, body := httpGet(f.URL); code != 200 || !strings.HasPrefix(body, "copyparty lists /") { // at once: held if need be
 		t.Errorf("the folder: %d %q", code, body)
 	}
-	if log := e.shareLog(f.ID); !strings.Contains(log, "folders served by copyparty (pid ") {
-		t.Errorf("the share should say what serves the folder, as before:\n%s", log)
+	eventually(t, "the record to say copyparty is up", 5*time.Second, func() bool { rec = state(f.ID); return rec.Demand == "awake" })
+	if len(rec.Procs) != 1 || !strings.Contains(rec.Target, "copyparty") {
+		t.Fatalf("a folder's copyparty starts with its share: %+v", rec)
 	}
 	e.ok("rm", f.ID)
 	n := e.share("-l", "-d", "never", "--copyparty-bin", cp, dir)
-	if rec = state(n.ID); rec.Demand != "" || len(rec.Procs) != 1 {
+	eventually(t, "its copyparty to be on the record", 5*time.Second, func() bool { rec = state(n.ID); return len(rec.Procs) == 1 })
+	if rec.Demand != "" {
 		t.Errorf("a folder with -d never: %+v", rec)
 	}
 	e.ok("rm", n.ID)

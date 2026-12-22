@@ -100,6 +100,9 @@ func fakeTool(role string, args []string) int {
 	case "yt-dlp":
 		return fakeYtDlp(args)
 	case "webapp":
+		if d, err := time.ParseDuration(os.Getenv("FAKE_APP_SLOW")); err == nil { // takes its time to start
+			time.Sleep(d)
+		}
 		addr := "127.0.0.1:0"
 		if p := os.Getenv("PORT"); p != "" {
 			addr = "127.0.0.1:" + p

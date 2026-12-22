@@ -71,7 +71,8 @@ type share struct {
 	halt           chan struct{}  // closed when one arrives before the share is serving
 	haltSig        os.Signal      // which one; read only after halt is closed
 	serving        chan struct{}  // closed when serve has taken the signals over
-	engine         *engineStart   // a folder's own server, started while Tailscale is asked for the link
+	engine         *folderEngine  // copyparty, behind a folder it serves
+	closing        atomic.Bool    // its servers are being stopped: one that fails now has nothing to report
 	stateMu        sync.Mutex
 	lastPort       int
 	lastStateWrite time.Time // throttle for state-file writes
@@ -93,8 +94,6 @@ type share struct {
 	grow          *growing     // #49: progressive/live source still being written
 	ytPend        *ytPending   // yt-dlp download still running: hold visitors until ready
 	afterAnnounce func()       // run once after the link/QR is printed (e.g. start the yt-dlp download)
-
-	cpProxy http.Handler // reverse proxy to copyparty on loopback (its proc is in procs), or its nap
 
 	// gate (passkeys.go) answers a request itself — a sign-in page, its own
 	// endpoints — and reports true, or lets a trusted visitor through.
@@ -276,36 +275,18 @@ func (s *share) halted() error {
 	}
 }
 
-// engineStart is a folder's own server (copyparty) being started beside the
-// stages: it needs nothing from Tailscale and Tailscale nothing from it, and
-// each takes a moment, so a folder's link is out after the slower of the two
-// instead of after both.
-type engineStart struct {
-	done chan struct{}
-	p    *serverProc
-	err  error
-}
-
-func (s *share) startEngine() {
-	if !s.useCopyparty() {
-		return
+// stopServers stops every server the share has, and one that is still starting.
+func (s *share) stopServers() {
+	s.closing.Store(true)
+	stop := func() {
+		s.closeNaps() // nothing wakes from here on
+		stopAll(s.owned())
 	}
-	e := &engineStart{done: make(chan struct{})}
-	s.engine = e
-	go func() {
-		defer close(e.done)
-		e.p, e.err = startCopyparty(s)
-	}()
-}
-
-// engineUp is the folder's server, started now or — when startEngine went
-// ahead — once that start is over.
-func (s *share) engineUp() (*serverProc, error) {
-	if e := s.engine; e != nil {
-		<-e.done
-		return e.p, e.err
+	stop()
+	if s.engine != nil { // its start may have been a moment from having a process
+		<-s.engine.done
+		stop()
 	}
-	return startCopyparty(s)
 }
 
 // runShare is the life of one share, start to finish. Each stage is a method
@@ -317,7 +298,8 @@ func (s *share) engineUp() (*serverProc, error) {
 //	applyModifiers  options that reshape it: --rar, --p2p, --filename
 //	applyLimits     caps and runtime-changeable settings
 //	listen/publish  bind the port; mount it on Tailscale (or just the LAN)
-//	startBackends   servers a share fronts: MiroTalk, Uptime Kuma, copyparty
+//	startEngine     a folder's copyparty, beside the mount: the link won't wait
+//	startBackends   other servers a share fronts: MiroTalk, Uptime Kuma
 //	serve           answer requests until a signal, an expiry or `stop`
 //
 // Everything a stage starts is undone by cleanup, however the share ends.
@@ -334,8 +316,7 @@ func runShare(c *config) error {
 	cleanupArmed := false
 	defer func() {
 		if !cleanupArmed {
-			s.closeNaps()
-			stopAll(s.owned())
+			s.stopServers()
 		}
 	}()
 	if !c.Background || c.daemonChild { // the -b parent only waits for its child: Ctrl-C ends that as it always did
@@ -377,24 +358,22 @@ func runShare(c *config) error {
 	if err != nil {
 		return err
 	}
-	// The folder's server comes up while Tailscale is asked: two waits side by
-	// side instead of one after the other. Nothing below runs until both are
-	// over, so what the start sets (the proxy, the process) is read by one
-	// goroutine at a time — and a mount that fails still stops what was started.
-	s.startEngine()
-	err = s.publish(ep)
-	if s.engine != nil {
-		<-s.engine.done
-	}
-	if err != nil {
+	s.startEngine() // comes up while the rest goes on: the link doesn't wait for it
+	if err := s.publish(ep); err != nil {
 		return err
-	}
-	if err := s.saveState(ep.port); err != nil {
-		log.Printf("warn: %v", err)
 	}
 	stopReason := "" // why we stopped; decides whether the resume record survives
 	defer func() { s.cleanup(stopReason) }()
 	cleanupArmed = true
+	if c.Copyparty && s.engine != nil { // asked for by name: the share stands or falls with it
+		<-s.engine.done
+		if err := s.engine.err; err != nil && s.halted() == nil {
+			return err
+		}
+	}
+	if err := s.saveState(ep.port); err != nil { // from here on it is a share: -b reports it, ls lists it
+		log.Printf("warn: %v", err)
+	}
 
 	// After the cleanup is armed, so a backend that fails to start can't leak.
 	err = s.startBackends()
@@ -1212,8 +1191,7 @@ func (s *share) cleanup(stopReason string) {
 	if s.mtRootMounted {
 		tsUnmount(c, "") // root path we mounted for local MiroTalk / Kuma
 	}
-	s.closeNaps()      // -d: nothing wakes from here on
-	stopAll(s.owned()) // every managed server: run/host/room/kuma/copyparty
+	s.stopServers() // run/host/room/kuma/copyparty
 }
 
 // startBackends starts the servers this share fronts and wires them in.
@@ -1300,27 +1278,10 @@ func (s *share) startBackends() error {
 		s.updateState()
 	}
 
-	// copyparty folder engine: for single-folder browse/upload shares, hand the
-	// heavy lifting (resumable uploads, dedup, thumbnails, WebDAV) to copyparty
-	// on loopback and reverse-proxy to it — tshare keeps the token gate,
-	// password, expiry, byte cap, logging and probe alerts in front.
-	if s.useCopyparty() {
-		if p, err := s.engineUp(); err != nil {
-			if s.halted() != nil { // stopped while it was starting: runShare says so
-				return nil
-			}
-			if c.Copyparty { // explicitly requested → hard error
-				return err
-			}
-			if !c.Quiet {
-				log.Printf("  copyparty failed to start — using native folder server:\n  %v", err)
-			}
-		} else if !c.Quiet && p != nil {
-			log.Printf("  ▷ folders served by copyparty (pid %d) behind tshare", p.pid())
-		}
-	} else if (s.mode == "dir" || s.mode == "inbox") && !c.NoCopyparty && s.encKey == nil && !c.Quiet {
-		// folder share, auto mode, copyparty simply not detected — say so, since
-		// otherwise the native fallback is silent and looks like nothing happened.
+	// A folder's copyparty has been on its way since before the link was made
+	// (startEngine). Where it would be used and simply isn't installed, say so:
+	// otherwise the native fallback is silent and looks like nothing happened.
+	if s.engine == nil && (s.mode == "dir" || s.mode == "inbox") && !c.Zip && !c.NoCopyparty && s.encKey == nil && !c.Quiet && copypartyInvocation(c) == nil {
 		log.Printf("  ℹ using built-in folder server (copyparty not found).")
 		log.Printf("     for resumable uploads/thumbnails: pip install copyparty   (check: tshare doctor)")
 	}
@@ -1428,8 +1389,7 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 	// Stop the upstream first so the drain ends at once; cleanup's stopAll is
 	// then a no-op.
 	if s.srvProxy != nil {
-		s.closeNaps()
-		stopAll(s.owned())
+		s.stopServers()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -1772,7 +1732,7 @@ func (s *share) title() string {
 
 func (s *share) describe() string {
 	cp := ""
-	if s.cpProxy != nil {
+	if s.engine != nil && !s.engine.failed() {
 		cp = " · copyparty"
 	}
 	switch s.mode {

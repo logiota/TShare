@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -43,6 +44,7 @@ import (
 // there). Otherwise a browser gets the loading page, which asks once and is
 // answered when the server is up; anything else — an app's API call, a WebDAV
 // client, curl — is simply held until then, so it only sees a slow first reply.
+// So is a browser, where the start takes under a second.
 
 const (
 	napAsleep = iota
@@ -57,6 +59,7 @@ const (
 	napRetry    = 5 * time.Second     // after a start that failed, don't try again at once
 	napAsk      = 25 * time.Second    // how long one question from the loading page is held
 	napHold     = 3 * time.Minute     // how long any other request is held
+	napGlance   = time.Second         // a wake expected to be over this soon is waited out: no loading page
 	napAnswer   = 20 * time.Second    // how long a listening server may keep saying 5xx
 	guessStart  = 8 * time.Second     // the bar's length while nothing has been timed
 	knownFor    = 30 * 24 * time.Hour // how long a visitor stays known at a front door
@@ -143,14 +146,13 @@ type nap struct {
 	turn   chan struct{} // closed when the wake or the stop under way is over
 	err    error         // why the last start failed
 	failed time.Time
-	busy   int       // requests in flight
-	used   time.Time // the last time somebody was there
+	busy   int         // requests in flight
+	used   time.Time   // the last time somebody was there
+	doze   *time.Timer // the idle time, running since then
 	wakes  int
-	wanted bool            // somebody came while it was stopping
 	opened map[string]bool // request URIs that are as good as the secret link (a room's join link)
 	ln     net.Listener    // the front door, if it has one
 	closed bool
-	quit   chan struct{}
 }
 
 var (
@@ -158,84 +160,108 @@ var (
 	errNeverWithCommands = errors.New("--d-start and --d-stop are how a server is put to sleep and woken: they don't go with -d never")
 )
 
-// onDemand puts a server behind a door that can put it to sleep. It is
-// started at once, with its share — which also checks that it starts at all,
-// and times it. Only where -d was given does one that has been timed before
-// start asleep.
+// onDemand puts a server behind a door that can put it to sleep, and waits for
+// the start that comes with the share: that checks that it starts at all, and
+// times it.
 func (s *share) onDemand(sp napSpec) (*nap, error) {
+	z, err := s.newNap(sp)
+	if err != nil {
+		return nil, err
+	}
+	return z, z.begin()
+}
+
+// newNap makes the door and sets the server going. Only where -d was given
+// does one that has been timed before start asleep.
+func (s *share) newNap(sp napSpec) (*nap, error) {
 	c := s.cfg
 	idle, err := c.idleFor()
 	if err != nil {
 		return nil, err
 	}
-	z := &nap{s: s, napSpec: sp, idle: idle, asked: c.demandAsked(), secret: randToken(22), used: time.Now(), quit: make(chan struct{})}
+	z := &nap{s: s, napSpec: sp, idle: idle, asked: c.demandAsked(), secret: randToken(22)}
+	z.doze = time.AfterFunc(idle, z.nobody)
 	if t, ok := startTimeOf(sp.key); ok {
 		z.expect = t.expected()
-	}
-	say := func(format string, a ...any) {
-		if !c.Quiet {
-			log.Printf(format, a...)
-		}
 	}
 	var at *url.URL
 	if sp.up != nil {
 		at = sp.up()
 	}
-	s.stateMu.Lock()
-	s.naps = append(s.naps, z)
-	s.stateMu.Unlock()
+	z.mu.Lock()
 	switch {
 	case at != nil:
 		z.state, z.next, z.at = napAwake, sp.proxy(at), at
-		say("  ▷ %s is up already: it is stopped after %s with nobody there", sp.name, spanOf(idle))
+		z.settle()
+		z.say("  ▷ %s is up already: it is stopped after %s with nobody there", sp.name, spanOf(idle))
 	case z.expect > 0 && z.asked:
-		say("  💤 %s is asleep until the link is opened (it starts in about %s)", sp.name, spanOf(z.expect))
+		z.say("  💤 %s is asleep until the link is opened (it starts in about %s)", sp.name, spanOf(z.expect))
 	default:
 		if z.asked {
-			say("  ⏱  starting %s once, to time it …", sp.name)
+			z.say("  ⏱  starting %s once, to time it …", sp.name)
 		}
-		z.mu.Lock()
-		turn := z.wake()
-		z.mu.Unlock()
-		<-turn
-		z.mu.Lock()
-		err, took := z.err, z.expect
-		z.mu.Unlock()
-		if err != nil {
-			s.stateMu.Lock()
-			s.naps = s.naps[:len(s.naps)-1]
-			s.stateMu.Unlock()
-			return nil, err
-		}
-		if z.asked {
-			say("  ⏱  %s took %s to start: that is how long its loading bar runs", sp.name, spanOf(took))
-			say("  💤 on demand: it is stopped after %s with nobody there, and the next visitor starts it", spanOf(idle))
-		}
+		z.wake()
 	}
-	s.recordNow()
-	go z.watch(idle / 4)
+	z.mu.Unlock()
+	s.stateMu.Lock()
+	s.naps = append(s.naps, z)
+	s.recordLocked()
+	s.stateMu.Unlock()
 	return z, nil
+}
+
+// begin waits for the start that comes with the share, where there is one. A
+// server that can't start leaves no nap behind.
+func (z *nap) begin() error {
+	z.mu.Lock()
+	turn := z.turn
+	z.mu.Unlock()
+	if turn == nil {
+		return nil
+	}
+	<-turn
+	z.mu.Lock()
+	err, took := z.err, z.expect
+	z.mu.Unlock()
+	if err != nil {
+		s := z.s
+		s.stateMu.Lock()
+		s.naps = slices.DeleteFunc(s.naps, func(y *nap) bool { return y == z })
+		s.recordLocked()
+		s.stateMu.Unlock()
+		return err
+	}
+	if z.asked {
+		z.say("  ⏱  %s took %s to start: that is how long its loading bar runs", z.name, spanOf(took))
+		z.say("  💤 on demand: it is stopped after %s with nobody there, and the next visitor starts it", spanOf(z.idle))
+	}
+	return nil
+}
+
+func (z *nap) say(format string, a ...any) {
+	if !z.s.cfg.Quiet {
+		log.Printf(format, a...)
+	}
 }
 
 // wake starts the server. The caller holds mu, and the nap is asleep. The
 // channel it returns closes when the server is up, or has failed to start.
 func (z *nap) wake() chan struct{} {
-	z.state, z.since, z.err = napWaking, time.Now(), nil
-	turn := make(chan struct{})
-	z.turn = turn
+	z.state, z.since, z.err, z.turn = napWaking, time.Now(), nil, make(chan struct{})
 	// the start that comes with the share is the share's to announce; a wake is ours
-	go z.rouse(turn, z.since, z.wakes > 0 || z.asked && z.expect > 0)
-	return turn
+	go z.rouse(z.turn, z.since, z.wakes > 0 || z.asked && z.expect > 0)
+	return z.turn
 }
 
-func (z *nap) rouse(turn chan struct{}, began time.Time, say bool) {
-	quiet := z.s.cfg.Quiet
-	if say && !quiet {
-		log.Printf("  ⏰ waking %s …", z.name)
+func (z *nap) rouse(turn chan struct{}, began time.Time, aloud bool) {
+	if aloud {
+		z.say("  ⏰ waking %s …", z.name)
 	}
 	p, at, err := z.launch(z.born)
+	var learned startTime
 	if err == nil {
 		answering(at, p, napAnswer)
+		learned = learnStartTime(z.key, z.name, time.Since(began))
 	}
 	took := time.Since(began)
 	z.mu.Lock()
@@ -244,25 +270,26 @@ func (z *nap) rouse(turn chan struct{}, began time.Time, say bool) {
 	}
 	var dead *serverProc
 	if err != nil {
-		dead, z.proc = z.proc, nil
-		z.state, z.next, z.at, z.err, z.failed = napAsleep, nil, nil, err, time.Now()
+		dead, z.proc = z.proc, nil // it was born, and then didn't make it
+		z.state, z.err, z.failed = napAsleep, err, time.Now()
 	} else {
-		z.state, z.proc, z.next, z.at, z.used = napAwake, p, z.proxy(at), at, time.Now()
+		z.state, z.proc, z.next, z.at = napAwake, p, z.proxy(at), at
 		z.wakes++
-		z.expect = learnStartTime(z.key, z.name, took).expected()
+		z.expect = learned.expected()
+		z.settle()
+		if p != nil && p.done != nil {
+			go func() { <-p.done; z.gone(p) }()
+		}
 	}
 	z.mu.Unlock()
-	if dead != nil { // it was born, and then didn't make it
-		dead.stop()
-		z.s.disown(dead)
-	}
+	dead.stop()
 	close(turn)
-	if !quiet && err != nil && !errors.Is(err, errClosing) {
-		log.Printf("  ⚠ %s didn't start: %v", z.name, err)
-	} else if say && !quiet && err == nil {
-		log.Printf("  ▶ %s is up, in %s", z.name, spanOf(took))
+	if err != nil && !errors.Is(err, errClosing) {
+		z.say("  ⚠ %s didn't start: %v", z.name, err)
+	} else if err == nil && aloud {
+		z.say("  ▶ %s is up, in %s", z.name, spanOf(took))
 	}
-	z.s.recordNow()
+	z.s.disown(dead)
 }
 
 // born takes a process the moment it exists, well before it is ready: it is
@@ -289,8 +316,8 @@ func answering(at *url.URL, p *serverProc, limit time.Duration) {
 	}
 	cl := &http.Client{Timeout: 2 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	start := time.Now()
-	for delay := 50 * time.Millisecond; ; {
+	for began := time.Now(); ; {
+		looked := time.Now()
 		resp, err := cl.Get(at.String())
 		if err == nil {
 			resp.Body.Close()
@@ -298,76 +325,65 @@ func answering(at *url.URL, p *serverProc, limit time.Duration) {
 				return
 			}
 		}
-		waited := time.Since(start)
+		waited := time.Since(began)
 		if waited > limit || err != nil && waited > 3*time.Second || p != nil && p.exited() {
 			return
 		}
-		time.Sleep(delay)
-		if delay < 400*time.Millisecond {
-			delay *= 2
-		}
+		time.Sleep(nextLook(began, looked))
 	}
 }
 
-// watch puts the server back to sleep: when nobody has been there for the
-// idle time and nothing is in flight, or when it stopped on its own.
-func (z *nap) watch(every time.Duration) {
-	if every < 50*time.Millisecond {
-		every = 50 * time.Millisecond
-	}
-	if every > 15*time.Second {
-		every = 15 * time.Second
-	}
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-z.quit:
-			return
-		case <-t.C:
-			z.check()
-		}
-	}
+// settle is somebody having been there: the idle time starts over. The caller
+// holds mu. While a request is in flight it doesn't count: leave settles again.
+func (z *nap) settle() {
+	z.used = time.Now()
+	z.doze.Reset(z.idle)
 }
 
-func (z *nap) check() {
+// nobody is the idle time running out, and gone is the server having stopped
+// on its own. Either way it is asleep from here on.
+func (z *nap) nobody() {
+	z.sleep(func() string {
+		if z.busy > 0 || time.Since(z.used) < z.idle {
+			return ""
+		}
+		return "nobody there for " + spanOf(z.idle)
+	})
+}
+
+func (z *nap) gone(p *serverProc) {
+	z.sleep(func() string {
+		if z.proc != p { // we stopped it
+			return ""
+		}
+		return "it stopped on its own"
+	})
+}
+
+// sleep stops the server if it is up and there is a reason to; why is asked
+// with mu held, and "" is none. Whoever comes while it is stopping waits for
+// that, and then wakes it.
+func (z *nap) sleep(why func() string) {
 	z.mu.Lock()
-	if z.state != napAwake || z.closed {
+	reason := ""
+	if z.state == napAwake && !z.closed {
+		reason = why()
+	}
+	if reason == "" {
 		z.mu.Unlock()
 		return
 	}
-	why := ""
-	switch {
-	case z.proc != nil && z.proc.exited():
-		why = "it stopped on its own"
-	case z.busy == 0 && time.Since(z.used) >= z.idle:
-		why = "nobody there for " + spanOf(z.idle)
-	default:
-		z.mu.Unlock()
-		return
-	}
-	p := z.proc
-	z.state, z.proc, z.next, z.at = napStopping, nil, nil, nil
-	turn := make(chan struct{})
-	z.turn = turn
+	p, turn := z.proc, make(chan struct{})
+	z.state, z.proc, z.next, z.at, z.turn = napStopping, nil, nil, nil, turn
 	z.mu.Unlock()
 
 	z.stop(p)
-	if p != nil {
-		z.s.disown(p)
-	}
 	z.mu.Lock()
 	z.state = napAsleep
-	if z.wanted && !z.closed { // somebody came while it was stopping
-		z.wake()
-	}
-	z.wanted = false
 	z.mu.Unlock()
 	close(turn)
-	if !z.s.cfg.Quiet {
-		log.Printf("  💤 %s is asleep (%s) — the next visitor wakes it", z.name, why)
-	}
-	z.s.recordNow()
+	z.say("  💤 %s is asleep (%s) — the next visitor wakes it", z.name, reason)
+	z.s.disown(p)
 }
 
 func (z *nap) stop(p *serverProc) {
@@ -386,7 +402,7 @@ func (z *nap) close() {
 		return
 	}
 	z.closed = true
-	close(z.quit)
+	z.doze.Stop()
 	p, state, turn, ln := z.proc, z.state, z.turn, z.ln
 	z.mu.Unlock()
 	if ln != nil {
@@ -412,31 +428,24 @@ func (z *nap) enter() (next http.Handler, turn chan struct{}, err error) {
 	if z.closed {
 		return nil, nil, errClosing
 	}
-	if z.state == napAwake && z.proc != nil && z.proc.exited() { // it died since the last look
-		dead := z.proc
-		z.state, z.proc, z.next, z.at = napAsleep, nil, nil, nil
-		go z.s.disown(dead)
-	}
 	switch z.state {
 	case napAwake:
 		z.busy++
-		z.used = time.Now()
 		return z.next, nil, nil
 	case napAsleep:
 		if z.err != nil && time.Since(z.failed) < napRetry {
 			return nil, nil, z.err
 		}
 		return nil, z.wake(), nil
-	case napStopping:
-		z.wanted = true
 	}
 	return nil, z.turn, nil
 }
 
 func (z *nap) leave() {
 	z.mu.Lock()
-	z.busy--
-	z.used = time.Now()
+	if z.busy--; z.busy == 0 {
+		z.settle()
+	}
 	z.mu.Unlock()
 }
 
@@ -473,7 +482,7 @@ func (z *nap) nudge() {
 		z.wake()
 	}
 	if z.state == napAwake {
-		z.used = time.Now()
+		z.settle()
 	}
 	z.mu.Unlock()
 }
@@ -493,22 +502,18 @@ func wantsPage(r *http.Request) bool {
 
 func (z *nap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	asking := r.Header.Get(wakeHeader) != ""
-	hold := napHold
-	if asking {
-		hold = napAsk
-	}
-	limit := time.NewTimer(hold)
-	defer limit.Stop()
+	page := !asking && wantsPage(r)
+	var limit <-chan time.Time // starts with the first wait: a request to a server that is up needs none
 	for {
 		next, turn, err := z.enter()
 		switch {
-		case next != nil && asking:
-			z.leave()
-			z.tell(w, "awake")
-			return
 		case next != nil:
 			defer z.leave()
-			next.ServeHTTP(w, r)
+			if asking {
+				z.tell(w, "awake")
+			} else {
+				next.ServeHTTP(w, r)
+			}
 			return
 		case err != nil && asking:
 			z.tell(w, "failed")
@@ -516,24 +521,47 @@ func (z *nap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case err != nil:
 			z.sorry(w, r)
 			return
-		case !asking && wantsPage(r):
-			z.page(w)
-			return
+		}
+		if limit == nil {
+			t := time.NewTimer(z.patience(asking, page))
+			defer t.Stop()
+			limit = t.C
 		}
 		select {
 		case <-turn:
 		case <-r.Context().Done():
 			return
-		case <-limit.C:
-			if asking {
+		case <-limit:
+			switch {
+			case asking:
 				z.tell(w, "waking")
-				return
+			case page:
+				z.page(w)
+			default:
+				w.Header().Set("Retry-After", "5")
+				http.Error(w, "503 "+z.name+" is still starting", http.StatusServiceUnavailable)
 			}
-			w.Header().Set("Retry-After", "5")
-			http.Error(w, "503 "+z.name+" is still starting", http.StatusServiceUnavailable)
 			return
 		}
 	}
+}
+
+// patience is how long a request waits for the server before it gets another
+// answer. For a browser that is the loading page, at once — unless the wake
+// should be over within a glance: then it is given twice that long, and the
+// visitor only sees a page that took a moment.
+func (z *nap) patience(asking, page bool) time.Duration {
+	switch {
+	case asking:
+		return napAsk
+	case !page:
+		return napHold
+	}
+	elapsed, expect := z.timing()
+	if left := expect - elapsed; left > 0 && left <= napGlance {
+		return 2 * left
+	}
+	return 0
 }
 
 // timing is how far the wake under way has got, and how long one takes.
@@ -645,8 +673,8 @@ tick();
 function ask(){
   fetch(location.href,{headers:{'X-Tshare-Wake':'1'},cache:'no-store',credentials:'same-origin'})
   .then(function(r){return r.json()}).then(function(j){
-    if(j.state==='awake'){over=true;f.style.transition='width .25s';show(1);z.textContent='✨';e.textContent='ready';
-      setTimeout(function(){location.reload()},350)}
+    // no pause for the bar to fill: this page stays on the screen until the app's own is there
+    if(j.state==='awake'){over=true;f.style.transition='width .25s';show(1);z.textContent='✨';e.textContent='ready';location.reload()}
     else if(j.state==='failed')fail();
     else{if(j.expect>0&&!timed){E=j.expect;timed=true}ask()}
   }).catch(function(){if(!over)setTimeout(ask,1500)})
@@ -796,8 +824,11 @@ func (s *share) demandRow() string {
 	state, expect, idle := z.state, z.expect, z.idle
 	z.mu.Unlock()
 	row := "💤 " + z.name + " is asleep until the link is opened"
-	if state == napAwake {
+	switch state {
+	case napAwake:
 		row = "🟢 " + z.name + " is up"
+	case napWaking:
+		row = "⏰ " + z.name + " is starting"
 	}
 	if expect > 0 {
 		row += " · starts in " + spanOf(expect)
@@ -822,32 +853,23 @@ func demandNote(state string) string {
 	return ""
 }
 
-// recordNow puts what changed on the share's record at once, so `tshare ls`
+// recordLocked puts what changed on the share's record at once, so `tshare ls`
 // says asleep the moment it is. Before the share has a record there is
-// nothing to do: it is still being set up.
-func (s *share) recordNow() {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
+// nothing to do: it is still being set up. The caller holds stateMu.
+func (s *share) recordLocked() {
 	if !s.lastStateWrite.IsZero() {
 		s.stateDirty = true
 		s.flushStateLocked()
 	}
 }
 
-// disown drops a server that was stopped while its share goes on.
+// disown drops a server that was stopped while its share goes on (nil: there
+// was none), and records how things stand.
 func (s *share) disown(p *serverProc) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	for i, q := range s.procs {
-		if q == p {
-			s.procs = append(s.procs[:i:i], s.procs[i+1:]...)
-			break
-		}
-	}
-	if !s.lastStateWrite.IsZero() {
-		s.stateDirty = true
-		s.flushStateLocked()
-	}
+	s.procs = slices.DeleteFunc(s.procs, func(q *serverProc) bool { return q == p })
+	s.recordLocked()
 }
 
 // owned is the servers the share has running now.
@@ -943,8 +965,8 @@ func (v *service) start() error {
 	gone := make(chan struct{})
 	var runErr error
 	go func() { runErr = cmd.Wait(); lf.Close(); close(gone) }()
-	deadline := time.Now().Add(2 * time.Minute)
-	for delay := 50 * time.Millisecond; ; {
+	for began := time.Now(); ; {
+		looked := time.Now()
 		if v.up() {
 			select {
 			case <-gone:
@@ -962,14 +984,11 @@ func (v *service) start() error {
 			}
 		default:
 		}
-		if time.Now().After(deadline) {
+		if time.Since(began) > 2*time.Minute {
 			syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 			return fmt.Errorf("nothing answered at %s within 2m of --d-start (%s)", v.at, v.c.DStart)
 		}
-		time.Sleep(delay)
-		if delay < 400*time.Millisecond {
-			delay *= 2
-		}
+		time.Sleep(nextLook(began, looked))
 	}
 }
 
@@ -991,8 +1010,8 @@ func (v *service) stop() {
 			syscall.Kill(-held.Process.Pid, syscall.SIGKILL)
 		}
 	}
-	for i := 0; i < 100 && v.up(); i++ { // it is asleep once the port is closed
-		time.Sleep(200 * time.Millisecond)
+	for began := time.Now(); v.up() && time.Since(began) < 20*time.Second; { // it is asleep once the port is closed
+		time.Sleep(nextLook(began, time.Now()))
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -59,6 +60,9 @@ func TestE2EZipNeedsNoFolderEngine(t *testing.T) {
 	if pids, _ := cpStarts(e); len(pids) != 0 {
 		t.Errorf("copyparty was started for a zip share: %v", pids)
 	}
+	if log := e.shareLog(r.ID); strings.Contains(log, "copyparty not found") {
+		t.Errorf("copyparty is there, it just isn't needed:\n%s", log)
+	}
 	code, body := httpGet(r.URL)
 	if code != 200 || !strings.HasPrefix(body, "PK") {
 		t.Errorf("the link should be the zip: %d %.40q", code, body)
@@ -94,7 +98,7 @@ func TestE2EFolderEngineStartsBesideTheMount(t *testing.T) {
 	if code != 200 || !strings.HasPrefix(body, "copyparty lists /") {
 		t.Errorf("the folder, as tailscaled delivers it: %d %q", code, body)
 	}
-	rec, _ := e.state(r.ID)
+	rec, _ := e.state(r.ID) // served, so it is up and on the record
 	if len(rec.Procs) != 1 || rec.Procs[0].Pid != pids[0] || !strings.Contains(rec.Target, "copyparty") {
 		t.Errorf("the share's record should hold its copyparty: procs=%v target=%q", rec.Procs, rec.Target)
 	}
@@ -114,6 +118,45 @@ func TestE2EFolderEngineStartsBesideTheMount(t *testing.T) {
 	eventually(t, "the copyparty of a share that failed to stop", 10*time.Second, func() bool { return noneAlive(pids) })
 	if strings.Contains(e.ok("ls"), "Music") {
 		t.Error("a share that failed should leave no record")
+	}
+}
+
+// A folder's link doesn't wait for its copyparty: a visitor who is quicker
+// than that is held until it is up. One that can't start leaves the folder to
+// tshare's own pages — unless it was asked for by name: then the share fails.
+func TestE2EFolderLinkDoesNotWait(t *testing.T) {
+	e := newEnv(t)
+	cp, dir := standInCopyparty(e)
+	for _, idle := range []string{"90m", "never"} {
+		begun := time.Now()
+		r, out, code := e.tryShare([]string{"FAKE_CP_SLOW=3s"}, "-l", "-e", "1d", "-d", idle, "--copyparty-bin", cp, dir)
+		if took := time.Since(begun); code != 0 || took > 2500*time.Millisecond {
+			t.Fatalf("-d %s: the link should be out before copyparty is up: exit %d after %v\n%s", idle, code, took, out)
+		}
+		status, body := httpGet(r.URL)
+		if took := time.Since(begun); status != 200 || !strings.HasPrefix(body, "copyparty lists /") || took < 3*time.Second {
+			t.Errorf("-d %s: the first visitor should be held, then served by copyparty: %d %q after %v", idle, status, body, took)
+		}
+		e.ok("rm", r.ID)
+	}
+	pids, _ := cpStarts(e)
+	eventually(t, "both to stop with their shares", 10*time.Second, func() bool { return noneAlive(pids) })
+
+	broken := filepath.Join(e.fakes, "cp-broken")
+	os.WriteFile(broken, []byte("#!/bin/sh\necho 'no module named jinja2' >&2; exit 1\n"), 0o755)
+	for _, idle := range []string{"", "never"} {
+		r := e.share("-l", "--on-demand="+idle, "--copyparty-bin", broken, dir)
+		if code, body := httpGet(r.URL); code != 200 || !strings.Contains(body, "a.txt") || strings.HasPrefix(body, "copyparty") {
+			t.Errorf("-d %s: tshare's own listing should answer: %d %.200q", idle, code, body)
+		}
+		rec, _ := e.state(r.ID)
+		if log := e.shareLog(r.ID); !strings.Contains(log, "using native folder server") || !strings.Contains(log, "jinja2") || len(rec.Procs) != 0 || rec.Demand != "" {
+			t.Errorf("-d %s: it should say so, and keep nothing on the record: procs=%v demand=%q\n%s", idle, rec.Procs, rec.Demand, log)
+		}
+		e.ok("rm", r.ID)
+	}
+	if _, out, code := e.tryShare(nil, "-l", "--copyparty", "--copyparty-bin", broken, dir); code == 0 || !strings.Contains(out, "jinja2") {
+		t.Errorf("--copyparty that can't start should fail the share: exit %d\n%s", code, out)
 	}
 }
 
@@ -142,12 +185,13 @@ func TestE2EStoppedWhileStartingLeavesNothing(t *testing.T) {
 		case <-time.After(20 * time.Second):
 			t.Fatalf("%s: the share didn't stop:\n%s", what, p.output())
 		}
-		if code := p.cmd.ProcessState.ExitCode(); code != 128+int(syscall.SIGTERM) {
-			t.Errorf("%s: exit %d, want %d\n%s", what, code, 128+int(syscall.SIGTERM), p.output())
+		out, up := p.output(), slices.Contains(args, "-l") // no mount to wait for: the link is out, its copyparty on the way
+		if code := p.cmd.ProcessState.ExitCode(); !up && code != 128+int(syscall.SIGTERM) || up && code != 0 {
+			t.Errorf("%s: exit %d\n%s", what, code, out)
 		}
-		if out := p.output(); !strings.Contains(out, "stopped (terminated) before the share was up") || strings.Contains(out, "link  ") ||
+		if strings.Contains(out, "stopped (terminated) before the share was up") == up || strings.Contains(out, "stopping (terminated)") != up ||
 			strings.Contains(out, "copyparty failed to start") {
-			t.Errorf("%s: it should say it stopped, and nothing about a link or a failure:\n%s", what, out)
+			t.Errorf("%s: it should say it stopped, and nothing about a failure:\n%s", what, out)
 		}
 		eventually(t, what+": its copyparty to stop", 10*time.Second, func() bool { return noneAlive(pids) })
 		if des, _ := os.ReadDir(filepath.Join(e.home, ".tshare", "shares")); len(des) != 0 {

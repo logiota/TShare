@@ -226,15 +226,22 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// thumbnails, any method) to copyparty on loopback, normalising the path to
 	// its volume location /<token>/<rel> so its links stay consistent whether
 	// the request arrived via Funnel (token stripped) or LAN (token present).
-	if s.cpProxy != nil {
-		target := "/" + s.token
-		if rel != "" {
-			target += "/" + rel
+	if e := s.engine; e != nil {
+		select {
+		case <-e.done: // before that, this visitor was quicker than copyparty: a moment more
+		case <-r.Context().Done():
+			return
 		}
-		r.URL.Path = target
-		r.URL.RawPath = ""
-		s.cpProxy.ServeHTTP(rec, r)
-		return
+		if e.serve != nil {
+			target := "/" + s.token
+			if rel != "" {
+				target += "/" + rel
+			}
+			r.URL.Path = target
+			r.URL.RawPath = ""
+			e.serve.ServeHTTP(rec, r)
+			return
+		}
 	}
 
 	// -s: reverse-proxy to a user-run server. Forward the token-stripped path

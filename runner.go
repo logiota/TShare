@@ -146,15 +146,14 @@ func (s *share) launchServer(sp srvSpec) (*serverProc, error) {
 	return p, nil
 }
 
-// awaitReady polls until p listens, backing off 50ms→400ms, and wakes at once
-// if the child exits (the done channel is nil for tmux, so that case never fires).
+// awaitReady asks until p listens (see nextLook), and returns at once if the
+// child exits (the done channel is nil for tmux, so that case never fires).
 func (s *share) awaitReady(p *serverProc, limit time.Duration) error {
 	if limit <= 0 {
 		limit = 60 * time.Second
 	}
-	deadline := time.Now().Add(limit)
-	delay := 50 * time.Millisecond
-	for {
+	for began := time.Now(); ; {
+		looked := time.Now()
 		if p.exited() {
 			return fmt.Errorf("%s exited during startup (%v)%s", p.name, p.err, logTail(p.logPath, 400))
 		}
@@ -166,19 +165,24 @@ func (s *share) awaitReady(p *serverProc, limit time.Duration) error {
 			p.port = port
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if time.Since(began) > limit {
 			return fmt.Errorf("%s did not open a port within %s — see %s", p.name, limit, p.logPath)
 		}
 		select {
 		case <-p.done:
 		case <-s.halt: // SIGINT or SIGTERM while starting: the caller stops p and undoes the rest
 			return s.halted()
-		case <-time.After(delay):
-		}
-		if delay < 400*time.Millisecond {
-			delay *= 2
+		case <-time.After(nextLook(began, looked)):
 		}
 	}
+}
+
+// nextLook is the pause before asking again whether a server is up: a
+// fiftieth of the time it has taken so far, so that asking adds next to
+// nothing to a start, short or long. It is never less than the last look took
+// (finding a port by process runs two commands), nor more than 250 ms.
+func nextLook(began, looked time.Time) time.Duration {
+	return min(max(time.Since(began)/50, time.Since(looked), 5*time.Millisecond), 250*time.Millisecond)
 }
 
 func (p *serverProc) exited() bool {
@@ -230,10 +234,7 @@ func (s *share) adopt(p *serverProc) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.procs = append(s.procs, p)
-	if !s.lastStateWrite.IsZero() {
-		s.stateDirty = true
-		s.flushStateLocked()
-	}
+	s.recordLocked()
 }
 
 // stopAll stops servers concurrently, so shutdown costs the slowest one's
@@ -446,6 +447,7 @@ func newProxy(u *url.URL, c *config, what string, keepHost bool) *httputil.Rever
 				req.Header.Set("User-Agent", "") // don't inject Go's default UA
 			}
 		},
+		Transport:     proxyTransport,
 		FlushInterval: 250 * time.Millisecond, // stream downloads
 		BufferPool:    proxyBufPool,           // reuse 64 KiB buffers (less GC)
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) {
@@ -466,6 +468,17 @@ type bufPool struct{ p sync.Pool }
 
 func (b *bufPool) Get() []byte  { return b.p.Get().([]byte) }
 func (b *bufPool) Put(x []byte) { b.p.Put(x) }
+
+// proxyTransport is how every proxy here reaches the server behind it. Go's
+// default keeps two connections to it open between requests and makes a new
+// one for every other: a page with many parts, or a few dozen visitors, ran
+// the machine out of local ports, and they saw a 502. And an answer goes
+// through as the server gave it, not unpacked on the way.
+var proxyTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns, t.MaxIdleConnsPerHost, t.DisableCompression = 0, 256, true
+	return t
+}()
 
 var proxyBufPool = &bufPool{p: sync.Pool{New: func() any { return make([]byte, 64<<10) }}}
 

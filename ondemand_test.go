@@ -3,9 +3,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -107,6 +109,14 @@ func napRigIn(t *testing.T, takes time.Duration, idle string, keepHome bool) (*s
 func (z *nap) idleIs(d time.Duration) {
 	z.mu.Lock()
 	z.idle = d
+	z.settle() // as if somebody had just been there
+	z.mu.Unlock()
+}
+
+// startsIn sets how long the next start is expected to take.
+func (z *nap) startsIn(d time.Duration) {
+	z.mu.Lock()
+	z.expect = d
 	z.mu.Unlock()
 }
 
@@ -152,12 +162,13 @@ func TestOnDemandSleepsAndWakes(t *testing.T) {
 		t.Fatalf("awake, a request goes through: %d %q", w.Code, w.Body)
 	}
 
-	z.idleIs(150 * time.Millisecond) // (the watcher looks every 250ms of the 1s it was made with)
+	z.idleIs(150 * time.Millisecond)
 	waitFor(t, "it to fall asleep", 3*time.Second, func() bool { return z.stateNow() == napAsleep })
 	if _, stops := f.counts(); stops != 1 {
 		t.Fatalf("asleep means stopped: %d stops", stops)
 	}
 	z.idleIs(time.Minute)
+	z.startsIn(3 * time.Second)
 
 	// a browser: the loading page, at once, with the bar's length
 	w := napGet(z, "/web/", "Accept", "text/html,application/xhtml+xml", "Sec-Fetch-Dest", "document")
@@ -165,7 +176,7 @@ func TestOnDemandSleepsAndWakes(t *testing.T) {
 	if w.Code != 503 || w.Header().Get("Retry-After") == "" || w.Header().Get("Cache-Control") != "no-store" {
 		t.Errorf("the loading page is a 503 nobody keeps: %d %v", w.Code, w.Header())
 	}
-	for _, want := range []string{"Waking jellyfin…", `role="progressbar"`, "var E=" + strconv.FormatInt(st.expected().Milliseconds(), 10) + ",", "X-Tshare-Wake", "location.reload()"} {
+	for _, want := range []string{"Waking jellyfin…", `role="progressbar"`, "var E=3000,", "X-Tshare-Wake", "location.reload()"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("the loading page should hold %q", want)
 		}
@@ -235,7 +246,7 @@ func TestOnDemandStaysUpWhileInUse(t *testing.T) {
 	z.idleIs(40 * time.Millisecond)
 	done := make(chan int)
 	go func() { done <- napGet(z, "/slow").Code }()
-	time.Sleep(700 * time.Millisecond) // several looks of the watcher
+	time.Sleep(300 * time.Millisecond) // several times the idle time
 	if z.stateNow() != napAwake {
 		t.Fatal("it was stopped under a request in flight")
 	}
@@ -244,6 +255,196 @@ func TestOnDemandStaysUpWhileInUse(t *testing.T) {
 		t.Fatalf("the long request: %d", code)
 	}
 	waitFor(t, "sleep once it is over", 3*time.Second, func() bool { return z.stateNow() == napAsleep })
+}
+
+// It is stopped when the idle time is over: not before, not a while after, and
+// counted from the last request.
+func TestOnDemandSleepsOnTime(t *testing.T) {
+	_, z, _ := napRig(t, 10*time.Millisecond, "1s")
+	z.idleIs(400 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
+	napGet(z, "/")
+	last := time.Now()
+	waitFor(t, "sleep", 3*time.Second, func() bool { return z.stateNow() == napAsleep })
+	if after := time.Since(last); after < 400*time.Millisecond || after > 900*time.Millisecond {
+		t.Errorf("stopped %s after the last request, want 400ms", after.Round(time.Millisecond))
+	}
+}
+
+// A start that takes under a second is waited out: a browser gets the app, not
+// a loading page that would be gone before it was read. One that then takes
+// longer after all gets the page.
+func TestOnDemandAShortStartHasNoLoadingPage(t *testing.T) {
+	_, z, f := napRig(t, 150*time.Millisecond, "1s")
+	nap := func() {
+		z.idleIs(20 * time.Millisecond)
+		waitFor(t, "sleep", 3*time.Second, func() bool { return z.stateNow() == napAsleep })
+		z.idleIs(time.Minute)
+	}
+	nap()
+	z.startsIn(300 * time.Millisecond)
+	if w := napGet(z, "/a", "Accept", "text/html", "Sec-Fetch-Dest", "document"); w.Code != 200 || w.Body.String() != "app says hello at /a" {
+		t.Errorf("a short start should be waited out: %d %.80q", w.Code, w.Body)
+	}
+	nap()
+	z.startsIn(100 * time.Millisecond)
+	f.takes = 700 * time.Millisecond // asleep: nothing reads it now
+	began := time.Now()
+	w := napGet(z, "/a", "Accept", "text/html")
+	if took := time.Since(began); w.Code != 503 || !strings.Contains(w.Body.String(), "Waking jellyfin…") || took < 200*time.Millisecond {
+		t.Errorf("twice the time it should take, and then the loading page: %d after %s", w.Code, took.Round(time.Millisecond))
+	}
+	// and what isn't a browser is held for as long as it takes
+	if w := napGet(z, "/a"); w.Code != 200 {
+		t.Errorf("a held request: %d", w.Code)
+	}
+}
+
+// Somebody who comes while the server is being stopped waits for that, and
+// then wakes it: nobody is sent to a server on its way down.
+func TestOnDemandAVisitorWhileItStops(t *testing.T) {
+	_, z, f := napRig(t, 10*time.Millisecond, "1s")
+	halt := z.halt
+	z.mu.Lock()
+	z.halt = func(p *serverProc) { time.Sleep(200 * time.Millisecond); halt(p) }
+	z.mu.Unlock()
+	z.idleIs(20 * time.Millisecond)
+	waitFor(t, "it to be stopping", 3*time.Second, func() bool { return z.stateNow() == napStopping })
+	z.idleIs(time.Minute)
+	if w := napGet(z, "/late"); w.Code != 200 || !strings.Contains(w.Body.String(), "/late") {
+		t.Errorf("held through the stop and the start: %d %q", w.Code, w.Body)
+	}
+	if starts, stops := f.counts(); starts != 2 || stops != 1 {
+		t.Errorf("one stop, then one start: %d starts, %d stops", starts, stops)
+	}
+}
+
+// A server that stops on its own is asleep the moment it does, whatever the
+// idle time, and is off the share's record; the next visitor starts it again.
+func TestOnDemandAServerThatDies(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	c := defaultConfig()
+	c.Quiet = true
+	s := &share{cfg: c, mode: "server", token: "tok"}
+	f := &standIn{t: t}
+	sp := f.spec("crasher")
+	listen := sp.launch
+	var last *serverProc
+	sp.launch = func(born func(*serverProc)) (*serverProc, *url.URL, error) {
+		last = &serverProc{name: "crasher", done: make(chan struct{})}
+		born(last)
+		_, at, err := listen(nil)
+		return last, at, err
+	}
+	z, err := s.onDemand(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.closeNaps(); f.spec("").halt(nil) })
+	if len(s.owned()) != 1 {
+		t.Fatalf("the share should own it: %d", len(s.owned()))
+	}
+	close(last.done)
+	waitFor(t, "it to be seen to have stopped", time.Second, func() bool { return z.stateNow() == napAsleep && len(s.owned()) == 0 })
+	if w := napGet(z, "/again"); w.Code != 200 {
+		t.Errorf("the next visitor starts it again: %d", w.Code)
+	}
+	if len(s.owned()) != 1 {
+		t.Errorf("and the share owns the new one: %d", len(s.owned()))
+	}
+}
+
+// How soon to look again: often at first, and never so rarely that it adds
+// more than a fiftieth to the start, or a quarter of a second.
+func TestNextLook(t *testing.T) {
+	for waited, want := range map[time.Duration]time.Duration{
+		0: 5 * time.Millisecond, 100 * time.Millisecond: 5 * time.Millisecond,
+		time.Second: 20 * time.Millisecond, 5 * time.Second: 100 * time.Millisecond, time.Minute: 250 * time.Millisecond,
+	} {
+		now := time.Now()
+		if got := nextLook(now.Add(-waited), now); got < want || got > want+2*time.Millisecond {
+			t.Errorf("after %s: %s, want %s", waited, got, want)
+		}
+	}
+	now := time.Now() // a look that took 80ms isn't repeated 5ms later
+	if got := nextLook(now.Add(-time.Second), now.Add(-80*time.Millisecond)); got < 80*time.Millisecond || got > 90*time.Millisecond {
+		t.Errorf("after a slow look: %s, want what it took", got)
+	}
+}
+
+// A folder's link is out before its copyparty is up. A visitor who is quicker
+// is held until it is; one who leaves is not served at all; and if it never
+// starts, tshare's own pages answer.
+func TestFolderEngineHoldsTheFirstVisitor(t *testing.T) {
+	s, _ := listingShare(t, 1)
+	get := func(ctx context.Context) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("GET", "/tok/file%200.txt", nil).WithContext(ctx))
+		return w
+	}
+	s.engine = &folderEngine{done: make(chan struct{})}
+	gone, leave := context.WithCancel(context.Background())
+	leave()
+	if w := get(gone); w.Body.Len() != 0 || s.dl.Load() != 0 {
+		t.Errorf("a visitor who left before it was up is no download: %d bytes, %d downloads", w.Body.Len(), s.dl.Load())
+	}
+	time.AfterFunc(120*time.Millisecond, func() {
+		s.engine.serve = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "engine at "+r.URL.Path) })
+		close(s.engine.done)
+	})
+	began := time.Now()
+	if w := get(context.Background()); w.Body.String() != "engine at /tok/file 0.txt" || time.Since(began) < 100*time.Millisecond {
+		t.Errorf("held, then served by the engine: %q after %s", w.Body, time.Since(began))
+	}
+	s.engine = &folderEngine{done: make(chan struct{}), err: errors.New("no")}
+	if s.engine.failed() {
+		t.Error("a start that isn't over hasn't failed")
+	}
+	close(s.engine.done)
+	if w := get(context.Background()); !s.engine.failed() || w.Body.String() != "hello" {
+		t.Errorf("without an engine tshare serves the folder itself: %d %q", w.Code, w.Body)
+	}
+}
+
+// A busy page doesn't use up the machine's ports: connections to the server
+// behind a share are kept between requests, not made anew for most of them.
+func TestProxyKeepsItsConnections(t *testing.T) {
+	var made atomic.Int32
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept-Encoding") != "" {
+			w.Header().Set("X-Asked", r.Header.Get("Accept-Encoding"))
+		}
+		time.Sleep(time.Millisecond)
+		io.WriteString(w, "ok")
+	}))
+	up.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			made.Add(1)
+		}
+	}
+	up.Start()
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	p := newProxy(u, &config{Quiet: true}, "upstream", false)
+	const visitors, each = 40, 25
+	var wg sync.WaitGroup
+	for i := 0; i < visitors; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < each; j++ {
+				w := httptest.NewRecorder()
+				p.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+				if w.Code != 200 || w.Header().Get("X-Asked") != "" {
+					t.Errorf("%d, asked for %q on the visitor's behalf", w.Code, w.Header().Get("X-Asked"))
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if n := made.Load(); n > 2*visitors {
+		t.Errorf("%d requests, %d at a time, made %d connections", visitors*each, visitors, n)
+	}
 }
 
 // A start that fails says so — to the page, to the held request — without
@@ -335,8 +536,7 @@ func TestOnDemandIsTheDefault(t *testing.T) {
 	}
 	// nobody for the idle time: stopped, as with -d
 	z.idleIs(40 * time.Millisecond)
-	time.Sleep(60 * time.Millisecond)
-	z.check() // what its watcher does, a few times a minute
+	waitFor(t, "sleep", 3*time.Second, func() bool { return z.stateNow() == napAsleep })
 	if _, stops := f.counts(); stops != 1 || z.stateNow() != napAsleep {
 		t.Fatalf("left alone it should be stopped: %d stops, state %d", stops, z.stateNow())
 	}
@@ -345,6 +545,7 @@ func TestOnDemandIsTheDefault(t *testing.T) {
 	}
 	// and the next visitor starts it again, behind the loading page
 	z.idleIs(time.Hour)
+	z.startsIn(5 * time.Second)
 	if rec := napGet(z, "/", "Accept", "text/html"); rec.Code != 503 || !strings.Contains(rec.Body.String(), "jellyfin") {
 		t.Errorf("a browser should get the loading page: %d", rec.Code)
 	}

@@ -712,7 +712,8 @@ ON DEMAND
   tshare, which stays up and costs next to nothing. The next visitor wakes the
   server and watches a loading bar that runs as long as a start takes — timed
   at its first start, and corrected by every start since. Apps and scripts are
-  held instead, and only see a slow first reply.
+  held instead, and only see a slow first reply. So is a browser, where the
+  start takes under a second.
     tshare run --port 8096 -- jellyfin       Jellyfin, stopped after 90 idle minutes
     tshare run -d --port 8096 -- jellyfin    …and not started until somebody watches
     tshare -d 10m ~/Music                    copyparty, until the folder sat closed for 10m

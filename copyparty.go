@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -148,41 +149,80 @@ func (s *share) copypartyPerm() string {
 	}
 }
 
-// startCopyparty launches copyparty on a loopback port serving the share's
-// folder at the volume location /<token> — through the shared managed-server
-// engine, so it's health-checked, crash-detected, recorded in the share's
-// state and reaped with the share like every other server — then builds the
-// reverse proxy.
-func startCopyparty(s *share) (*serverProc, error) {
+// folderEngine is copyparty behind a folder share. The link doesn't wait for
+// it: it takes most of a second to start, and a visitor who is quicker than
+// that is held until it is up. If it never comes up, tshare's own pages answer.
+type folderEngine struct {
+	done  chan struct{} // closed when its start is over, and the rest is set
+	serve http.Handler  // nil: it didn't start
+	err   error
+}
+
+// failed: its start is over, and came to nothing.
+func (e *folderEngine) failed() bool {
+	select {
+	case <-e.done:
+		return e.serve == nil
+	default:
+		return false
+	}
+}
+
+// startEngine hands a single-folder share to copyparty, where it is copyparty's
+// to serve: it does the heavy lifting (resumable uploads, dedup, thumbnails,
+// WebDAV) on a loopback port, at the volume location /<token>, and tshare keeps
+// the token gate, password, expiry, byte cap, logging and probe alerts in
+// front. It runs through the shared managed-server engine, so it's health-checked,
+// crash-detected, recorded in the share's state and reaped with the share like
+// every other server.
+func (s *share) startEngine() {
+	if !s.useCopyparty() {
+		return
+	}
 	c := s.cfg
+	e := &folderEngine{done: make(chan struct{})}
+	s.engine = e
+	over := func(serve http.Handler, err error) {
+		if err != nil && !c.Copyparty && !c.Quiet && !s.closing.Load() && s.halted() == nil {
+			log.Printf("  copyparty failed to start — using native folder server:\n  %v", err)
+		}
+		e.serve, e.err = serve, err
+		close(e.done)
+	}
 	inv := copypartyInvocation(c)
 	if inv == nil {
-		return nil, errors.New("copyparty not found (pip install copyparty, or set --copyparty-bin)")
+		over(nil, errors.New("copyparty not found (pip install copyparty, or set --copyparty-bin)"))
+		return
 	}
 	// keepHost: copyparty builds its links from the visitor's Host header
 	proxy := func(u *url.URL) http.Handler { return newProxy(u, c, "folder backend", true) }
-	if c.onDemand() { // stopped when the folder sits closed, started when it is opened — on whatever port is free then
-		z, err := s.onDemand(napSpec{
-			name: s.roots[0].Name, key: "copyparty", proxy: proxy,
-			launch: func(born func(*serverProc)) (*serverProc, *url.URL, error) { return launchCopyparty(s, inv, born) },
-		})
-		if err != nil {
-			return nil, err
-		}
-		s.cpProxy = z
-		s.recordNow() // the record says copyparty, and asleep or awake
-		if p := z.running(); p != nil && !z.asked {
-			return p, nil // started with the share, as it always was
-		}
-		return nil, nil
+	launch := func(born func(*serverProc)) (*serverProc, *url.URL, error) { return launchCopyparty(s, inv, born) }
+	if !c.onDemand() {
+		go func() {
+			var p *serverProc
+			_, at, err := launch(func(born *serverProc) { p = born; s.adopt(p) })
+			if err != nil {
+				s.disown(p)
+				over(nil, err)
+				return
+			}
+			over(proxy(at), nil)
+		}()
+		return
 	}
-	p, target, err := launchCopyparty(s, inv, nil)
+	// stopped when the folder sits closed, started when it is opened — on whatever port is free then
+	z, err := s.newNap(napSpec{name: s.roots[0].Name, key: "copyparty", proxy: proxy, launch: launch})
 	if err != nil {
-		return nil, err
+		over(nil, err)
+		return
 	}
-	s.adopt(p)
-	s.cpProxy = proxy(target)
-	return p, nil
+	go func() {
+		if err := z.begin(); err != nil {
+			over(nil, err)
+			return
+		}
+		over(z, nil)
+	}()
 }
 
 // launchCopyparty starts it on a free loopback port and says where.
