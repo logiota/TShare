@@ -135,9 +135,8 @@ type napSpec struct {
 type nap struct {
 	s *share
 	napSpec
-	idle   time.Duration
-	asked  bool   // -d was given: it may start asleep, and says more about itself
-	secret string // what a known visitor's cookie holds, at a front door
+	idle  time.Duration
+	asked bool // -d was given: it may start asleep, and says more about itself
 
 	mu     sync.Mutex
 	state  int
@@ -153,10 +152,8 @@ type nap struct {
 	used   time.Time   // the last time somebody was there
 	doze   *time.Timer // the idle time, running since then
 	wakes  int
-	opened map[string]bool // request URIs that are as good as the secret link (a room's join link)
-	ln     net.Listener    // the front door, if it has one
-	side   net.Listener    // the side door, if it has one
-	last   int             // the port it listens on, or did last: the side door is found by it
+	side   net.Listener // the side door, if it has one
+	last   int          // the port it listens on, or did last: the side door is found by it
 	closed bool
 }
 
@@ -188,7 +185,7 @@ func (s *share) newNap(sp napSpec) (*nap, error) {
 	if err != nil {
 		return nil, err
 	}
-	z := &nap{s: s, napSpec: sp, idle: idle, asked: c.demandAsked(), secret: randToken(22)}
+	z := &nap{s: s, napSpec: sp, idle: idle, asked: c.demandAsked()}
 	z.doze = time.AfterFunc(idle, z.nobody)
 	if t, ok := startTimeOf(sp.key); ok {
 		z.expect, z.last = t.expected(), t.Port
@@ -457,12 +454,10 @@ func (z *nap) close() {
 	}
 	z.closed = true
 	z.doze.Stop()
-	p, state, turn, doors := z.proc, z.state, z.turn, []net.Listener{z.ln, z.side}
+	p, state, turn, side := z.proc, z.state, z.turn, z.side
 	z.mu.Unlock()
-	for _, ln := range doors {
-		if ln != nil {
-			ln.Close()
-		}
+	if side != nil {
+		side.Close()
 	}
 	if state == napWaking && p == nil && z.halt != nil { // a service on its way up: let the start finish, then stop it
 		select {
@@ -517,17 +512,6 @@ func (z *nap) running() *serverProc {
 	z.mu.Lock()
 	defer z.mu.Unlock()
 	return z.proc
-}
-
-// peek is the way in for a stranger at a front door: through while the server
-// is up, without waking it and without counting as somebody being there.
-func (z *nap) peek() http.Handler {
-	z.mu.Lock()
-	defer z.mu.Unlock()
-	if z.state != napAwake {
-		return nil
-	}
-	return z.next
 }
 
 // nudge starts a wake without waiting for it: the room's page has been
@@ -741,81 +725,6 @@ ask();
 `
 
 // ---------------------------------------------------------------------------
-// the front door: an app Tailscale mounts directly — a MiroTalk room sits at
-// the root of the node — has no secret path in front of it, and a public
-// address is found by scanners within the hour. So there, only somebody who
-// came through the secret link wakes the server or keeps it awake: they carry
-// a cookie from then on. Anyone else is let through while it happens to be up,
-// as before, and finds nothing there while it is asleep.
-
-// door opens the front door and returns its port. On a LAN-only share
-// visitors reach it directly; otherwise only Tailscale does.
-func (z *nap) door(lan bool) (int, error) {
-	addr := "127.0.0.1:0"
-	if lan {
-		addr = ":0"
-	}
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return 0, err
-	}
-	z.mu.Lock()
-	z.ln = ln
-	z.mu.Unlock()
-	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if z.known(r) {
-			z.admit(w, r)
-			z.ServeHTTP(w, r)
-			return
-		}
-		if next := z.peek(); next != nil {
-			next.ServeHTTP(w, r)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	return ln.Addr().(*net.TCPAddr).Port, nil
-}
-
-func (z *nap) cookieName() string { return "tshare-d-" + z.s.id }
-
-// known: they hold the cookie, or what they ask for is as good as the secret
-// link itself.
-func (z *nap) known(r *http.Request) bool {
-	if c, err := r.Cookie(z.cookieName()); err == nil && c.Value == z.secret {
-		return true
-	}
-	z.mu.Lock()
-	defer z.mu.Unlock()
-	return z.opened[r.URL.RequestURI()]
-}
-
-// admit makes a visitor known: called where they have shown the secret link.
-func (z *nap) admit(w http.ResponseWriter, r *http.Request) {
-	if c, err := r.Cookie(z.cookieName()); err == nil && c.Value == z.secret {
-		return
-	}
-	https := strings.HasPrefix(z.s.baseURL, "https://") && remoteIsLoopback(r.RemoteAddr) && !z.s.cfg.Local
-	http.SetCookie(w, &http.Cookie{Name: z.cookieName(), Value: z.secret, Path: "/",
-		MaxAge: int(knownFor / time.Second), HttpOnly: true, Secure: https, SameSite: http.SameSiteLaxMode})
-}
-
-// open makes a link as good as the secret one: a room's join link, which is
-// what people pass on.
-func (z *nap) open(link string) {
-	u, err := url.Parse(link)
-	if err != nil {
-		return
-	}
-	z.mu.Lock()
-	if z.opened == nil {
-		z.opened = map[string]bool{}
-	}
-	z.opened[u.RequestURI()] = true
-	z.mu.Unlock()
-}
-
-// ---------------------------------------------------------------------------
 // the side door: a second link to the same server. One share runs an app, and
 // another points at its port (tshare -s http://localhost:8096/music/). Left to
 // itself, that one can't tell a server that is asleep from one that isn't
@@ -925,20 +834,6 @@ func (s *share) napList() []*nap {
 func (s *share) closeNaps() {
 	for _, z := range s.napList() {
 		z.close()
-	}
-}
-
-// knock is somebody at the secret link of a share whose server has a front
-// door: they are known from here on, and the server starts waking.
-func (s *share) knock(w http.ResponseWriter, r *http.Request) {
-	for _, z := range s.napList() {
-		z.mu.Lock()
-		door := z.ln != nil
-		z.mu.Unlock()
-		if door {
-			z.admit(w, r)
-			z.nudge()
-		}
 	}
 }
 

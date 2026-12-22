@@ -46,9 +46,7 @@ func get(s *share, path string, hdr ...string) *httptest.ResponseRecorder {
 	for i := 0; i+1 < len(hdr); i += 2 {
 		req.Header.Set(hdr[i], hdr[i+1])
 	}
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, req)
-	return rec
+	return answerTo(s, req)
 }
 
 var nav = []string{"Accept", "text/html", "Sec-Fetch-Mode", "navigate"}
@@ -119,11 +117,11 @@ func TestSiteGzip(t *testing.T) {
 }
 
 // --root has no secret path: a direct hit needs no token. Without it, a
-// direct hit without the token must stay a 404.
+// direct hit without the token gets no answer.
 func TestRootGate(t *testing.T) {
 	plain, _ := siteShare(t, false)
-	if rec := get(plain, "/style.css"); rec.Code != 404 {
-		t.Errorf("token-less direct hit on a normal share: got %d, want 404", rec.Code)
+	if rec := get(plain, "/style.css"); rec.Code != 0 {
+		t.Errorf("token-less direct hit on a normal share: got %d, want no answer", rec.Code)
 	}
 	root, _ := siteShare(t, true)
 	if rec := get(root, "/style.css"); rec.Code != 200 {

@@ -100,6 +100,7 @@ var helpTopics = []helpTopic{
 		"tshare -p hunter2 -e 24h ~/Designs   a password, and gone in a day",
 		"tshare --once secrets.env    the link dies after one download",
 		"tshare -n 5 -e 1w big.iso    five downloads, a week at most",
+		"tshare ban                   who was banned for guessing",
 	}},
 	{"trust", "TRUST", "passkeys and trusted devices", []string{"passkeys", "keys"}, []string{
 		"tshare --k-trust             make a device trusted: a link that makes a passkey",
@@ -480,6 +481,9 @@ USAGE
   tshare panic                        kill ALL shares NOW & wipe every token/state
   tshare cleanup [-n]                 clear what dead shares left: Tailscale mounts pointing
                                       at nothing, stale records, orphaned downloads (-n: preview)
+  tshare ban [-e dur] [addr|range]... who gets no answer from any share here: the list, or
+                                      more for it (203.0.113.7, 203.0.113.0/24)
+  tshare unban <addr|range>... --all  let them in again (--all: everybody)
   tshare template save/ls/rm          manage reusable flag presets (templates)
   tshare resume                       restart shares saved with --persist
   tshare decrypt [-p pw] <f.enc>...   decrypt files received by an --encrypt inbox
@@ -531,6 +535,10 @@ SECURITY FLAGS
                           much free (default 32G; 0=off)
       --require-identity  require a Tailscale login (funnel: blocks anonymous
                           public visitors)
+      --ban <dur>         ban whoever keeps guessing: after five wrong links,
+                          passwords or passkeys in ten minutes, no share here
+                          answers them for this long (default 24h; never: off).
+                          The list, and bans by hand: tshare ban
       --encrypt           encrypt received uploads at rest (AES-256-GCM)
       --abuse-contact <s> show an abuse contact on public pages (a small-font
                           takedown line)

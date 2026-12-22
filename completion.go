@@ -107,6 +107,11 @@ func completions(words []string) []string {
 			add(t.name)
 		}
 		add("all", "topics")
+	case first == "unban":
+		for _, b := range loadBans() {
+			add(rangeText(b.Range))
+		}
+		add("--all")
 	case subcommands[first] != nil && len(words) == 2:
 		add(subcommands[first]...)
 		if first == "syncthing" {

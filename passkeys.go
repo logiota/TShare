@@ -42,7 +42,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -373,28 +372,20 @@ func (g *keyGate) offerEnded(reason string) {
 	}
 }
 
-// keysFront puts the gate in front of an app that Tailscale would otherwise
-// reach directly (the local MiroTalk, Uptime Kuma), and returns the port to
-// mount in its place.
-func keysFront(s *share, upstreamPort int) (int, error) {
+// keysFront puts the gate in front of an app that sits at the root (the local
+// MiroTalk, Uptime Kuma), behind its door.
+func keysFront(s *share, next http.Handler) http.Handler {
 	v, ok := keyGates.Load(s)
 	if !ok {
-		return upstreamPort, nil
+		return next
 	}
 	g := v.(*keyGate)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	up := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(upstreamPort))})
 	g.fronted = true
-	go http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rel := strings.Trim(r.URL.Path, "/")
-		if !g.serve(w, r, rel, true) {
-			up.ServeHTTP(w, r)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !g.serve(w, r, strings.Trim(r.URL.Path, "/"), true) {
+			next.ServeHTTP(w, r)
 		}
-	}))
-	return ln.Addr().(*net.TCPAddr).Port, nil
+	})
 }
 
 // trusted is the passkeys that get into this share, re-read when the file
@@ -499,15 +490,7 @@ func (g *keyGate) allowed(k *passkey) bool { return g.only == nil || g.only[k.Na
 
 // dropCookie takes the session cookie off a request before an app behind the
 // gate sees it: the app has no business replaying it.
-func (g *keyGate) dropCookie(r *http.Request) {
-	cs := r.Cookies()
-	r.Header.Del("Cookie")
-	for _, c := range cs {
-		if !strings.HasPrefix(c.Name, "tk_") {
-			r.AddCookie(c)
-		}
-	}
-}
+func (g *keyGate) dropCookie(r *http.Request) { withoutCookies(r, "tk_") }
 
 // serve answers a request to a locked share, or reports false to let a
 // signed-in visitor through. root: the share is at the host's root.
@@ -631,6 +614,7 @@ func (g *keyGate) endpoint(w http.ResponseWriter, r *http.Request, what string, 
 		r.URL.Path = strings.TrimSuffix(r.URL.Path, code) + "…" // keep the code out of the access log
 		switch {
 		case !g.codeOK(code):
+			g.s.guess(visitorAddr(r, !g.s.cfg.Local), guessPasskey, code, true)
 			g.page(w, r, root, http.StatusGone, keyPage{Heading: "This trust link is closed", Sub: "It has been used, or its time is up. Ask for a new one."})
 		case !here:
 			g.signInPage(w, r, root)
@@ -678,6 +662,7 @@ func (g *keyGate) endpoint(w http.ResponseWriter, r *http.Request, what string, 
 	case "login":
 		k, err := g.login(req, origin, rpID)
 		if err != nil {
+			g.s.guess(visitorAddr(r, !g.s.cfg.Local), guessPasskey, req.ID, true)
 			keyFail(w, http.StatusForbidden, err)
 			return
 		}

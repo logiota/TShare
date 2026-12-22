@@ -410,6 +410,7 @@ var optPresets = map[string][]string{
 	"expires":           {"1h", "1d", "1w", "30d", "never"},
 	"max":               {"1", "3", "10"},
 	"max-rate":          {"1M", "5M", "20M"},
+	"ban":               {"24h", "7d", "never"},
 	"ollama-max-tokens": {"10000", "50000", "200000"},
 	"on-demand":         {idleDefault, "10m", "never"},
 	"r-trust":           {trustDefault, "5x,1d"},

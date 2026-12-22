@@ -101,6 +101,21 @@ func TestTestsNeverTouchTheRealMachine(t *testing.T) {
 	}
 }
 
+// answerTo is what a handler answers to a request. Where it answers nothing at
+// all and the connection just ends, the code is 0.
+func answerTo(h http.Handler, req *http.Request) (rec *httptest.ResponseRecorder) {
+	rec = httptest.NewRecorder()
+	defer func() {
+		if e := recover(); e == http.ErrAbortHandler {
+			rec.Code = 0
+		} else if e != nil {
+			panic(e)
+		}
+	}()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
 func TestBuiltinEngine(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
@@ -117,9 +132,7 @@ func TestBuiltinEngine(t *testing.T) {
 		if auth {
 			req.SetBasicAuth("", "pw")
 		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		return answerTo(h, req)
 	}
 	if rec := get("/tok/readme.txt", true); rec.Code != 200 || rec.Body.String() != "hello" {
 		t.Errorf("file: %d %q", rec.Code, rec.Body.String())
@@ -131,7 +144,6 @@ func TestBuiltinEngine(t *testing.T) {
 		t.Errorf("a folder without its slash should redirect relatively: %d %q", rec.Code, rec.Header().Get("Location"))
 	}
 	for name, p := range map[string]string{
-		"no token on a direct hit": "/readme.txt",
 		"dotfile":                  "/tok/.env",
 		"symlink out of the share": "/tok/escape/x.txt",
 		"traversal":                "/tok/../../" + filepath.Base(outside) + "/x.txt",
@@ -139,6 +151,9 @@ func TestBuiltinEngine(t *testing.T) {
 		if rec := get(p, true); rec.Code != 404 {
 			t.Errorf("%s: got %d, want 404", name, rec.Code)
 		}
+	}
+	if rec := get("/readme.txt", true); rec.Code != 0 || rec.Body.Len() != 0 {
+		t.Errorf("no token on a direct hit: got %d %q, want no answer", rec.Code, rec.Body)
 	}
 	if rec := get("/tok/readme.txt", false); rec.Code != 401 {
 		t.Errorf("no password: got %d, want 401", rec.Code)

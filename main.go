@@ -148,6 +148,7 @@ type stateRec struct {
 	Expires   time.Time `json:"expires,omitempty"`
 	Procs     []procRec `json:"procs,omitempty"`      // managed servers we own (run/host/room) → reap on rm/panic
 	RootMount bool      `json:"root_mount,omitempty"` // we hold the funnel/serve root path
+	Guard     bool      `json:"guard,omitempty"`      // can take over the guard at the root (silence.go) when the share that keeps it ends
 	LAN       string    `json:"lan_url,omitempty"`    // the same share reached directly on the local network
 	GameJoin  string    `json:"game_join,omitempty"`  // --gamelink: the JOIN link (child's live session id)
 	GameHost  string    `json:"game_host,omitempty"`  // --gamelink: the auto-host (#gnhost) link
@@ -651,9 +652,8 @@ func builtinHandler(root string, isDir bool, token, pw string, requireToken bool
 		p := r.URL.Path
 		if rest, ok := strings.CutPrefix(p, "/"+token); ok && (rest == "" || rest[0] == '/') {
 			p = rest
-		} else if requireToken {
-			http.NotFound(w, r)
-			return
+		} else if requireToken { // no answer: a 404 would say that something is here
+			panic(http.ErrAbortHandler)
 		}
 		if pw != "" {
 			if _, got, ok := r.BasicAuth(); !ok || subtle.ConstantTimeCompare([]byte(got), []byte(pw)) != 1 {

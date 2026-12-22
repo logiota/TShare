@@ -35,7 +35,7 @@ func (s *share) stateRec(port int) stateRec {
 		HTTPSPort: s.cfg.HTTPSPort, Port: port, Password: s.getPassword() != "",
 		MaxDL: s.maxDL.Load(), Downloads: s.dl.Load(), Uploads: s.upCount.Load(),
 		Created: s.createdAt, Expires: s.getExpires(),
-		Procs: procs, RootMount: s.mtRootMounted,
+		Procs: procs, RootMount: s.mtRootMounted, Guard: s.guard != nil,
 		LAN:      s.lanLink(),
 		GameJoin: gameJoin, GameHost: gameHost,
 		Locked: s.cfg.locked(), Trust: s.trust(), Mesh: mesh, MeshCode: meshCode,

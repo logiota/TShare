@@ -279,23 +279,23 @@ func TestE2ERmUnmountsOnlyWhatIsLeft(t *testing.T) {
 	if !strings.Contains(mounts(), "/"+one.Token+" ") {
 		t.Fatalf("the share should be mounted: %q", mounts())
 	}
+	e.guardLine()
 	e.ok("rm", "one.txt")
 	expect(t, "mounts after rm", mounts(), "")
-	expect(t, "unmounts asked of Tailscale (one by the share, none by rm)", offs(), 1)
+	expect(t, "unmounts asked of Tailscale (its link and the guard by the share, none by rm)", offs(), 2)
 
-	// Two at once let go of their mounts at the same moment. The stand-in keeps
-	// its mounts in a file with no lock, so one can write the other's back: rm
-	// sees what is still up and takes it down. However they fall, none is left.
+	// Two at once let go of their mounts at the same moment. Tailscale, and the
+	// stand-in, refuse one that comes in between another's reading and writing:
+	// it is asked again. However they fall, none is left.
 	a := e.share("--no-lan", e.file("a.txt", "a"))
 	b := e.share("--no-lan", e.file("b.txt", "b"))
 	if !strings.Contains(mounts(), "/"+a.Token+" ") || !strings.Contains(mounts(), "/"+b.Token+" ") {
 		t.Fatalf("both shares should be mounted: %q", mounts())
 	}
+	e.guardLine()
 	e.ok("rm", "a.txt", "b.txt")
 	expect(t, "mounts after rm of two", mounts(), "")
-	if n := offs() - 1; n < 2 || n > 4 {
-		t.Errorf("two shares stopped together: %d unmounts, want one each and at most one more each from rm", n)
-	}
+	expect(t, "unmounts for two shares stopped together (one each, and the guard)", offs()-2, 3)
 
 	// a share that can't take its mount down: rm sees it is still up, and does
 	before := offs()
@@ -303,9 +303,10 @@ func TestE2ERmUnmountsOnlyWhatIsLeft(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("the share should start: %s", out)
 	}
+	e.guardLine()
 	e.ok("rm", stuck.ID)
 	expect(t, "the mount its share left", mounts(), "")
-	expect(t, "unmounts asked of Tailscale (that one by rm)", offs()-before, 1)
+	expect(t, "unmounts asked of Tailscale (its link and the guard, by rm)", offs()-before, 2)
 
 	// and a share killed hard took nothing down
 	dead := e.share("--no-lan", e.file("d.txt", "d"))

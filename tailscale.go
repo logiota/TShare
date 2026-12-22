@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/url"
 	"os/exec"
@@ -20,8 +21,11 @@ import (
 
 type tsInfo struct {
 	BackendState string
-	Self         struct{ DNSName string }
-	CertDomains  []string
+	Self         struct {
+		DNSName string
+		Addrs   []string // where other nodes find this one, its public address among them
+	}
+	CertDomains []string
 }
 
 func tsBin(c *config) (string, error) { return tailscaleBin(c.TSBin) }
@@ -73,42 +77,74 @@ func tsMount(c *config, mount string, port int) (string, error) {
 		"--https=" + strconv.Itoa(c.HTTPSPort),
 		"--set-path=/" + mount,
 		"http://127.0.0.1:" + strconv.Itoa(port)}
-	out, err := exec.Command(bin, args...).CombinedOutput()
+	out, err := tsChange(bin, args)
 	return string(out), err
 }
 
-// tsMounted is what Tailscale serves now, as "<port>/<path>" ("443/" is the
-// root) and the address behind it ("" for a file or a text): one question to
-// it, where taking several mounts down is one each. ok is false when it can't
-// be asked.
-func tsMounted(c *config) (mounts map[string]string, ok bool) {
+// tsChange runs a command that changes what Tailscale serves. Two at the same
+// moment get in each other's way there: one is refused, having changed
+// nothing, and is simply tried again.
+func tsChange(bin string, args []string) (out []byte, err error) {
+	for try := 0; ; try++ {
+		out, err = exec.Command(bin, args...).CombinedOutput()
+		if err == nil || try == 5 || !strings.Contains(string(out), "Another client is changing the serve config") {
+			return out, err
+		}
+		time.Sleep(time.Duration(20+rand.IntN(80)) * time.Millisecond)
+	}
+}
+
+// serveStatus is the part of `tailscale serve status --json` that is read here.
+type serveStatus struct {
+	Web map[string]struct {
+		Handlers map[string]struct{ Proxy string }
+	}
+	AllowFunnel map[string]bool
+}
+
+func tsServing(c *config) (st serveStatus, err error) {
 	bin, err := tsBin(c)
 	if err != nil {
-		return nil, false
+		return st, err
 	}
 	out, err := exec.Command(bin, "serve", "status", "--json").Output()
 	if err != nil {
-		return nil, false
+		return st, err
 	}
-	var st struct {
-		Web map[string]struct {
-			Handlers map[string]struct{ Proxy string }
-		}
-	}
-	if json.Unmarshal(out, &st) != nil {
-		return nil, false
-	}
-	mounts = map[string]string{}
+	return st, json.Unmarshal(out, &st)
+}
+
+// mounts is what is served, as "<port>/<path>" ("443/" is the root) and the
+// address behind it ("" for a file or a text).
+func (st serveStatus) mounts() map[string]string {
+	m := map[string]string{}
 	for hostPort, web := range st.Web {
 		_, port, err := net.SplitHostPort(hostPort)
 		if err != nil {
-			return nil, false // not what was expected: better to ask for each mount
+			continue
 		}
 		for path, h := range web.Handlers {
-			mounts[port+"/"+strings.TrimPrefix(path, "/")] = h.Proxy
+			m[port+"/"+strings.TrimPrefix(path, "/")] = h.Proxy
 		}
 	}
-	return mounts, true
+	return m
+}
+
+// public: Funnel is on for this port, so everything mounted there is.
+func (st serveStatus) public(httpsPort int) bool {
+	for hostPort, on := range st.AllowFunnel {
+		if on && strings.HasSuffix(hostPort, ":"+strconv.Itoa(httpsPort)) {
+			return true
+		}
+	}
+	return false
+}
+
+// tsMounted is what Tailscale serves now: one question to it, where taking
+// several mounts down is one each. ok is false when it can't be asked.
+func tsMounted(c *config) (mounts map[string]string, ok bool) {
+	st, err := tsServing(c)
+	return st.mounts(), err == nil
 }
 
 // rootTaken is why the root of this node can't be had: a mount replaces what
@@ -120,7 +156,7 @@ func rootTaken(c *config) error {
 	}
 	mounts, _ := tsMounted(c)
 	to, there := mounts[fmt.Sprintf("%d/", c.HTTPSPort)]
-	if !there || to != "" && !proxyAnswers(to) {
+	if !there || isGuard(c.HTTPSPort, to) || to != "" && !proxyAnswers(to) {
 		return nil
 	}
 	return fmt.Errorf("the root of this node is already in use, and not by tshare: it serves %s\n"+
@@ -164,7 +200,7 @@ func tsUnmount(c *config, mount string) error {
 	args := []string{verb(c),
 		"--https=" + strconv.Itoa(c.HTTPSPort),
 		"--set-path=/" + mount, "off"}
-	if out, err := exec.Command(bin, args...).CombinedOutput(); err != nil {
+	if out, err := tsChange(bin, args); err != nil {
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil

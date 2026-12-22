@@ -282,9 +282,7 @@ func TestOllamaShareAcceptsPasswordAsKey(t *testing.T) {
 		for i := 0; i+1 < len(hdr); i += 2 {
 			req.Header.Set(hdr[i], hdr[i+1])
 		}
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		return rec.Code
+		return answerTo(s, req).Code
 	}
 	for name, tc := range map[string]struct {
 		path string
@@ -295,7 +293,7 @@ func TestOllamaShareAcceptsPasswordAsKey(t *testing.T) {
 		"wrong key":          {"/tok/v1/chat/completions", []string{"Authorization", "Bearer nope"}, 401},
 		"Bearer (OpenAI)":    {"/tok/v1/chat/completions", []string{"Authorization", "Bearer s3cret"}, 200},
 		"X-Api-Key (Claude)": {"/tok/v1/chat/completions", []string{"X-Api-Key", "s3cret"}, 200},
-		"no secret path":     {"/v1/chat/completions", []string{"Authorization", "Bearer s3cret"}, 404},
+		"no secret path":     {"/v1/chat/completions", []string{"Authorization", "Bearer s3cret"}, 0},
 	} {
 		if got := do(tc.path, tc.hdr...); got != tc.want {
 			t.Errorf("%s: got %d, want %d", name, got, tc.want)

@@ -467,13 +467,17 @@ func TestPasskeyFront(t *testing.T) {
 		w.Write([]byte("the app at " + r.URL.Path + " cookies=" + r.Header.Get("Cookie")))
 	}))
 	defer app.Close()
-	port, err := k.g.s.frontPort(app.Listener.Addr().(*net.TCPAddr).Port)
+	k.g.s.mode = "kuma"
+	port, err := k.g.s.frontPort(app.Listener.Addr().(*net.TCPAddr).Port, false)
 	if err != nil || port == app.Listener.Addr().(*net.TCPAddr).Port {
 		t.Fatalf("a locked share's app should get a gate of its own: %d %v", port, err)
 	}
-	if p, err := (&share{cfg: &config{}}).frontPort(4321); p != 4321 || err != nil {
-		t.Errorf("an unlocked share mounts the app itself: %d %v", p, err)
+	if p, err := (&share{cfg: &config{}}).frontPort(4321, true); p != 4321 || err != nil {
+		t.Errorf("on the LAN an app that is always up is reached directly: %d %v", p, err)
 	}
+	rec := httptest.NewRecorder() // they have the secret link: the door knows them, the gate doesn't yet
+	k.g.s.knock(rec, httptest.NewRequest("GET", "/", nil))
+	known := rec.Result().Cookies()[0]
 	front := "http://127.0.0.1:" + strconv.Itoa(port)
 	call := func(method, path string, body any, cookie *http.Cookie) (int, string, *http.Cookie) {
 		t.Helper()
@@ -482,6 +486,7 @@ func TestPasskeyFront(t *testing.T) {
 			json.NewEncoder(&rd).Encode(body)
 		}
 		req, _ := http.NewRequest(method, front+path, &rd)
+		req.AddCookie(known)
 		if cookie != nil {
 			req.AddCookie(cookie)
 		}

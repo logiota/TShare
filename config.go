@@ -73,6 +73,7 @@ type config struct {
 
 	// access & limits
 	RequireID bool   // funnel: require an authenticated Tailscale identity
+	Ban       string // how long guessers are banned ("" = 24h; never = they aren't)
 	MaxBytes  string // total bytes served before the link stops (e.g. 2G)
 	MaxRate   string // per-share bandwidth cap for served bytes (e.g. 2M = 2 MB/s; "" = unlimited)
 	MinFree   string // refuse uploads when free disk space drops below this (default 32G; 0 = off)
@@ -284,6 +285,7 @@ func registerFlags(fs *flag.FlagSet, c *config) {
 	fs.BoolVar(&c.Server, "s", c.Server, "")
 	fs.BoolVar(&c.Server, "server", c.Server, "")
 	fs.BoolVar(&c.RequireID, "require-identity", c.RequireID, "")
+	fs.StringVar(&c.Ban, "ban", c.Ban, "")
 	fs.StringVar(&c.MaxBytes, "max-bytes", c.MaxBytes, "")
 	fs.StringVar(&c.MaxRate, "max-rate", c.MaxRate, "")
 	fs.StringVar(&c.MinFree, "min-free", c.MinFree, "")

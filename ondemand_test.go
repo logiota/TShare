@@ -728,36 +728,42 @@ func TestOnDemandClosesWithItsShare(t *testing.T) {
 	}
 }
 
-// An app Tailscale mounts itself has no secret path in front: there, only
-// somebody who came through the secret link wakes it or keeps it up.
+// An app at the root of the node has no secret path in front: there, only
+// somebody who came through the secret link gets in, wakes it or keeps it up.
+// Anybody else gets no answer, whether it is up or asleep.
 func TestOnDemandFrontDoor(t *testing.T) {
+	bouncer = visitors{}
 	s, z, f := napRig(t, 10*time.Millisecond, "1s")
-	s.id = "abc123"
-	port, err := z.door(false)
+	s.id, s.mode, s.roomName, s.mirotalkJWTKey = "abc123", "room", "standup", "k"
+	d, err := s.openDoor(z, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := "http://127.0.0.1:" + strconv.Itoa(port)
-	get := func(path string, cookie *http.Cookie) (*http.Response, string) {
+	t.Cleanup(s.closeDoors)
+	base := "http://127.0.0.1:" + strconv.Itoa(d.port())
+	from := "203.0.113.7"
+	get := func(path string, cookie *http.Cookie) (int, string, []*http.Cookie) {
 		req, _ := http.NewRequest("GET", base+path, nil)
+		req.Header.Set("X-Forwarded-For", from) // as Tailscale hands it over
 		if cookie != nil {
 			req.AddCookie(cookie)
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			t.Fatal(err)
+			return 0, "", nil
 		}
 		defer resp.Body.Close()
-		b, _ := io.ReadAll(resp.Body)
-		return resp, string(b)
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return 0, "", nil // broken off: what Tailscale passes on is nothing
+		}
+		return resp.StatusCode, string(b), resp.Cookies()
 	}
-	// up: a stranger is let through, as when Tailscale mounts the app itself
-	if resp, body := get("/", nil); resp.StatusCode != 200 || !strings.Contains(body, "app says hello") {
-		t.Fatalf("while it is up anyone gets through: %d %q", resp.StatusCode, body)
+	if code, body, _ := get("/", nil); code != 0 {
+		t.Fatalf("a stranger gets no answer while it is up: %d %q", code, body)
 	}
-	// …but doesn't keep it up
+	// …and doesn't keep it up
 	z.idleIs(150 * time.Millisecond)
-	var strangers atomic.Int32
 	stop := make(chan struct{})
 	go func() {
 		for {
@@ -766,7 +772,6 @@ func TestOnDemandFrontDoor(t *testing.T) {
 				return
 			default:
 				get("/", nil)
-				strangers.Add(1)
 				time.Sleep(20 * time.Millisecond)
 			}
 		}
@@ -774,9 +779,8 @@ func TestOnDemandFrontDoor(t *testing.T) {
 	waitFor(t, "sleep under a scanner's traffic", 3*time.Second, func() bool { return z.stateNow() == napAsleep })
 	close(stop)
 	z.idleIs(time.Minute)
-	// asleep: a stranger finds nothing, and wakes nothing
-	if resp, _ := get("/", nil); resp.StatusCode != 404 {
-		t.Errorf("asleep, a stranger finds nothing: %d", resp.StatusCode)
+	if code, _, _ := get("/", nil); code != 0 {
+		t.Errorf("asleep, a stranger gets no answer: %d", code)
 	}
 	if starts, _ := f.counts(); starts != 1 || z.stateNow() != napAsleep {
 		t.Errorf("a stranger must not wake it: %d starts", starts)
@@ -789,20 +793,37 @@ func TestOnDemandFrontDoor(t *testing.T) {
 		t.Fatalf("opening the secret link should make the visitor known: %+v", cookies)
 	}
 	waitFor(t, "the knock to wake it", 3*time.Second, func() bool { return z.stateNow() == napAwake })
-	if resp, body := get("/join", cookies[0]); resp.StatusCode != 200 || !strings.Contains(body, "/join") {
-		t.Errorf("a known visitor gets in: %d %q", resp.StatusCode, body)
+	from = "203.0.113.8"
+	if code, body, _ := get("/lobby", cookies[0]); code != 200 || !strings.Contains(body, "/lobby") {
+		t.Errorf("a known visitor gets in: %d %q", code, body)
 	}
-	// a link that was opened (a room's join link) is as good, and makes its holder known
+	if code, _, _ := get("/app.webmanifest", nil); code != 200 {
+		t.Errorf("…and so do the requests their browser sends without the cookie: %d", code)
+	}
+	// a join link is as good, whoever's name is in it: it wakes the room, and
+	// makes its holder known
 	z.idleIs(50 * time.Millisecond)
 	waitFor(t, "sleep", 3*time.Second, func() bool { return z.stateNow() == napAsleep })
 	z.idleIs(time.Minute)
-	z.open("https://node.example.ts.net/join?token=abc")
-	resp, _ := get("/join?token=abc", nil)
-	if resp.StatusCode != 200 || len(resp.Cookies()) != 1 {
-		t.Errorf("the join link wakes the room and makes its holder known: %d %v", resp.StatusCode, resp.Cookies())
+	from = "203.0.113.9"
+	forged, _ := (&share{roomName: "standup", mirotalkJWTKey: "guessed"}).joinURL("")
+	other, _ := (&share{roomName: "elsewhere", mirotalkJWTKey: "k"}).joinURL("")
+	for _, link := range []string{forged, other, "/join?room=standup", "/join?token=", "/join"} {
+		if code, _, _ := get(link, nil); code != 0 {
+			t.Errorf("%s isn't a join link of this room: %d", link, code)
+		}
 	}
-	if resp, _ := get("/join?token=wrong", nil); resp.StatusCode != 200 { // it is up now: through, as a stranger
-		t.Errorf("up again, anyone gets through: %d", resp.StatusCode)
+	link, _ := s.joinURL("Ann")
+	if code, _, cookies := get(link, nil); code != 200 || len(cookies) != 1 {
+		t.Errorf("the join link wakes the room and makes its holder known: %d %v", code, cookies)
+	}
+	// a MiroTalk that doesn't read sealed links is joined by the room's name
+	s.mirotalkJWTKey, from = "", "203.0.113.10"
+	if code, _, _ := get("/join?room=other", nil); code != 0 {
+		t.Errorf("another room: %d", code)
+	}
+	if code, _, _ := get("/join?room=standup&name=Bo", nil); code != 200 {
+		t.Errorf("the room by its name: %d", code)
 	}
 }
 

@@ -22,7 +22,6 @@ import (
 	"io/fs"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -136,26 +135,10 @@ func planCleanup(tsBinPath string) []cleanupItem {
 	return items
 }
 
-// serveStatus is the part of `tailscale serve status --json` cleanup reads.
-type serveStatus struct {
-	Web map[string]struct {
-		Handlers map[string]struct{ Proxy string }
-	}
-	AllowFunnel map[string]bool
-}
-
 func staleMounts(tsBinPath string, owned, known map[string]bool, deadRoot bool) []cleanupItem {
-	bin, err := tsBin(&config{TSBin: tsBinPath})
+	st, err := tsServing(&config{TSBin: tsBinPath})
 	if err != nil {
-		return nil // no tailscale here: no mounts to check
-	}
-	out, err := exec.Command(bin, "serve", "status", "--json").Output()
-	if err != nil {
-		return nil
-	}
-	var st serveStatus
-	if json.Unmarshal(out, &st) != nil {
-		return nil
+		return nil // no tailscale here, or it isn't running: no mounts to check
 	}
 	var items []cleanupItem
 	for _, hp := range sortedKeys(st.Web) {
@@ -176,7 +159,7 @@ func staleMounts(tsBinPath string, owned, known map[string]bool, deadRoot bool) 
 				continue // a file/text handler, a live share's, or something answers
 			}
 			what := fmt.Sprintf("dead mount %s%s → %s (nothing listening)", origin, mount, target)
-			ours := (name == "" && deadRoot) || (name != "" && (known[name] || tokenLike(name)))
+			ours := (name == "" && (deadRoot || isGuard(port, target))) || (name != "" && (known[name] || tokenLike(name)))
 			if !ours {
 				items = append(items, cleanupItem{what: what + ", not recognisably tshare's",
 					hint: fmt.Sprintf("tailscale %s --https=%d --set-path=%s off", verb(c), port, mount)})

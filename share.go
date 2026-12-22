@@ -73,6 +73,8 @@ type share struct {
 	haltSig        os.Signal      // which one; read only after halt is closed
 	serving        chan struct{}  // closed when serve has taken the signals over
 	engine         *folderEngine  // copyparty, behind a folder it serves
+	guard          *guard         // its part in answering wrong addresses with nothing (silence.go)
+	doors          []*door        // in front of an app at the root; guarded by stateMu
 	closing        atomic.Bool    // its servers are being stopped: one that fails now has nothing to report
 	stateMu        sync.Mutex
 	lastPort       int
@@ -279,6 +281,7 @@ func (s *share) halted() error {
 // stopServers stops every server the share has, and one that is still starting.
 func (s *share) stopServers() {
 	s.closing.Store(true)
+	s.closeDoors()
 	stop := func() {
 		s.closeNaps() // nothing wakes from here on
 		stopAll(s.owned())
@@ -372,8 +375,14 @@ func runShare(c *config) error {
 			return err
 		}
 	}
+	if !c.Local {
+		s.guard = &guard{s: s, done: make(chan struct{})}
+	}
 	if err := s.saveState(ep.port); err != nil { // from here on it is a share: -b reports it, ls lists it
 		log.Printf("warn: %v", err)
+	}
+	if s.guard != nil {
+		go s.guard.run()
 	}
 
 	// After the cleanup is armed, so a backend that fails to start can't leak.
@@ -421,6 +430,9 @@ func prepareConfig(c *config) error {
 		if err := keysCheck(c); err != nil {
 			return err
 		}
+	}
+	if _, err := c.banTime(); err != nil {
+		return err
 	}
 	if c.Name != "" && !validSlug(c.Name) {
 		return errors.New("--s-name may contain only letters, digits, dot, dash, underscore")
@@ -513,15 +525,14 @@ var shareKinds []func(c *config, s *share) (claimed bool, err error)
 // shareStarted runs in the process serving a share, once its link is out;
 // rnsCheck vets the Reticulum flags (both from rns.go) and keysCheck the
 // passkey ones (passkeys.go). frontGate puts a locked share's passkey gate in
-// front of an app that is mounted on Tailscale directly, and returns the port
-// to mount instead. bareCommands are flags that do something with nothing to
+// front of an app that sits at the root (door, silence.go). bareCommands are flags that do something with nothing to
 // share (--r-trust alone swaps addresses): each reports whether it took over.
 var (
 	shareStarted []func(s *share)
 	shareSetup   []func(c *config, s *share) error // before the kind is worked out, for every share
 	rnsCheck     func(c *config) error
 	keysCheck    func(c *config) error
-	frontGate    func(s *share, upstreamPort int) (int, error)
+	frontGate    func(s *share, next http.Handler) http.Handler
 	bareCommands []func(c *config) bool
 )
 
@@ -532,28 +543,6 @@ func (c *config) locked() bool { return c.KLock || c.KOnly != "" || c.KTrust != 
 func (c *config) nothingToShare() bool {
 	return len(c.Paths) == 0 && len(c.RunCmd) == 0 && !c.Upload && !c.Blackhole && !c.Room && !c.Call &&
 		!c.Hub && !c.Kuma && !c.Dashboard && !c.Ollama && !c.Syncthing && !c.locked()
-}
-
-// frontPort is the port to mount for an app tshare started: the app's own,
-// or — when the share is locked — the gate in front of it.
-func (s *share) frontPort(port int) (int, error) {
-	port, err := s.doorPort(port, false)
-	if err != nil || !s.cfg.locked() {
-		return port, err
-	}
-	if frontGate == nil {
-		return 0, errors.New("this build has no passkey module (built with -tags nokeys)")
-	}
-	return frontGate(s, port)
-}
-
-// doorPort is the port visitors of an app reach: its own, or — when it is on
-// demand (-d) — the front door it sleeps behind.
-func (s *share) doorPort(port int, lan bool) (int, error) {
-	if z := s.napOn(port); z != nil {
-		return z.door(lan)
-	}
-	return port, nil
 }
 
 func (s *share) resolveTarget() error {
@@ -1164,7 +1153,11 @@ func (s *share) cleanup(stopReason string) {
 	if !c.Local {
 		tsUnmount(c, s.token)
 	}
-	s.dropState()
+	if s.mtRootMounted {
+		tsUnmount(c, "") // the root, for a --root share, a local MiroTalk or Kuma
+	}
+	s.dropState()   // from here on the guard has the root again…
+	s.guard.close() // …and another share keeps it, if there is one
 	if s.ctlPath != "" {
 		os.Remove(s.ctlPath)
 	}
@@ -1189,9 +1182,6 @@ func (s *share) cleanup(stopReason string) {
 	if !keepsResumeRecord(stopReason) {
 		os.Remove(persistFile(s.id))
 	}
-	if s.mtRootMounted {
-		tsUnmount(c, "") // root path we mounted for local MiroTalk / Kuma
-	}
 	s.stopServers() // run/host/room/kuma/copyparty
 }
 
@@ -1207,7 +1197,7 @@ func (s *share) startBackends() error {
 			return err
 		}
 		if c.Local {
-			door, err := s.doorPort(c.MirotalkPort, true)
+			door, err := s.frontPort(c.MirotalkPort, true)
 			if err != nil {
 				return err
 			}
@@ -1216,7 +1206,7 @@ func (s *share) startBackends() error {
 				log.Printf("  ⚠ --local room: browsers block cam/mic on plain HTTP except on this machine — use funnel/serve for real calls")
 			}
 		} else {
-			front, err := s.frontPort(c.MirotalkPort)
+			front, err := s.frontPort(c.MirotalkPort, false)
 			if err != nil {
 				return err
 			}
@@ -1235,9 +1225,6 @@ func (s *share) startBackends() error {
 			return err
 		}
 		s.roots[0].Abs = s.roomURL
-		if z := s.napOn(c.MirotalkPort); z != nil {
-			z.open(s.roomURL) // the join link is what people pass on: it wakes the room too
-		}
 		s.updateState() // re-record: join URL + child pid + root mount now exist
 	}
 
@@ -1251,7 +1238,7 @@ func (s *share) startBackends() error {
 		if c.Local { // LAN-only: reach Kuma directly, no funnel root mount
 			s.kumaURL = fmt.Sprintf("http://%s:%d/", lanIP(), c.KumaPort)
 		} else {
-			front, err := s.frontPort(c.KumaPort)
+			front, err := s.frontPort(c.KumaPort, false)
 			if err != nil {
 				return err
 			}
@@ -1380,6 +1367,7 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 	if s.srvProxy != nil {
 		s.stopServers()
 	}
+	stopHolding()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	srv.Shutdown(ctx)
@@ -1474,6 +1462,29 @@ func sanitizeRoomName(n string) string {
 		out = out[:64]
 	}
 	return out
+}
+
+// readJWT is what a token says, if this key signed it and it is still good.
+func readJWT(key, token string) (claims map[string]any, ok bool) {
+	i := strings.LastIndexByte(token, '.')
+	if i < 0 {
+		return nil, false
+	}
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(token[:i]))
+	sig, err := base64.RawURLEncoding.DecodeString(token[i+1:])
+	if err != nil || !hmac.Equal(sig, mac.Sum(nil)) {
+		return nil, false
+	}
+	_, body, _ := strings.Cut(token[:i], ".")
+	b, err := base64.RawURLEncoding.DecodeString(body)
+	if err != nil || json.Unmarshal(b, &claims) != nil {
+		return nil, false
+	}
+	if exp, limited := claims["exp"].(float64); limited && time.Now().Unix() > int64(exp) {
+		return nil, false
+	}
+	return claims, true
 }
 
 // makeJWT creates a signed JWT token containing the given claims (room, name, etc.)

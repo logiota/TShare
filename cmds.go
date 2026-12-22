@@ -226,8 +226,14 @@ func stopShares(targets []stateRec) {
 			if _, up := mounted[port+"/"+r.Token]; up || !tidied {
 				tsUnmount(c, r.Token)
 			}
-			if _, up := mounted[port+"/"]; r.RootMount && dead && (up || !tidied) {
-				tsUnmount(c, "")
+			if r.RootMount && dead {
+				if !known {
+					mounted, known = tsMounted(&config{})
+				}
+				// the guard may have the root again already: that stays
+				if to, up := mounted[port+"/"]; !known || up && !isGuard(r.HTTPSPort, to) {
+					tsUnmount(c, "")
+				}
 			}
 		}
 		os.Remove(stateFile(r.ID))
@@ -235,6 +241,15 @@ func stopShares(targets []stateRec) {
 		os.Remove(filepath.Join(ctlDir(), r.ID+".sock"))
 		os.Remove(sideDoorOf(r.ID))
 		fmt.Printf("  ✓ stopped %s (%s)\n", r.ID, r.URL)
+	}
+	// The last share to go gives the root of the node back (the guard, in
+	// silence.go) — unless it was killed, or Tailscale didn't let it.
+	ports := map[int]bool{}
+	for _, r := range targets {
+		if !r.Local && !ports[r.HTTPSPort] {
+			ports[r.HTTPSPort] = true
+			releaseGuard(&config{Tailnet: r.Tailnet, HTTPSPort: r.HTTPSPort}, mounted, known)
+		}
 	}
 }
 
@@ -346,9 +361,13 @@ func reapProcs(procs []procRec, sig syscall.Signal) {
 // records, resume/persist records and control sockets — so no token survives.
 func cmdPanic() {
 	recs := loadStates()
+	guards := map[int]*config{} // where the root may be left with a guard that is gone
 	for _, r := range recs {
 		if recAlive(r) {
 			syscall.Kill(r.PID, syscall.SIGKILL) // no waiting — this is a panic
+		}
+		if r.Guard {
+			guards[r.HTTPSPort] = &config{Tailnet: r.Tailnet, HTTPSPort: r.HTTPSPort}
 		}
 		// SIGKILL means the share's own cleanup never ran: reap owned managed
 		// servers (process groups / tmux windows) and the funnel ROOT mount too.
@@ -373,6 +392,9 @@ func cmdPanic() {
 		}
 	}
 	wipeDir(stateDir())
+	for _, c := range guards {
+		releaseGuard(c, nil, false)
+	}
 	wipeDir(persistDir())
 	wipeDir(ctlDir())
 	fmt.Printf("  ✓ panic: killed %d share(s), unmounted funnels, wiped all tokens & state\n", len(recs))
@@ -463,6 +485,12 @@ func cmdDoctor() {
 	} else {
 		fmt.Printf("no\n    %s\n    → enable the funnel attribute: https://tailscale.com/kb/1223/funnel\n",
 			strings.TrimSpace(string(out)))
+	}
+
+	ok, line := guardLine(c)
+	fmt.Printf("  %s wrong addresses %s\n", okm(ok), line)
+	if n := len(loadBans()); n > 0 {
+		fmt.Printf("  ✓ banned: %d %s (tshare ban)\n", n, plural(n, "address or range", "addresses and ranges"))
 	}
 
 	// A funnel link is only truly public if the *.ts.net name resolves on the
@@ -568,6 +596,7 @@ func (s *share) ctlServe() {
 		b, _ := json.Marshal(map[string]any{"ok": true, "changed": changed})
 		w.Write(b)
 	})
+	mux.HandleFunc("/guest", ctlGuest) // does this visitor hold a link of ours? (bans.go)
 	// local unix socket, but a header timeout still keeps a wedged client
 	// from pinning a goroutine forever
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}

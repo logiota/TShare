@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,18 +32,26 @@ type respRec struct {
 	http.ResponseWriter
 	status  int
 	bytes   int64
-	limiter *rateLimiter // --max-rate throttle (nil = unlimited)
+	limiter *rateLimiter        // --max-rate throttle (nil = unlimited)
+	mute    func(code int) bool // answers that aren't given: the visitor gets silence instead
+	muted   bool
 }
 
 func (r *respRec) WriteHeader(code int) {
 	if r.status == 0 {
 		r.status = code
+		r.muted = r.muted || r.mute != nil && r.mute(code)
 	}
-	r.ResponseWriter.WriteHeader(code)
+	if !r.muted {
+		r.ResponseWriter.WriteHeader(code)
+	}
 }
 func (r *respRec) Write(b []byte) (int, error) {
 	if r.status == 0 {
 		r.status = 200
+	}
+	if r.muted {
+		return len(b), nil
 	}
 	r.limiter.wait(len(b)) // no-op when nil / unlimited
 	n, err := r.ResponseWriter.Write(b)
@@ -52,7 +61,7 @@ func (r *respRec) Write(b []byte) (int, error) {
 
 // Flush forwards to the underlying writer so progressive/live streaming works.
 func (r *respRec) Flush() {
-	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok && !r.muted {
 		f.Flush()
 	}
 }
@@ -63,7 +72,7 @@ func (r *respRec) Flush() {
 // Writes so wait() can pace each chunk; bytes are tallied either way.
 func (r *respRec) ReadFrom(src io.Reader) (int64, error) {
 	rf, ok := r.ResponseWriter.(io.ReaderFrom)
-	if !ok || r.limiter != nil {
+	if !ok || r.limiter != nil || r.muted {
 		return io.Copy(struct{ io.Writer }{r}, src) // struct strips ReadFrom → paced Writes
 	}
 	if r.status == 0 {
@@ -113,7 +122,17 @@ func (s *share) caller(r *http.Request) (who string, authed, proxied bool) {
 }
 
 func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rec := &respRec{ResponseWriter: w, limiter: s.limiter}
+	addr := visitorAddr(r, !s.cfg.Local)
+	if bouncer.banned(addr) {
+		silence(w, r)
+	}
+	asked := r.URL.Path
+	rec := &respRec{ResponseWriter: w, limiter: s.limiter, mute: func(code int) bool { return code >= 401 && code <= 410 && probing(asked) }}
+	defer func() {
+		if rec.muted {
+			silence(w, r)
+		}
+	}()
 	start := time.Now()
 	s.viewers.Add(1) // #61 presence: in-flight viewers
 	defer s.viewers.Add(-1)
@@ -130,19 +149,26 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	defer func() {
-		suspicious := !authed && (rec.status == http.StatusNotFound ||
+		suspicious := !authed && (rec.muted || rec.status == http.StatusNotFound ||
 			rec.status == http.StatusUnauthorized || rec.status == http.StatusGone)
+		answer := strconv.Itoa(rec.status)
+		if rec.muted {
+			answer = "no answer"
+		}
 		if !s.cfg.Quiet {
 			mark := ""
 			if suspicious {
 				mark = "  ⚠"
 			}
-			log.Printf("%s %s %s → %d  %s  %s  %s%s",
+			log.Printf("%s %s %s → %s  %s  %s  %s%s",
 				start.Format("15:04:05"), r.Method, s.redact(r.URL.Path),
-				rec.status, humanSize(rec.bytes), time.Since(start).Round(time.Millisecond), who, mark)
+				answer, humanSize(rec.bytes), time.Since(start).Round(time.Millisecond), who, mark)
+		}
+		if rec.muted && rec.status != 0 && !authed { // a scanner's address, at a share
+			s.guess(addr, guessAddress, asked, false)
 		}
 		if suspicious {
-			s.probeAlert(who, r.Method, r.URL.Path, rec.status)
+			s.probeAlert(who, r.Method, r.URL.Path, answer)
 		}
 	}()
 
@@ -150,18 +176,6 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Robots-Tag", "noindex, nofollow")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
-
-	if s.expired() {
-		http.Error(rec, "410 link expired", http.StatusGone)
-		s.trigger("expired")
-		return
-	}
-	// #13: refuse new transfers once the byte cap is hit (in-flight ones may
-	// finish up to the 1.5× ceiling enforced in the deferred tally above).
-	if s.maxBytes > 0 && s.bytesServed.Load() >= s.maxBytes {
-		http.Error(rec, "410 transfer limit reached", http.StatusGone)
-		return
-	}
 
 	// Token gate. funnel/serve traffic is proxied in by the local tailscaled
 	// over loopback, and Tailscale strips the --set-path prefix, so those
@@ -174,10 +188,12 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	seg, rest, _ := strings.Cut(p, "/")
 	if subtle.ConstantTimeCompare([]byte(seg), []byte(s.token)) == 1 {
 		p = rest // token present → strip it
+		asked = "/" + rest
 	} else if !proxied && !s.cfg.Root {
 		// direct hit without the token. A --root share has no secret path by
 		// design; it only binds the LAN at all under --local.
-		http.NotFound(rec, r)
+		rec.muted = true
+		s.wrongAddress(r, false, true)
 		return
 	}
 
@@ -187,8 +203,24 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// enforced for proxied (tailscaled) requests; direct LAN hits rely on the
 	// token (they carry no Tailscale identity at all).
 	if s.cfg.RequireID && proxied && r.Header.Get("Tailscale-User-Login") == "" {
-		http.Error(rec, "403 tailnet identity required (Funnel public access blocked)", http.StatusForbidden)
+		rec.muted = true
 		return
+	}
+
+	// From here on they have the link, and may be told what became of it.
+	if s.expired() {
+		http.Error(rec, "410 link expired", http.StatusGone)
+		s.trigger("expired")
+		return
+	}
+	// #13: refuse new transfers once the byte cap is hit (in-flight ones may
+	// finish up to the 1.5× ceiling enforced in the deferred tally above).
+	if s.maxBytes > 0 && s.bytesServed.Load() >= s.maxBytes {
+		http.Error(rec, "410 transfer limit reached", http.StatusGone)
+		return
+	}
+	if !s.cfg.Root {
+		bouncer.welcome(addr)
 	}
 
 	// optional password. The --p2p sender tab authenticates with its own
@@ -197,9 +229,15 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if want := s.getPassword(); want != "" && !s.senderReq(r) {
 		pw, ok := presentedPassword(r)
 		if !ok || subtle.ConstantTimeCompare([]byte(pw), []byte(want)) != 1 {
+			if ok && !authed {
+				s.guess(addr, guessPassword, pw, true)
+			}
 			rec.Header().Set("WWW-Authenticate", `Basic realm="tshare"`)
 			http.Error(rec, "401 password required", http.StatusUnauthorized)
 			return
+		}
+		if s.cfg.Root { // there is no secret path to have shown: the password is it
+			bouncer.welcome(addr)
 		}
 	}
 
@@ -345,6 +383,7 @@ func (s *share) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(rec, r)
 			return
 		}
+		s.knock(rec, r)                     // whoever opened the secret link gets in at the root
 		if r.URL.Query().Get("go") == "1" { // straight to the dashboard
 			http.Redirect(rec, r, s.kumaURL, http.StatusFound)
 			return
@@ -835,7 +874,7 @@ func (s *share) countDownload() {
 
 // probeAlert notifies about invalid/unauthorized requests (with the caller's
 // IP and the attempted URL), throttled so scanners can't notification-bomb.
-func (s *share) probeAlert(who, method, path string, status int) {
+func (s *share) probeAlert(who, method, path, answer string) {
 	if s.cfg.NoNotify && len(alertSinks) == 0 {
 		return
 	}
@@ -850,7 +889,7 @@ func (s *share) probeAlert(who, method, path string, status int) {
 	s.lastProbe = time.Now()
 	s.probeMu.Unlock()
 
-	msg := fmt.Sprintf("%s %s → %d from %s", method, path, status, who)
+	msg := fmt.Sprintf("%s %s → %s from %s", method, path, answer, who)
 	if held > 1 {
 		msg += fmt.Sprintf(" (+%d more in 10s)", held-1)
 	}

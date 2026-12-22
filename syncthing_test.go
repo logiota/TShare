@@ -629,11 +629,14 @@ func TestSyncthingInvite(t *testing.T) {
 			t.Errorf("GET %s: %d, want %d", path, code, want)
 		}
 	}
-	if code, _, _ := stAsk(t, "GET", strings.Replace(link, "/tok/", "/", 1)+"invite.json", nil); code != 404 {
-		t.Errorf("without the secret path there is nothing: %d", code)
+	if resp, err := http.Get(strings.Replace(link, "/tok/", "/", 1) + "invite.json"); err == nil {
+		t.Errorf("without the secret path there is no answer: %d", resp.StatusCode)
 	}
-	if code, _, _ := stAsk(t, "POST", strings.Replace(link, "/tok/", "/guess/", 1)+"__join", url.Values{"device": {stTestID("stranger")}}); code != 404 {
-		t.Errorf("a stranger can't join: %d", code)
+	if resp, err := http.PostForm(strings.Replace(link, "/tok/", "/guess/", 1)+"__join", url.Values{"device": {stTestID("stranger")}}); err == nil {
+		t.Errorf("a stranger can't join, and isn't told so: %d", resp.StatusCode)
+	}
+	if after, _ := host.log(); len(after) != len(writes) {
+		t.Errorf("a stranger changed something: %v", after[len(writes):])
 	}
 }
 

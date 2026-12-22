@@ -151,7 +151,9 @@ func fakeTool(role string, args []string) int {
 func fakeTailscale(dir string, args []string) int {
 	file := filepath.Join(dir, "mounts")
 	var mounts [][]string
-	if b, err := os.ReadFile(file); err == nil {
+	before, err := os.ReadFile(file)
+	if err == nil {
+		b := before
 		for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 			if f := strings.Fields(l); len(f) == 4 {
 				mounts = append(mounts, f)
@@ -162,7 +164,7 @@ func fakeTailscale(dir string, args []string) int {
 	case len(args) >= 1 && args[0] == "status":
 		fmt.Printf(`{"BackendState":"Running","Self":{"DNSName":"%s."}}`+"\n", fakeHost)
 		return 0
-	case len(args) >= 2 && args[0] == "serve" && args[1] == "status":
+	case len(args) >= 2 && (args[0] == "serve" || args[0] == "funnel") && args[1] == "status":
 		type handler struct{ Proxy string }
 		web := map[string]map[string]map[string]handler{}
 		funnel := map[string]bool{}
@@ -190,7 +192,11 @@ func fakeTailscale(dir string, args []string) int {
 		fmt.Fprintln(os.Stderr, "another client is changing the serve config; please try again")
 		return 1
 	}
+	refused := false
 	defer func() { // when each mount or unmount was over: "<verb> <unix nanoseconds> <on|off>" a line
+		if refused {
+			return
+		}
 		if f, err := os.OpenFile(filepath.Join(dir, "mount-times"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
 			what := "on"
 			if args[len(args)-1] == "off" {
@@ -226,6 +232,18 @@ func fakeTailscale(dir string, args []string) int {
 	}
 	if !off {
 		kept = append(kept, strings.Join([]string{args[0], port, path, target}, " "))
+	}
+	// Somebody else changed it since it was read: the real one refuses then.
+	lock, err := os.OpenFile(filepath.Join(dir, "mounts.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return 1
+	}
+	defer lock.Close()
+	syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
+	if now, _ := os.ReadFile(file); !bytes.Equal(now, before) {
+		refused = true
+		fmt.Fprintln(os.Stderr, "Another client is changing the serve config; please try again.")
+		return 1
 	}
 	os.WriteFile(file, []byte(strings.Join(kept, "\n")+"\n"), 0o600)
 	return 0
@@ -628,17 +646,21 @@ func TestE2EFolderAndInbox(t *testing.T) {
 	}
 	code, body := httpGet(base + "/sub/b.txt")
 	expect(t, "nested file", status(code, body), "200 nested")
-	for name, path := range map[string]string{
-		"dotfile": "/.secret", "symlink out of the folder": "/escape.txt",
-		"traversal": "/%2e%2e/outside.txt", "deep traversal": "/sub/%2e%2e/%2e%2e/outside.txt"} {
-		if code, body := httpGet(base + path); code != 404 || strings.Contains(body, "outside") || strings.Contains(body, "hidden") {
-			t.Errorf("%s: got %d %q, want 404", name, code, body)
+	for name, c := range map[string]struct {
+		path string
+		code int // -1: no answer
+	}{
+		"dotfile": {"/.secret", -1}, "symlink out of the folder": {"/escape.txt", 404}, "a file that isn't there": {"/c.txt", 404},
+		"traversal": {"/%2e%2e/outside.txt", -1}, "deep traversal": {"/sub/%2e%2e/%2e%2e/outside.txt", -1}} {
+		code, body := httpGet(base + c.path) // (with no answer, body is Go's error, which names the address)
+		if code != c.code || code > 0 && (strings.Contains(body, "outside") || strings.Contains(body, "hidden")) {
+			t.Errorf("%s: got %d %q, want %d", name, code, body, c.code)
 		}
 	}
 	// no secret path, no service
 	host := r.URL[:strings.Index(r.URL[8:], "/")+8]
 	code, _ = httpGet(host + "/a.txt")
-	expect(t, "a direct hit without the secret path", code, 404)
+	expect(t, "a direct hit without the secret path gets no answer", code, -1)
 
 	// an inbox: what arrives is visible to its owner, and only to them
 	inbox := filepath.Join(e.work, "inbox")
@@ -689,7 +711,7 @@ func TestE2EWebsite(t *testing.T) {
 	expect(t, "gzip", status(code, h.Get("Content-Encoding")), "200 gzip")
 	host := r.URL[:strings.Index(r.URL[8:], "/")+8]
 	code, _ = httpGet(host + "/style.css")
-	expect(t, "an /absolute path on a normal share", code, 404)
+	expect(t, "an /absolute path on a normal share", code, -1)
 
 	root := e.share("-l", "--root", site) // --root: the site at the top, absolute paths work
 	code, body = httpGet(strings.TrimSuffix(root.URL, "/") + "/style.css")
@@ -712,7 +734,7 @@ func TestE2ETailscaleMounts(t *testing.T) {
 
 	r := e.share("--no-lan", f)
 	expect(t, "public link", r.URL, "https://"+fakeHost+"/"+r.Token+"/hello.txt")
-	expect(t, "funnel mount", mounts(), fmt.Sprintf("funnel 443 /%s http://127.0.0.1:%d", r.Token, r.Port))
+	expect(t, "funnel mount", e.shareMounts(), fmt.Sprintf("funnel 443 /%s http://127.0.0.1:%d", r.Token, r.Port))
 	// tailscaled strips the secret path and connects over loopback
 	code, body := httpGet(fmt.Sprintf("http://127.0.0.1:%d/hello.txt", r.Port))
 	expect(t, "a request as tailscaled delivers it", status(code, body), "200 hello")
@@ -750,6 +772,7 @@ func TestE2ETailscaleMounts(t *testing.T) {
 	syscall.Kill(dead.PID, syscall.SIGKILL)
 	eventually(t, "the killed share to die", 5*time.Second, func() bool { return !alive(dead.PID) })
 	live := e.share("--no-lan", f)
+	e.guardLine() // (no mount is on its way when the file is changed by hand)
 	os.WriteFile(filepath.Join(e.fakes, "mounts"), []byte(mounts()+"\nserve 443 /my-dashboard http://127.0.0.1:1\n"), 0o600)
 	preview := e.ok("cleanup", "-n")
 	if !strings.Contains(preview, "/"+dead.Token) || !strings.Contains(preview, "nothing changed") || !strings.Contains(mounts(), dead.Token) {
