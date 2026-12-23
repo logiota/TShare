@@ -112,10 +112,23 @@ func TestMCPCreateFences(t *testing.T) {
 		"reserved launch flag":    {Path: site, ExtraArgs: []string{"--quiet"}},
 		"positional smuggling":    {Path: site, ExtraArgs: []string{"/etc"}},
 		"an option, but no path":  {ExtraArgs: []string{"--ollama-models", "small"}},
+		"a command, on demand":    {Path: "http://127.0.0.1:9", ExtraArgs: []string{"-s", "-d", "--d-start", "touch /tmp/x", "--d-stop", "true"}},
+		"a command to stop it":    {Path: "http://127.0.0.1:9", ExtraArgs: []string{"-s", "--d-stop=true"}},
+		"another Syncthing":       {Path: site, ExtraArgs: []string{"--syncthing", "--syncthing-url", "http://example.com"}},
+		"a Syncthing key":         {Path: site, ExtraArgs: []string{"--syncthing", "--syncthing-key", "k"}},
+		"every Syncthing folder":  {ExtraArgs: []string{"--syncthing"}},
 	}
 	for name, req := range refuse {
 		if argv, err := m.argv(req); err == nil {
 			t.Errorf("%s: should be refused, got argv %v", name, argv)
+		}
+	}
+
+	// …and each of these for what it is, not for something beside the point
+	for name, want := range map[string]string{"a command, on demand": "--d-start is refused here", "a command to stop it": "--d-stop=true is refused here",
+		"another Syncthing": "--syncthing-url is refused here", "a Syncthing key": "--syncthing-key is refused here", "every Syncthing folder": "goes past the folders"} {
+		if _, err := m.argv(refuse[name]); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: refused for another reason: %v", name, err)
 		}
 	}
 
@@ -129,12 +142,22 @@ func TestMCPCreateFences(t *testing.T) {
 	}
 
 	// a share that takes no path needs none, however its flag is spelled
-	for _, extra := range [][]string{{"--ollama", "--ollama-models", "small"}, {"-u"}, {"--hub"}} {
+	for _, extra := range [][]string{{"--ollama", "--ollama-models", "small"}, {"-u"}, {"--hub"}, {"--hub", "-d"}, {"--hub", "-d", "5m", "--k-trust"}} {
 		if argv, err := m.argv(mcpCreate{Password: "k", ExtraArgs: extra}); err != nil {
 			t.Errorf("%v without a path: %v", extra, err)
 		} else if got := strings.Join(argv, " "); !strings.Contains(got, extra[0]) || !strings.Contains(got, "--expires 1d") {
 			t.Errorf("%v: argv = %q", extra, got)
 		}
+	}
+
+	// a Syncthing invite: to a folder inside the fence — or, with no fence, to all of them
+	if argv, err := m.argv(mcpCreate{Path: site, ExtraArgs: []string{"--syncthing", "-n", "1"}}); err != nil {
+		t.Errorf("an invite to an allowed folder: %v", err)
+	} else if got := strings.Join(argv, " "); !strings.Contains(got, site) || !strings.Contains(got, "--syncthing -n 1") {
+		t.Errorf("an invite to an allowed folder: argv = %q", got)
+	}
+	if _, err := (&mcpServer{defExpires: "1d"}).argv(mcpCreate{ExtraArgs: []string{"--syncthing"}}); err != nil {
+		t.Errorf("with no fence, an invite to every folder: %v", err)
 	}
 
 	m.tailnetOnly, m.allowRun = true, true

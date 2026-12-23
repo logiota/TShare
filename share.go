@@ -15,7 +15,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -56,6 +55,7 @@ type share struct {
 	tmpFile   string // temp file to delete on exit
 	tmpDir    string // temp dir to delete on exit (yt-dlp / playlist)
 	ctlPath   string // unix control socket (tshare set / info)
+	keptBy    string // -s: the share that runs that server, if one here does
 	createdAt time.Time
 
 	// runtime-mutable via `tshare set` (mu guards password & expiresAt;
@@ -68,10 +68,19 @@ type share struct {
 	dl             atomic.Int64
 	upCount        atomic.Int64
 	shutdown       chan string
+	sig            chan os.Signal // SIGINT and SIGTERM, from the first moment (trapSignals)
+	halt           chan struct{}  // closed when one arrives before the share is serving
+	haltSig        os.Signal      // which one; read only after halt is closed
+	serving        chan struct{}  // closed when serve has taken the signals over
+	engine         *folderEngine  // copyparty, behind a folder it serves
+	guard          *guard         // its part in answering wrong addresses with nothing (silence.go)
+	doors          []*door        // in front of an app at the root; guarded by stateMu
+	closing        atomic.Bool    // its servers are being stopped: one that fails now has nothing to report
 	stateMu        sync.Mutex
 	lastPort       int
 	lastStateWrite time.Time // throttle for state-file writes
 	stateDirty     bool
+	stateGone      bool // the record was removed for good (dropState): nothing writes it again
 	probeMu        sync.Mutex
 	lastProbe      time.Time
 	probeHeld      int
@@ -89,7 +98,12 @@ type share struct {
 	ytPend        *ytPending   // yt-dlp download still running: hold visitors until ready
 	afterAnnounce func()       // run once after the link/QR is printed (e.g. start the yt-dlp download)
 
-	cpProxy *httputil.ReverseProxy // reverse proxy to copyparty on loopback (its proc is in procs)
+	// gate (passkeys.go) answers a request itself — a sign-in page, its own
+	// endpoints — and reports true, or lets a trusted visitor through.
+	gate      func(w http.ResponseWriter, r *http.Request, rel string) bool
+	trustLink func() string      // the link that enrolls a passkey, while it's still good
+	trustRows func() [][2]string // what the gate adds to the block a share prints when it starts
+	mesh      [2]string          // --r-trust: the address (as lxma://) and code on offer; under mu
 
 	srvProxy http.Handler // -s / run / host: the upstream this share fronts (a reverse proxy, or a module's gate around one)
 	srvURL   string       // its target URL (for display)
@@ -101,9 +115,12 @@ type share struct {
 	mirotalkJWTKey string // MiroTalk JWT signing key for sealed room tokens
 	kuma           bool   // --kuma: exposing Uptime Kuma at the funnel root
 	kumaURL        string // the root dashboard URL
+	also           string // the same share on a peer (peer.go)
+	fellBack       bool   // it would be public, but Funnel can't be had here
 	mtRootMounted  bool   // we mounted the funnel/serve ROOT path → unmount on exit
 
-	procs []*serverProc // managed local servers we launched (run/host/room) — stopped on exit
+	procs []*serverProc // managed local servers we launched (run/host/room) — stopped on exit; under stateMu once serving
+	naps  []*nap        // -d: the ones that sleep until the link is opened (ondemand.go); under stateMu
 
 	senderKey string  // --p2p: secret that authenticates the local sender tab
 	hub       *rtcHub // --p2p / --call: in-memory WebRTC signaling relay
@@ -184,12 +201,21 @@ func cmdShare(args []string) {
 	if err := parseArgs(args, c); err != nil {
 		os.Exit(2)
 	}
+	if len(args) == 0 && c.nothingToShare() { // tshare alone: what is shared now, and where to go from here
+		overview()
+		return
+	}
 	if c.WebWiz { // optional front end: present only when tui.go is built in
 		if run := commands["webwiz"]; run != nil {
 			run(args)
 			return
 		}
 		log.Fatal("tshare: this build has no terminal UI (built with -tags notui)")
+	}
+	for _, bare := range bareCommands {
+		if bare(c) {
+			return
+		}
 	}
 	if c.Once {
 		c.MaxDL = 1
@@ -204,7 +230,68 @@ func cmdShare(args []string) {
 		}
 	}
 	if err := runShare(c); err != nil {
+		var h errHalted
+		if errors.As(err, &h) { // stopped by a signal while it was starting: everything is undone, nothing failed
+			if !c.Quiet && !c.JSON {
+				log.Printf("⏹  %v", err)
+			}
+			code := 1
+			if n, ok := h.sig.(syscall.Signal); ok {
+				code = 128 + int(n)
+			}
+			os.Exit(code)
+		}
 		log.Fatalf("tshare: %v", err)
+	}
+}
+
+// errHalted: SIGINT or SIGTERM arrived while the share was still starting.
+type errHalted struct{ sig os.Signal }
+
+func (e errHalted) Error() string { return "stopped (" + e.sig.String() + ") before the share was up" }
+
+// trapSignals takes SIGINT and SIGTERM from the first moment. Left to their
+// default they kill the process where it stands, and a server it had just
+// launched (copyparty, an app) ran on with nobody to stop it, beside a record
+// of a share that never was. Until the share is serving, a signal stops the
+// stages at the next step — and a wait for a server at once — so that what
+// was started is undone the usual way. From there serve reads them itself.
+func (s *share) trapSignals() {
+	s.sig = make(chan os.Signal, 2)
+	s.halt, s.serving = make(chan struct{}), make(chan struct{})
+	signal.Notify(s.sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		select {
+		case sg := <-s.sig:
+			s.haltSig = sg
+			close(s.halt)
+		case <-s.serving:
+		}
+	}()
+}
+
+// halted reports the signal that arrived while starting, if one did.
+func (s *share) halted() error {
+	select {
+	case <-s.halt: // nil in a share built by hand (tests): never ready
+		return errHalted{s.haltSig}
+	default:
+		return nil
+	}
+}
+
+// stopServers stops every server the share has, and one that is still starting.
+func (s *share) stopServers() {
+	s.closing.Store(true)
+	s.closeDoors()
+	stop := func() {
+		s.closeNaps() // nothing wakes from here on
+		stopAll(s.owned())
+	}
+	stop()
+	if s.engine != nil { // its start may have been a moment from having a process
+		<-s.engine.done
+		stop()
 	}
 }
 
@@ -217,7 +304,8 @@ func cmdShare(args []string) {
 //	applyModifiers  options that reshape it: --rar, --p2p, --filename
 //	applyLimits     caps and runtime-changeable settings
 //	listen/publish  bind the port; mount it on Tailscale (or just the LAN)
-//	startBackends   servers a share fronts: MiroTalk, Uptime Kuma, copyparty
+//	startEngine     a folder's copyparty, beside the mount: the link won't wait
+//	startBackends   other servers a share fronts: MiroTalk, Uptime Kuma
 //	serve           answer requests until a signal, an expiry or `stop`
 //
 // Everything a stage starts is undone by cleanup, however the share ends.
@@ -234,10 +322,19 @@ func runShare(c *config) error {
 	cleanupArmed := false
 	defer func() {
 		if !cleanupArmed {
-			stopAll(s.procs)
+			s.stopServers()
 		}
 	}()
+	if !c.Background || c.daemonChild { // the -b parent only waits for its child: Ctrl-C ends that as it always did
+		s.trapSignals()
+	}
 	if err := s.resolveTarget(); err != nil {
+		return err
+	}
+	if err := s.halted(); err != nil {
+		return err
+	}
+	if err := s.demandFits(); err != nil {
 		return err
 	}
 	if err := s.applyModifiers(); err != nil {
@@ -260,22 +357,46 @@ func runShare(c *config) error {
 		return daemonize(s)
 	}
 
+	if err := s.halted(); err != nil {
+		return err
+	}
 	ep, err := s.listen()
 	if err != nil {
 		return err
 	}
+	s.startEngine() // comes up while the rest goes on: the link doesn't wait for it
 	if err := s.publish(ep); err != nil {
 		return err
-	}
-	if err := s.saveState(ep.port); err != nil {
-		log.Printf("warn: %v", err)
 	}
 	stopReason := "" // why we stopped; decides whether the resume record survives
 	defer func() { s.cleanup(stopReason) }()
 	cleanupArmed = true
+	if c.Copyparty && s.engine != nil { // asked for by name: the share stands or falls with it
+		<-s.engine.done
+		if err := s.engine.err; err != nil && s.halted() == nil {
+			return err
+		}
+	}
+	if !c.Local {
+		s.guard = &guard{s: s, done: make(chan struct{})}
+	}
+	if peering != nil {
+		s.also = peering.Also(s)
+	}
+	if err := s.saveState(ep.port); err != nil { // from here on it is a share: -b reports it, ls lists it
+		log.Printf("warn: %v", err)
+	}
+	if s.guard != nil {
+		go s.guard.run()
+	}
 
 	// After the cleanup is armed, so a backend that fails to start can't leak.
-	if err := s.startBackends(); err != nil {
+	err = s.startBackends()
+	if h := s.halted(); h != nil { // a signal while starting: as if it had come a moment later
+		stopReason = h.(errHalted).sig.String()
+		return h
+	}
+	if err != nil {
 		return err
 	}
 	s.ctlServe() // control socket for `tshare set` / `tshare info`
@@ -299,7 +420,7 @@ func prepareConfig(c *config) error {
 	if c.HTTPSPort != 443 && c.HTTPSPort != 8443 && c.HTTPSPort != 10000 {
 		return errors.New("--https-port must be 443, 8443 or 10000")
 	}
-	if c.NotifyRNS != "" || c.RNSTo != "" {
+	if c.RNotify != "" || c.RSend != "" || c.RTrust != "" {
 		if rnsCheck == nil {
 			return errors.New("this build has no Reticulum module (built with -tags norns)")
 		}
@@ -307,8 +428,19 @@ func prepareConfig(c *config) error {
 			return err
 		}
 	}
+	if c.locked() || c.KName != "" {
+		if keysCheck == nil {
+			return errors.New("this build has no passkey module (built with -tags nokeys)")
+		}
+		if err := keysCheck(c); err != nil {
+			return err
+		}
+	}
+	if _, err := c.banTime(); err != nil {
+		return err
+	}
 	if c.Name != "" && !validSlug(c.Name) {
-		return errors.New("--name may contain only letters, digits, dot, dash, underscore")
+		return errors.New("--s-name may contain only letters, digits, dot, dash, underscore")
 	}
 	if c.Upload && c.Zip {
 		return errors.New("-u and -z don't combine")
@@ -396,14 +528,35 @@ func newShare(c *config) (*share, error) {
 var shareKinds []func(c *config, s *share) (claimed bool, err error)
 
 // shareStarted runs in the process serving a share, once its link is out;
-// rnsCheck vets the Reticulum flags. Both come from rns.go.
+// rnsCheck vets the Reticulum flags (both from rns.go) and keysCheck the
+// passkey ones (passkeys.go). frontGate puts a locked share's passkey gate in
+// front of an app that sits at the root (door, silence.go). bareCommands are flags that do something with nothing to
+// share (--r-trust alone swaps addresses): each reports whether it took over.
 var (
 	shareStarted []func(s *share)
+	shareSetup   []func(c *config, s *share) error // before the kind is worked out, for every share
 	rnsCheck     func(c *config) error
+	keysCheck    func(c *config) error
+	frontGate    func(s *share, next http.Handler) http.Handler
+	bareCommands []func(c *config) bool
 )
+
+// locked: only trusted passkeys get in.
+func (c *config) locked() bool { return c.KLock || c.KOnly != "" || c.KTrust != "" }
+
+// nothingToShare: no target and no mode that needs none.
+func (c *config) nothingToShare() bool {
+	return len(c.Paths) == 0 && len(c.RunCmd) == 0 && !c.Upload && !c.Blackhole && !c.Room && !c.Call &&
+		!c.Hub && !c.Kuma && !c.Dashboard && !c.Ollama && !c.Syncthing && !c.locked()
+}
 
 func (s *share) resolveTarget() error {
 	c := s.cfg
+	for _, setup := range shareSetup {
+		if err := setup(c, s); err != nil {
+			return err
+		}
+	}
 	for _, claim := range shareKinds {
 		if claimed, err := claim(c, s); claimed || err != nil {
 			return err
@@ -411,6 +564,9 @@ func (s *share) resolveTarget() error {
 	}
 	if c.Ollama {
 		return errors.New("this build has no Ollama module (built with -tags noollama)")
+	}
+	if c.Syncthing {
+		return errors.New("this build has no Syncthing module (built with -tags nosyncthing)")
 	}
 	// resolve targets
 	oneInput := !c.Upload && !c.Blackhole && !c.Room && !c.Call && !c.Hub && !c.Kuma && !c.Dashboard && len(c.RunCmd) == 0 && len(c.Paths) == 1
@@ -616,18 +772,16 @@ func (s *share) resolveTarget() error {
 		}
 		s.mode = "room"
 		s.roomName = name
-		s.mirotalkJWTKey = c.MirotalkJWTKey
 		base := strings.TrimRight(c.MirotalkURL, "/")
 		switch {
 		case base != "":
 			if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 				return errors.New("--mirotalk-url must be an http(s) URL")
 			}
-			s.roomOrigin = base
-			var errRoom error
-			s.roomURL, errRoom = s.sealedRoomURL(base, name)
-			if errRoom != nil {
-				return errRoom
+			s.roomOrigin, s.mirotalkJWTKey = base, c.MirotalkJWTKey
+			var err error
+			if s.roomURL, err = s.joinURL(""); err != nil {
+				return err
 			}
 		default:
 			// local instance: resolved/started later (needs the funnel host for the
@@ -677,8 +831,7 @@ func (s *share) resolveTarget() error {
 			s.mode, s.upDir = "inbox", abs
 		}
 	case len(c.Paths) == 0:
-		fmt.Print(usageText)
-		return errors.New("nothing to share")
+		return errors.New("nothing to share: give a file or a folder (tshare help)")
 	default:
 		seen := map[string]bool{}
 		for _, p := range c.Paths {
@@ -691,7 +844,7 @@ func (s *share) resolveTarget() error {
 			}
 			abs, err = filepath.EvalSymlinks(abs)
 			if err != nil {
-				return fmt.Errorf("%s: %w", p, err)
+				return notThere(p, err)
 			}
 			fi, err := os.Stat(abs)
 			if err != nil {
@@ -729,8 +882,9 @@ func (s *share) resolveTarget() error {
 // applyModifiers applies the options that reshape a resolved share.
 func (s *share) applyModifiers() error {
 	c := s.cfg
-	// --full / --ro only apply to a single folder (incl. -u uploads dir).
-	if (c.Full || c.ReadOnly) && s.mode != "dir" && s.mode != "inbox" {
+	// --full / --ro only apply to a single folder (incl. -u uploads dir) — and
+	// --ro to a Syncthing invite: devices that join get a copy to receive.
+	if (c.Full || c.ReadOnly) && s.mode != "dir" && s.mode != "inbox" && !(s.mode == "syncthing" && !c.Full) {
 		return errors.New("--full/--ro apply to a folder share or -u uploads inbox")
 	}
 	if c.Zip && s.mode == "file" {
@@ -936,11 +1090,18 @@ func (s *share) publish(ep *endpoint) error {
 		if host == "" {
 			return errors.New("no MagicDNS name; enable MagicDNS + HTTPS in the Tailscale admin console")
 		}
+		if note, err := ownPort(c); err != nil {
+			return err
+		} else if note != "" {
+			fmt.Fprintln(os.Stderr, "  ℹ "+note)
+		}
+		if c.Root || s.roomLocal || s.kuma { // a room and Kuma go to the root too, once they are up (startBackends)
+			if err := rootTaken(c); err != nil {
+				return err
+			}
+		}
 		mount := s.token
 		if c.Root {
-			if owner := rootInUse(); owner != "" {
-				return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)
-			}
 			mount = ""
 		} else if nameInUse(s.token) {
 			return fmt.Errorf("path /%s is already used by another tshare share", s.token)
@@ -951,7 +1112,7 @@ func (s *share) publish(ep *endpoint) error {
 			// the user explicitly asked for funnel-only behavior.
 			if !c.Tailnet && funnelUnavailable(out) {
 				if out2, err2 := tsMount(&config{Tailnet: true, HTTPSPort: c.HTTPSPort, TSBin: c.TSBin}, mount, port); err2 == nil {
-					c.Tailnet = true
+					c.Tailnet, s.fellBack = true, true
 					fmt.Fprintln(os.Stderr, "  ⚠ Funnel unavailable — fell back to tailnet-only (serve).")
 					fmt.Fprintln(os.Stderr, "    enable Funnel for public links: https://tailscale.com/kb/1223/funnel")
 				} else {
@@ -1002,7 +1163,11 @@ func (s *share) cleanup(stopReason string) {
 	if !c.Local {
 		tsUnmount(c, s.token)
 	}
-	os.Remove(stateFile(s.id))
+	if s.mtRootMounted {
+		tsUnmount(c, "") // the root, for a --root share, a local MiroTalk or Kuma
+	}
+	s.dropState()   // from here on the guard has the root again…
+	s.guard.close() // …and another share keeps it, if there is one
 	if s.ctlPath != "" {
 		os.Remove(s.ctlPath)
 	}
@@ -1026,11 +1191,11 @@ func (s *share) cleanup(stopReason string) {
 	// record themselves, so stopping a share on purpose still forgets it.
 	if !keepsResumeRecord(stopReason) {
 		os.Remove(persistFile(s.id))
+		if peering != nil {
+			peering.Ended(s.id)
+		}
 	}
-	if s.mtRootMounted {
-		tsUnmount(c, "") // root path we mounted for local MiroTalk / Kuma
-	}
-	stopAll(s.procs) // every managed server: run/host/room/kuma/copyparty
+	s.stopServers() // run/host/room/kuma/copyparty
 }
 
 // startBackends starts the servers this share fronts and wires them in.
@@ -1040,25 +1205,25 @@ func (s *share) startBackends() error {
 	// it at the funnel/serve ROOT path, and point the join URL at that origin.
 	// Runs after `defer cleanup()` so a failure can't leak the child process.
 	if s.roomLocal {
+		s.mirotalkJWTKey = roomKey(c)
 		if err := mirotalkApp.start(s); err != nil {
 			return err
 		}
 		if c.Local {
-			origin := fmt.Sprintf("http://%s:%d", lanIP(), c.MirotalkPort)
-			s.roomOrigin = origin
-			var errRoom error
-			s.roomURL, errRoom = s.sealedRoomURL(origin, s.roomName)
-			if errRoom != nil {
-				return errRoom
+			door, err := s.frontPort(c.MirotalkPort, true)
+			if err != nil {
+				return err
 			}
+			s.roomOrigin = fmt.Sprintf("http://%s:%d", lanIP(), door)
 			if !c.Quiet {
 				log.Printf("  ⚠ --local room: browsers block cam/mic on plain HTTP except on this machine — use funnel/serve for real calls")
 			}
 		} else {
-			if owner := rootInUse(); owner != "" {
-				return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)
+			front, err := s.frontPort(c.MirotalkPort, false)
+			if err != nil {
+				return err
 			}
-			if out, err := tsMount(c, "", c.MirotalkPort); err != nil {
+			if out, err := tsMount(c, "", front); err != nil {
 				return fmt.Errorf("mounting MiroTalk at the %s root failed:\n%s", verb(c), strings.TrimSpace(out))
 			}
 			s.mtRootMounted = true
@@ -1067,11 +1232,10 @@ func (s *share) startBackends() error {
 				return err
 			}
 			s.roomOrigin = u.Scheme + "://" + u.Host
-			var errRoom error
-			s.roomURL, errRoom = s.sealedRoomURL(s.roomOrigin, s.roomName)
-			if errRoom != nil {
-				return errRoom
-			}
+		}
+		var err error
+		if s.roomURL, err = s.joinURL(""); err != nil {
+			return err
 		}
 		s.roots[0].Abs = s.roomURL
 		s.updateState() // re-record: join URL + child pid + root mount now exist
@@ -1087,10 +1251,11 @@ func (s *share) startBackends() error {
 		if c.Local { // LAN-only: reach Kuma directly, no funnel root mount
 			s.kumaURL = fmt.Sprintf("http://%s:%d/", lanIP(), c.KumaPort)
 		} else {
-			if owner := rootInUse(); owner != "" {
-				return fmt.Errorf("the funnel root is already served by share %s — stop it first (tshare rm %s)", owner, owner)
+			front, err := s.frontPort(c.KumaPort, false)
+			if err != nil {
+				return err
 			}
-			if out, err := tsMount(c, "", c.KumaPort); err != nil {
+			if out, err := tsMount(c, "", front); err != nil {
 				return fmt.Errorf("mounting Uptime Kuma at the %s root failed:\n%s", verb(c), strings.TrimSpace(out))
 			}
 			s.mtRootMounted = true
@@ -1102,27 +1267,14 @@ func (s *share) startBackends() error {
 		s.updateState()
 	}
 
-	// copyparty folder engine: for single-folder browse/upload shares, hand the
-	// heavy lifting (resumable uploads, dedup, thumbnails, WebDAV) to copyparty
-	// on loopback and reverse-proxy to it — tshare keeps the token gate,
-	// password, expiry, byte cap, logging and probe alerts in front.
-	if s.useCopyparty() {
-		if p, err := startCopyparty(s); err != nil {
-			if c.Copyparty { // explicitly requested → hard error
-				return err
-			}
-			if !c.Quiet {
-				log.Printf("  copyparty failed to start — using native folder server:\n  %v", err)
-			}
-		} else if !c.Quiet {
-			log.Printf("  ▷ folders served by copyparty (pid %d) behind tshare", p.pid())
-		}
-	} else if (s.mode == "dir" || s.mode == "inbox") && !c.NoCopyparty && s.encKey == nil && !c.Quiet {
-		// folder share, auto mode, copyparty simply not detected — say so, since
-		// otherwise the native fallback is silent and looks like nothing happened.
+	// A folder's copyparty has been on its way since before the link was made
+	// (startEngine). Where it would be used and simply isn't installed, say so:
+	// otherwise the native fallback is silent and looks like nothing happened.
+	if s.engine == nil && (s.mode == "dir" || s.mode == "inbox") && !c.Zip && !c.NoCopyparty && s.encKey == nil && !c.Quiet && copypartyInvocation(c) == nil {
 		log.Printf("  ℹ using built-in folder server (copyparty not found).")
 		log.Printf("     for resumable uploads/thumbnails: pip install copyparty   (check: tshare doctor)")
 	}
+	s.demandNotes()
 	return nil
 }
 
@@ -1196,21 +1348,28 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 		go s.watchDir()
 	}
 	// interactive: type options into the running share to change them live
-	if !c.daemonChild && !c.NoREPL && s.grow == nil && isatty(os.Stdin) && !c.Quiet {
+	if s.typedControls() {
 		go s.repl()
 	}
 
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	sig := s.sig
+	if sig == nil { // a share that didn't come through runShare
+		sig = make(chan os.Signal, 2)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	} else {
+		close(s.serving) // ours from here
+	}
 
 	select {
 	case sg := <-sig:
 		reason = sg.String()
+	case <-s.halt: // it arrived in the moment before the hand-over
+		reason = s.haltSig.String()
 	case reason = <-s.shutdown:
 	case err := <-errCh:
 		return "", err // the caller's deferred cleanup runs
 	}
-	if !c.Quiet {
+	if !c.Quiet && s.mode != "trust" { // a trust link has said why it closed
 		log.Printf("⏹  stopping (%s)…", reason)
 	}
 	// A server we launched (run/host) is what holds proxied streams open —
@@ -1219,16 +1378,54 @@ func (s *share) serve(ln net.Listener) (reason string, err error) {
 	// Stop the upstream first so the drain ends at once; cleanup's stopAll is
 	// then a no-op.
 	if s.srvProxy != nil {
-		stopAll(s.procs)
+		s.stopServers()
 	}
+	stopHolding()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	srv.Shutdown(ctx)
-	if !c.Quiet {
+	if !c.Quiet && s.mode != "trust" {
 		log.Printf("  done · %d download(s) · %d upload(s) · up %s",
 			s.dl.Load(), s.upCount.Load(), time.Since(started).Round(time.Second))
 	}
 	return reason, nil
+}
+
+// typedControls: changes can be typed at this share while it runs.
+func (s *share) typedControls() bool {
+	c := s.cfg
+	return !c.daemonChild && !c.NoREPL && s.grow == nil && isatty(os.Stdin) && !c.Quiet && s.mode != "trust"
+}
+
+// reach is who a share is open to and until when, with the limits that are
+// set on it: one line of the block a share prints when it starts.
+func (s *share) reach() string {
+	c := s.cfg
+	who := "anyone with the link"
+	switch {
+	case c.Local:
+		who = "this network only"
+	case c.Tailnet:
+		who = "your tailnet only"
+	}
+	parts := []string{who}
+	if c.Root {
+		parts = append(parts, "at the root, no secret path")
+	}
+	if t := s.getExpires(); t.IsZero() {
+		parts = append(parts, "never expires")
+	} else {
+		parts = append(parts, fmt.Sprintf("until %s (in %s)", t.Format("Jan 2 15:04"), humanDur(time.Until(t))))
+	}
+	if c.Password != "" {
+		parts = append(parts, "password")
+	}
+	if c.MaxDL == 1 {
+		parts = append(parts, "one download")
+	} else if c.MaxDL > 1 {
+		parts = append(parts, fmt.Sprintf("%d downloads", c.MaxDL))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (s *share) trigger(reason string) {
@@ -1280,6 +1477,29 @@ func sanitizeRoomName(n string) string {
 	return out
 }
 
+// readJWT is what a token says, if this key signed it and it is still good.
+func readJWT(key, token string) (claims map[string]any, ok bool) {
+	i := strings.LastIndexByte(token, '.')
+	if i < 0 {
+		return nil, false
+	}
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(token[:i]))
+	sig, err := base64.RawURLEncoding.DecodeString(token[i+1:])
+	if err != nil || !hmac.Equal(sig, mac.Sum(nil)) {
+		return nil, false
+	}
+	_, body, _ := strings.Cut(token[:i], ".")
+	b, err := base64.RawURLEncoding.DecodeString(body)
+	if err != nil || json.Unmarshal(b, &claims) != nil {
+		return nil, false
+	}
+	if exp, limited := claims["exp"].(float64); limited && time.Now().Unix() > int64(exp) {
+		return nil, false
+	}
+	return claims, true
+}
+
 // makeJWT creates a signed JWT token containing the given claims (room, name, etc.)
 // using HMAC-SHA256 signed with the provided key. No external deps — stdlib only.
 func makeJWT(key string, claims map[string]interface{}, expiry time.Duration) (string, error) {
@@ -1307,17 +1527,26 @@ func makeJWT(key string, claims map[string]interface{}, expiry time.Duration) (s
 	return signingInput + "." + sig, nil
 }
 
-// sealedRoomURL builds a room join URL where all secret params (room, name, etc.)
-// are sealed inside a JWT token instead of visible as query parameters.
-func (s *share) sealedRoomURL(origin, roomName string) (string, error) {
-	claims := map[string]interface{}{
-		"room": roomName,
+// joinURL is where a room is joined. With a signing key, the room and the
+// visitor's name (which may be "") are sealed in a JWT, for a MiroTalk that
+// reads one (see roomKey); without, it is MiroTalk's own /join?room=….
+func (s *share) joinURL(name string) (string, error) {
+	if s.mirotalkJWTKey == "" {
+		q := url.Values{"room": {s.roomName}}
+		if name != "" {
+			q.Set("name", name)
+		}
+		return s.roomOrigin + "/join?" + q.Encode(), nil
+	}
+	claims := map[string]interface{}{"room": s.roomName}
+	if name != "" {
+		claims["name"] = name
 	}
 	token, err := makeJWT(s.mirotalkJWTKey, claims, 0)
 	if err != nil {
 		return "", err
 	}
-	return origin + "/join?token=" + url.PathEscape(token), nil
+	return s.roomOrigin + "/join?token=" + url.PathEscape(token), nil
 }
 
 // randSid mints a GIGA-NET/1-L session id — lowercase alphanumeric only, since
@@ -1351,48 +1580,42 @@ func (s *share) announce(port int) {
 			meta["game_join"] = gameJoin
 			meta["game_host"] = gameHost
 		}
+		if c.locked() {
+			meta["locked"] = true
+		}
+		if t := s.trust(); t != "" {
+			meta["trust"] = t
+		}
 		if t := s.getExpires(); !t.IsZero() {
 			meta["expires_at"] = t.Format(time.RFC3339)
 		}
 		j, _ := json.MarshalIndent(meta, "", "  ")
 		fmt.Println(string(j))
 	} else if c.Quiet {
-		if gameJoin != "" { // the join link is the artifact you want to pipe/send
+		switch {
+		case gameJoin != "": // the join link is the artifact you want to pipe/send
 			fmt.Println(gameJoin)
-		} else {
+		case s.mode == "trust": // and here the trust link is
+			fmt.Println(s.trust())
+		default:
 			fmt.Println(link)
 		}
+	} else if s.mode == "trust" && s.trustRows != nil {
+		// --k-trust on its own shares nothing: its card is the trust link, as
+		// `tshare r trust` prints its own
+		trustCard(os.Stdout, "passkey", s.trustRows(), "", false)
 	} else {
-		scope := "public + tailnet (funnel)"
-		if c.Tailnet {
-			scope = "tailnet only (serve)"
-		}
-		if c.Local {
-			scope = "local network only"
-		}
-		if c.Root {
-			scope += " · root, no secret path"
-		}
-		exp := "never"
-		if t := s.getExpires(); !t.IsZero() {
-			exp = fmt.Sprintf("%s (in %s)", t.Format("Jan 2 15:04"), humanDur(time.Until(t)))
-		}
-		max := "∞"
-		if c.MaxDL > 0 {
-			max = strconv.FormatInt(c.MaxDL, 10)
-		}
-		pw := "none"
-		if c.Password != "" {
-			pw = "required"
-		}
-		what := s.describe()
-		fmt.Printf("\n  tshare v%s · %s\n\n", version, s.mode)
-		fmt.Printf("  sharing    %s\n", what)
+		// The block says what is shared, where, to whom and until when — the
+		// limits that are set, not the ones that aren't — and how to stop it.
+		fmt.Printf("\n  sharing    %s\n", s.describe())
 		if s.mode == "file" && isMedia(s.roots[0].Name) && !s.cfg.Inline {
 			fmt.Printf("  view       %s\n", link)
 			fmt.Printf("  download   %s?dl=1\n", link)
 		} else {
 			fmt.Printf("  link       %s\n", link)
+		}
+		if s.also != "" {
+			fmt.Printf("  also       %s   (a copy on the peer)\n", s.also)
 		}
 		if s.lanURL != "" {
 			fmt.Printf("  lan        %s   (same network, faster, no internet)\n", s.lanLink())
@@ -1401,22 +1624,42 @@ func (s *share) announce(port int) {
 			fmt.Printf("  🎮 join    %s   ← send THIS to the other player\n", gameJoin)
 			fmt.Printf("  🎮 host    %s   (opens here automatically)\n", gameHost)
 		}
-		fmt.Printf("  curl       %s\n", s.curlHint())
-		fmt.Printf("  scope      %-28s id        %s\n", scope, s.id)
-		fmt.Printf("  password   %-28s expires   %s\n", pw, exp)
-		fmt.Printf("  max-dl     %-28s port      %d\n", max, port)
-		if c.Background && c.daemonChild {
+		if s.trustRows != nil {
+			for _, r := range s.trustRows() {
+				fmt.Printf("  %-10s %s\n", r[0], r[1])
+			}
+		}
+		if row := s.demandRow(); row != "" {
+			fmt.Printf("  on demand  %s\n", row)
+		}
+		switch s.mode { // a command somebody has to run: the link alone doesn't say it
+		case "syncthing":
+			fmt.Printf("  join       %s\n", s.curlHint())
+		case "inbox":
+			fmt.Printf("  upload     %s\n", s.curlHint())
+		}
+		fmt.Printf("  open to    %s\n", s.reach())
+		switch {
+		case c.Background && c.daemonChild:
 			fmt.Printf("\n  stop with: tshare rm %s\n", s.id)
-		} else {
-			fmt.Printf("\n  Ctrl-C to stop · tshare ls · change live: tshare set %s -p pw -e 2d\n", s.id)
+		case s.typedControls():
+			fmt.Printf("\n  Ctrl-C stops it · change it by typing here: -e 2d · -p <pw> · -x · help   (id %s)\n", s.id)
+		default:
+			fmt.Printf("\n  Ctrl-C stops it · change it: tshare set %s -e 2d -p <pw>\n", s.id)
 		}
 		fmt.Println()
 	}
 	if !c.daemonChild { // daemon child logs to a file; parent handles extras
-		if gameJoin != "" {
+		switch t := s.trust(); {
+		case gameJoin != "":
 			linkExtras(c, gameJoin) // for a game share, the JOIN link is what gets copied/QR'd
-		} else {
+		case t != "":
+			linkExtras(c, t) // and for a trust link, that: it's the one to show in person
+		default:
 			linkExtras(c, link)
+		}
+		if s.mode == "trust" && !c.JSON && !c.Quiet {
+			fmt.Printf("  Ctrl-C closes it · who is trusted: tshare k trusted\n\n")
 		}
 	}
 }
@@ -1486,6 +1729,8 @@ func (s *share) title() string {
 		return "video room"
 	case "kuma":
 		return "Uptime Kuma"
+	case "syncthing":
+		return "Syncthing · " + s.roots[0].Name
 	case "call":
 		return "video call"
 	case "multi":
@@ -1512,7 +1757,7 @@ func (s *share) title() string {
 
 func (s *share) describe() string {
 	cp := ""
-	if s.cpProxy != nil {
+	if s.engine != nil && !s.engine.failed() {
 		cp = " · copyparty"
 	}
 	switch s.mode {
@@ -1538,6 +1783,8 @@ func (s *share) describe() string {
 		return "video room → " + s.roomURL
 	case "kuma":
 		return "Uptime Kuma → " + s.kumaURL
+	case "syncthing":
+		return s.roots[0].Abs // "Syncthing invite · 2 folders: Notes, Photos"
 	case "dashboard":
 		return "dashboard (all active shares)"
 	case "call":
@@ -1566,6 +1813,11 @@ func (s *share) describe() string {
 }
 
 func (s *share) prettyURL() string {
+	if s.mode == "trust" { // --k-trust on its own: the trust link is all there is
+		if t := s.trust(); t != "" {
+			return t
+		}
+	}
 	if s.mode == "file" {
 		return s.baseURL + "/" + url.PathEscape(s.file().Name)
 	}
@@ -1610,6 +1862,8 @@ func (s *share) curlHint() string {
 		return "open " + s.baseURL + "/   (video room: " + s.roomName + ")"
 	case "kuma":
 		return "open " + s.baseURL + "/   (Uptime Kuma dashboard)"
+	case "syncthing":
+		return "curl -fsS " + auth + "'" + s.baseURL + "/join.sh' | sh   (on each device that joins)"
 	case "dashboard":
 		return "open " + s.baseURL + "/   (your shares — home screen)"
 	case "call":

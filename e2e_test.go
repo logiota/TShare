@@ -76,7 +76,7 @@ func buildE2EBinary() (teardown func()) {
 // ---------------------------------------------------------------------------
 // the fake tools
 
-var fakeTools = []string{"tailscale", "launchctl", "pbcopy", "open", "xdg-open", "osascript", "notify-send", "yt-dlp", "webapp"}
+var fakeTools = []string{"tailscale", "launchctl", "pbcopy", "open", "xdg-open", "osascript", "notify-send", "yt-dlp", "webapp", "npm"}
 
 const fakeHost = "node.fake.ts.net"
 
@@ -100,6 +100,9 @@ func fakeTool(role string, args []string) int {
 	case "yt-dlp":
 		return fakeYtDlp(args)
 	case "webapp":
+		if d, err := time.ParseDuration(os.Getenv("FAKE_APP_SLOW")); err == nil { // takes its time to start
+			time.Sleep(d)
+		}
 		addr := "127.0.0.1:0"
 		if p := os.Getenv("PORT"); p != "" {
 			addr = "127.0.0.1:" + p
@@ -112,6 +115,31 @@ func fakeTool(role string, args []string) int {
 		http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "hello from webapp %s", r.URL.Path)
 		}))
+	case "npm": // npm start, in a MiroTalk
+		return fakeMirotalk()
+	case "copyparty": // a folder backend: tshare gives it -p <port> and the folder
+		port := ""
+		for i, a := range args {
+			if a == "-p" && i+1 < len(args) {
+				port = args[i+1]
+			}
+		}
+		// who was started, and when: "<pid> <unix nanoseconds>" a line
+		if f, err := os.OpenFile(filepath.Join(dir, "cp-started"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			fmt.Fprintf(f, "%d %d\n", os.Getpid(), time.Now().UnixNano())
+			f.Close()
+		}
+		if d, err := time.ParseDuration(os.Getenv("FAKE_CP_SLOW")); err == nil { // slow to come up, as the real one is
+			time.Sleep(d)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:"+port)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		http.Serve(ln, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, "copyparty lists %s", r.URL.Path)
+		}))
 	default:
 		return 127
 	}
@@ -123,18 +151,24 @@ func fakeTool(role string, args []string) int {
 func fakeTailscale(dir string, args []string) int {
 	file := filepath.Join(dir, "mounts")
 	var mounts [][]string
-	if b, err := os.ReadFile(file); err == nil {
+	before, err := os.ReadFile(file)
+	if err == nil {
+		b := before
 		for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 			if f := strings.Fields(l); len(f) == 4 {
 				mounts = append(mounts, f)
 			}
 		}
 	}
+	fakeHost := fakeHost
+	if h := os.Getenv("FAKE_TS_HOST"); h != "" { // another machine
+		fakeHost = h
+	}
 	switch {
 	case len(args) >= 1 && args[0] == "status":
-		fmt.Printf(`{"BackendState":"Running","Self":{"DNSName":"%s."}}`+"\n", fakeHost)
+		fmt.Printf(`{"BackendState":"Running","Self":{"DNSName":"%s.","TailscaleIPs":["127.0.0.1"]}}`+"\n", fakeHost)
 		return 0
-	case len(args) >= 2 && args[0] == "serve" && args[1] == "status":
+	case len(args) >= 2 && (args[0] == "serve" || args[0] == "funnel") && args[1] == "status":
 		type handler struct{ Proxy string }
 		web := map[string]map[string]map[string]handler{}
 		funnel := map[string]bool{}
@@ -151,6 +185,31 @@ func fakeTailscale(dir string, args []string) int {
 	case len(args) < 2 || (args[0] != "funnel" && args[0] != "serve"):
 		return 2
 	}
+	if d, err := time.ParseDuration(os.Getenv("FAKE_TS_SLOW")); err == nil { // a mount takes its time, as the real one does
+		time.Sleep(d)
+	}
+	if os.Getenv("FAKE_TS_DOWN") != "" {
+		fmt.Fprintln(os.Stderr, "failed to connect to local Tailscale service; is Tailscale running?")
+		return 1
+	}
+	if os.Getenv("FAKE_TS_NO_OFF") != "" && args[len(args)-1] == "off" { // mounts, but can't take one down
+		fmt.Fprintln(os.Stderr, "another client is changing the serve config; please try again")
+		return 1
+	}
+	refused := false
+	defer func() { // when each mount or unmount was over: "<verb> <unix nanoseconds> <on|off>" a line
+		if refused {
+			return
+		}
+		if f, err := os.OpenFile(filepath.Join(dir, "mount-times"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			what := "on"
+			if args[len(args)-1] == "off" {
+				what = "off"
+			}
+			fmt.Fprintf(f, "%s %d %s\n", args[0], time.Now().UnixNano(), what)
+			f.Close()
+		}
+	}()
 	if args[0] == "funnel" && os.Getenv("FAKE_TS_NO_FUNNEL") != "" {
 		fmt.Fprintln(os.Stderr, "Funnel is not enabled on your tailnet. To enable, visit the admin console.")
 		return 1
@@ -171,6 +230,9 @@ func fakeTailscale(dir string, args []string) int {
 	}
 	var kept []string
 	for _, m := range mounts {
+		if m[1] == port && !off { // Funnel is on or off for the whole port
+			m[0] = args[0]
+		}
 		if m[1] != port || m[2] != path {
 			kept = append(kept, strings.Join(m, " "))
 		}
@@ -178,7 +240,20 @@ func fakeTailscale(dir string, args []string) int {
 	if !off {
 		kept = append(kept, strings.Join([]string{args[0], port, path, target}, " "))
 	}
-	os.WriteFile(file, []byte(strings.Join(kept, "\n")+"\n"), 0o600)
+	// Somebody else changed it since it was read: the real one refuses then.
+	lock, err := os.OpenFile(filepath.Join(dir, "mounts.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return 1
+	}
+	defer lock.Close()
+	syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
+	if now, _ := os.ReadFile(file); !bytes.Equal(now, before) {
+		refused = true
+		fmt.Fprintln(os.Stderr, "Another client is changing the serve config; please try again.")
+		return 1
+	}
+	os.WriteFile(file+".new", []byte(strings.Join(kept, "\n")+"\n"), 0o600)
+	os.Rename(file+".new", file) // whoever reads it meanwhile sees the one or the other
 	return 0
 }
 
@@ -260,6 +335,9 @@ func newEnv(t *testing.T) *env {
 		"TAILSCALE=" + filepath.Join(e.fakes, "tailscale"), "FAKE_DIR=" + e.fakes,
 		"TMPDIR=" + root, "TERM=xterm-256color", "LANG=en_US.UTF-8", "NO_COLOR=1",
 		"TSHARE_RNS_SHARED=127.0.0.1:1", "TSHARE_RNS_NO_DEFAULTS=1",
+		// Syncthing is looked for under these: keep them inside the test's home
+		"STCONFDIR=", "STHOMEDIR=", "XDG_STATE_HOME=" + filepath.Join(e.home, ".local", "state"),
+		"XDG_CONFIG_HOME=" + filepath.Join(e.home, ".config"),
 	}
 	t.Cleanup(func() {
 		e.run("panic") // stop every share this test left running (its own HOME only)
@@ -576,17 +654,21 @@ func TestE2EFolderAndInbox(t *testing.T) {
 	}
 	code, body := httpGet(base + "/sub/b.txt")
 	expect(t, "nested file", status(code, body), "200 nested")
-	for name, path := range map[string]string{
-		"dotfile": "/.secret", "symlink out of the folder": "/escape.txt",
-		"traversal": "/%2e%2e/outside.txt", "deep traversal": "/sub/%2e%2e/%2e%2e/outside.txt"} {
-		if code, body := httpGet(base + path); code != 404 || strings.Contains(body, "outside") || strings.Contains(body, "hidden") {
-			t.Errorf("%s: got %d %q, want 404", name, code, body)
+	for name, c := range map[string]struct {
+		path string
+		code int // -1: no answer
+	}{
+		"dotfile": {"/.secret", -1}, "symlink out of the folder": {"/escape.txt", 404}, "a file that isn't there": {"/c.txt", 404},
+		"traversal": {"/%2e%2e/outside.txt", -1}, "deep traversal": {"/sub/%2e%2e/%2e%2e/outside.txt", -1}} {
+		code, body := httpGet(base + c.path) // (with no answer, body is Go's error, which names the address)
+		if code != c.code || code > 0 && (strings.Contains(body, "outside") || strings.Contains(body, "hidden")) {
+			t.Errorf("%s: got %d %q, want %d", name, code, body, c.code)
 		}
 	}
 	// no secret path, no service
 	host := r.URL[:strings.Index(r.URL[8:], "/")+8]
 	code, _ = httpGet(host + "/a.txt")
-	expect(t, "a direct hit without the secret path", code, 404)
+	expect(t, "a direct hit without the secret path gets no answer", code, -1)
 
 	// an inbox: what arrives is visible to its owner, and only to them
 	inbox := filepath.Join(e.work, "inbox")
@@ -637,7 +719,7 @@ func TestE2EWebsite(t *testing.T) {
 	expect(t, "gzip", status(code, h.Get("Content-Encoding")), "200 gzip")
 	host := r.URL[:strings.Index(r.URL[8:], "/")+8]
 	code, _ = httpGet(host + "/style.css")
-	expect(t, "an /absolute path on a normal share", code, 404)
+	expect(t, "an /absolute path on a normal share", code, -1)
 
 	root := e.share("-l", "--root", site) // --root: the site at the top, absolute paths work
 	code, body = httpGet(strings.TrimSuffix(root.URL, "/") + "/style.css")
@@ -660,7 +742,7 @@ func TestE2ETailscaleMounts(t *testing.T) {
 
 	r := e.share("--no-lan", f)
 	expect(t, "public link", r.URL, "https://"+fakeHost+"/"+r.Token+"/hello.txt")
-	expect(t, "funnel mount", mounts(), fmt.Sprintf("funnel 443 /%s http://127.0.0.1:%d", r.Token, r.Port))
+	expect(t, "funnel mount", e.shareMounts(), fmt.Sprintf("funnel 443 /%s http://127.0.0.1:%d", r.Token, r.Port))
 	// tailscaled strips the secret path and connects over loopback
 	code, body := httpGet(fmt.Sprintf("http://127.0.0.1:%d/hello.txt", r.Port))
 	expect(t, "a request as tailscaled delivers it", status(code, body), "200 hello")
@@ -680,6 +762,35 @@ func TestE2ETailscaleMounts(t *testing.T) {
 	}
 	e.ok("rm", fb.ID)
 
+	// Public and tailnet-only on one port would undo each other: Funnel is on
+	// or off for the whole port. Whichever comes second takes another.
+	pub := e.share("--no-lan", f)
+	e.guardLine()
+	tn = e.share("--no-lan", "-t", f)
+	if log := e.shareLog(tn.ID); tn.HTTPSPort != 8443 || !strings.HasPrefix(tn.URL, "https://"+fakeHost+":8443/") || !strings.Contains(log, "it is on port 8443") {
+		t.Errorf("a tailnet-only share beside a public one: %s\n%s", tn.URL, log)
+	}
+	if m := mounts(); !strings.Contains(m, "funnel 443 /"+pub.Token+" ") || !strings.Contains(m, "serve 8443 /"+tn.Token+" ") {
+		t.Errorf("the public link must stay public, the other not: %q", m)
+	}
+	if _, out, code := e.tryShare(nil, "--no-lan", "--https-port", "8443", f); code == 0 || !strings.Contains(out, "put those on the internet") {
+		t.Errorf("Funnel on a port with tailnet-only links should be refused: exit %d\n%s", code, out)
+	}
+	e.ok("rm", pub.ID, tn.ID)
+	expect(t, "mounts after both", mounts(), "")
+	tn = e.share("--no-lan", "-t", f)
+	pub = e.share("--no-lan", f)
+	if m := mounts(); tn.HTTPSPort != 443 || pub.HTTPSPort != 8443 || !strings.Contains(m, "serve 443 /"+tn.Token+" ") || !strings.Contains(m, "funnel 8443 /"+pub.Token+" ") {
+		t.Errorf("a public share beside a tailnet-only one must not publish that: %q", m)
+	}
+	e.ok("rm", pub.ID, tn.ID)
+	fb, _, _ = e.tryShare([]string{"FAKE_TS_NO_FUNNEL=1"}, "--no-lan", f)
+	fb2, _, _ := e.tryShare([]string{"FAKE_TS_NO_FUNNEL=1"}, "--no-lan", f)
+	if fb.HTTPSPort != 443 || fb2.HTTPSPort != 443 {
+		t.Errorf("without Funnel there is nothing to keep apart: ports %d and %d", fb.HTTPSPort, fb2.HTTPSPort)
+	}
+	e.ok("rm", fb.ID, fb2.ID)
+
 	// one share holds the root; a second is refused instead of replacing it
 	e.file("site/index.html", "<!doctype html>ROOT")
 	root := e.share("--root", filepath.Join(e.work, "site"))
@@ -698,6 +809,7 @@ func TestE2ETailscaleMounts(t *testing.T) {
 	syscall.Kill(dead.PID, syscall.SIGKILL)
 	eventually(t, "the killed share to die", 5*time.Second, func() bool { return !alive(dead.PID) })
 	live := e.share("--no-lan", f)
+	e.guardLine() // (no mount is on its way when the file is changed by hand)
 	os.WriteFile(filepath.Join(e.fakes, "mounts"), []byte(mounts()+"\nserve 443 /my-dashboard http://127.0.0.1:1\n"), 0o600)
 	preview := e.ok("cleanup", "-n")
 	if !strings.Contains(preview, "/"+dead.Token) || !strings.Contains(preview, "nothing changed") || !strings.Contains(mounts(), dead.Token) {
@@ -1043,7 +1155,7 @@ func TestBuildMatrix(t *testing.T) {
 			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
 	}
-	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns"}
+	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns", "nokeys", "nosyncthing", "nopeer"}
 	for _, tags := range append(modules, strings.Join(modules, " ")) {
 		t.Run("without "+strings.ReplaceAll(tags, "no", ""), func(t *testing.T) {
 			t.Parallel()

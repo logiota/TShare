@@ -2,11 +2,432 @@
 
 package main
 
-import "fmt"
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"sort"
+	"strings"
+)
 
 func init() {
 	register(func([]string) { fmt.Println("tshare v" + version) }, "version", "--version", "-v")
-	register(func([]string) { fmt.Print(usageText) }, "help", "--help", "-h")
+	register(cmdHelp, "help", "--help", "-h")
+	helpFor = func(word string) { cmdHelp([]string{word}) }
+}
+
+// ---------------------------------------------------------------------------
+// help, in pieces
+//
+// usageText below is the whole of it and stays the one place an option is
+// explained (the wizard reads its rows from it). Nobody reads 390 lines to
+// find one, so the default is a screen: the commonest commands and the topics.
+// `tshare help <topic>` shows one section with a few examples, `tshare help
+// <word>` every row that mentions the word, `tshare help all` everything.
+
+const helpShort = `tshare v` + version + ` — a secret link to a file, a folder or an app, over Tailscale
+
+  tshare report.pdf                  share a file or a folder (Ctrl-C stops it)
+  tshare -e 2d -p hunter2 ~/Designs  …for two days, behind a password
+  tshare -b big.iso                  …in the background
+  tshare -u                          a link others upload to
+  tshare -w                          any kind of share, in three steps
+  tshare ls                          what is shared now
+  tshare set [share] -e 1w           change a running share: by id, by name, or
+  tshare rm [share]                  with no name when one is running · stop it
+  tshare doctor                      check Tailscale and Funnel
+
+`
+
+// helpTopic is one section of usageText under the word that asks for it.
+type helpTopic struct {
+	name     string   // tshare help <name>
+	heading  string   // what its section's heading in usageText starts with
+	about    string   // a few words, for the list of topics
+	also     []string // other words for it
+	examples []string // "command   what it does": every one must parse (TestHelpExamplesAreRealCommands)
+}
+
+// In the order a share is made: what, how it is protected, where it reaches,
+// what it prints, how it is kept.
+var helpTopics = []helpTopic{
+	{"commands", "USAGE", "every command", []string{"usage"}, []string{
+		"tshare report.pdf            a file: a public secret link",
+		"tshare ls                    what is shared now",
+		"tshare rm report.pdf         stop it, by name or id",
+	}},
+	{"modes", "MODES", "inbox, hub, rooms, calls, ollama, syncthing", []string{"mode", "kinds"}, []string{
+		"tshare -u ~/Inbox            a link others upload to",
+		"tshare --hub                 a two-way remote: upload, grab URLs, browse",
+		"tshare --call                the link is a 1:1 video call",
+		"tshare -t plan.md            only your tailnet can open it",
+	}},
+	{"folders", "FOLDER ENGINE", "copyparty, zips, read-only, uploads", []string{"folder", "copyparty"}, []string{
+		"tshare ~/Photos              a folder to browse",
+		"tshare -z ~/Photos           the folder as one zip",
+		"tshare --allow-upload ~/proj   a folder visitors can add to",
+	}},
+	{"media", "MEDIA", "video, audio and images in the browser", nil, []string{
+		"tshare film.mp4              a page that plays it, and a download link",
+		"tshare --inline scan.pdf     shown in the browser instead of downloaded",
+	}},
+	{"transforms", "MEDIA TRANSFORMS", "transcoding and conversion (ffmpeg)", []string{"transcode", "ffmpeg"}, []string{
+		"tshare --transcode clip.mkv   re-encoded so that every browser plays it",
+	}},
+	{"yt-dlp", "YT-DLP", "share what a video link points to", []string{"ytdlp", "video"}, []string{
+		"tshare https://youtu.be/dQw4w9WgXcQ   download it, then share the file",
+	}},
+	{"downloads", "DOWNLOADS & STREAMS", "URLs, streams, stdin", []string{"streams", "stdin"}, []string{
+		"tshare -                     share what is piped in",
+	}},
+	{"pipes", "PIPES", "share a command's output", []string{"pipe"}, []string{
+		"pg_dump mydb | tshare --filename mydb.sql -   the dump, once it is done",
+	}},
+	{"apps", "WEBSITES & APPS", "websites and running servers", []string{"websites", "site", "server"}, []string{
+		"tshare --site ~/blog         a static website",
+		"tshare -s http://localhost:5173   a server that is already running",
+	}},
+	{"hosting", "ONE-STOP HOSTING", "start a server and share it", []string{"run", "host"}, []string{
+		"tshare host ~/myapp          work out the stack in a folder and run it",
+		"tshare run -- npm start      any server: its port is found by itself",
+	}},
+	{"on-demand", "ON DEMAND", "servers that sleep until the link is opened", []string{"ondemand", "demand"}, []string{
+		"tshare run -d -- npm start   asleep until somebody opens the link",
+		"tshare -d never ~/Photos     its server stays up, as it used to",
+	}},
+	{"protect", "SECURITY FLAGS", "passwords, expiry, download limits", []string{"security", "limits"}, []string{
+		"tshare -p hunter2 -e 24h ~/Designs   a password, and gone in a day",
+		"tshare --once secrets.env    the link dies after one download",
+		"tshare -n 5 -e 1w big.iso    five downloads, a week at most",
+		"tshare ban                   who was banned for guessing",
+	}},
+	{"trust", "TRUST", "passkeys and trusted devices", []string{"passkeys", "keys"}, []string{
+		"tshare --k-trust             make a device trusted: a link that makes a passkey",
+		"tshare --k-lock ~/Private    only trusted passkeys get in",
+	}},
+	{"network", "NETWORK & REACH", "the LAN, tailnet-only, ports", []string{"reach", "lan"}, []string{
+		"tshare -l notes.txt          this network only, no Tailscale",
+		"tshare --no-lan notes.txt    over Funnel only, not also on the LAN",
+	}},
+	{"peer", "PEER", "copies on another machine, for when this one is off", []string{"peers", "second", "redundancy", "sync", "failover"}, []string{
+		"tshare peer add              pair another machine: prints what to run there",
+		"tshare peer                  what it has, and what it can't have",
+	}},
+	{"output", "OUTPUT & LIFECYCLE", "background, persist, QR, clipboard, JSON", []string{"lifecycle", "background"}, []string{
+		"tshare -b big.iso            in the background: tshare ls, set, rm",
+		"tshare --persist ~/Public    comes back, same link, after a reboot",
+		"tshare --quiet a.txt | pbcopy   the link and nothing else",
+	}},
+	{"examples", "EXAMPLES", "twenty commands to start from", nil, nil},
+}
+
+type helpSection struct{ heading, body string }
+
+// helpSections cuts usageText at its headings: a line of capitals at the margin.
+func helpSections() []helpSection {
+	var out []helpSection
+	for _, line := range strings.Split(usageText, "\n") {
+		if line != "" && line[0] >= 'A' && line[0] <= 'Z' && line == strings.ToUpper(line[:1])+line[1:] && isHeading(line) {
+			out = append(out, helpSection{heading: line})
+			continue
+		}
+		if len(out) > 0 {
+			out[len(out)-1].body += line + "\n"
+		}
+	}
+	for i := range out {
+		out[i].body = strings.TrimRight(out[i].body, "\n") + "\n"
+	}
+	return out
+}
+
+// isHeading: the words before any "(" are all capitals.
+func isHeading(line string) bool {
+	name, _, _ := strings.Cut(line, "(")
+	return strings.TrimSpace(name) != "" && name == strings.ToUpper(name)
+}
+
+func (t helpTopic) section() (helpSection, bool) {
+	for _, s := range helpSections() {
+		if strings.HasPrefix(s.heading, t.heading) && (len(s.heading) == len(t.heading) || s.heading[len(t.heading)] == ' ') {
+			return s, true
+		}
+	}
+	return helpSection{}, false
+}
+
+// topicFor is the topic a word asks for: its name, another word for it, or
+// the start of exactly one name.
+func topicFor(word string) (helpTopic, bool) {
+	word = strings.ToLower(word)
+	var starts []helpTopic
+	for _, t := range helpTopics {
+		if t.name == word {
+			return t, true
+		}
+		for _, a := range t.also {
+			if a == word {
+				return t, true
+			}
+		}
+		if len(word) >= 3 && strings.HasPrefix(t.name, word) {
+			starts = append(starts, t)
+		}
+	}
+	if len(starts) == 1 {
+		return starts[0], true
+	}
+	return helpTopic{}, false
+}
+
+// topicList names the topics in a few lines, or with what each is about.
+func topicList(about bool) string {
+	var b strings.Builder
+	if about {
+		for _, t := range helpTopics {
+			fmt.Fprintf(&b, "  tshare help %-11s %s\n", t.name, t.about)
+		}
+		b.WriteString("  tshare help all         everything\n")
+		b.WriteString("  tshare help <word>      every option that mentions the word: tshare help zip\n")
+		return b.String()
+	}
+	b.WriteString("  More: tshare help <topic>\n   ")
+	width := 3
+	for i, t := range helpTopics {
+		if width+len(t.name)+3 > 78 {
+			b.WriteString("\n   ")
+			width = 3
+		}
+		b.WriteString(" " + t.name)
+		if i < len(helpTopics)-1 {
+			b.WriteString(" ·")
+		}
+		width += len(t.name) + 3
+	}
+	b.WriteString(" · all\n  or any word: tshare help zip · what each topic is: tshare help topics\n")
+	return b.String()
+}
+
+// helpSearch is every row of the help that mentions word, under its heading.
+// A row is a line and the lines that continue it (indented to the
+// explanation column).
+func helpSearch(word string) string {
+	word = strings.ToLower(word)
+	var b strings.Builder
+	for _, s := range helpSections() {
+		if strings.HasPrefix(s.heading, "EXAMPLES") {
+			continue
+		}
+		var rows []string
+		for _, line := range strings.Split(strings.TrimRight(s.body, "\n"), "\n") {
+			indent := len(line) - len(strings.TrimLeft(line, " "))
+			if indent >= 20 && len(rows) > 0 && strings.TrimSpace(line) != "" {
+				rows[len(rows)-1] += "\n" + line
+			} else {
+				rows = append(rows, line)
+			}
+		}
+		first := true
+		for _, row := range rows {
+			if strings.TrimSpace(row) == "" || !strings.Contains(strings.ToLower(row), word) {
+				continue
+			}
+			if first {
+				fmt.Fprintf(&b, "%s\n", s.heading)
+				first = false
+			}
+			b.WriteString(row + "\n")
+		}
+		if !first {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+func cmdHelp(args []string) {
+	if len(args) == 0 {
+		fmt.Print(helpShort + topicList(false))
+		return
+	}
+	word := strings.TrimLeft(strings.Join(args, " "), "-")
+	switch word {
+	case "all", "everything":
+		fmt.Print(usageText)
+		return
+	case "topics", "topic":
+		fmt.Print(topicList(true))
+		return
+	}
+	if t, ok := topicFor(strings.ReplaceAll(word, " ", "-")); ok {
+		if s, ok := t.section(); ok {
+			fmt.Printf("%s\n%s", s.heading, s.body)
+			if len(t.examples) > 0 {
+				fmt.Printf("\nFOR EXAMPLE\n  %s\n", strings.Join(t.examples, "\n  "))
+			}
+			return
+		}
+	}
+	if found := helpSearch(word); found != "" {
+		fmt.Print(found)
+		return
+	}
+	fmt.Printf("nothing in the help mentions %q.\n\n%s", word, topicList(true))
+}
+
+// overview is what `tshare` alone prints: what is shared now, then the short help.
+func overview() {
+	if recs := liveShares(); len(recs) > 0 {
+		fmt.Printf("  %d shared now (tshare ls):\n%s\n\n", len(recs), shareLines(recs))
+	}
+	fmt.Print(helpShort + topicList(false))
+}
+
+// ---------------------------------------------------------------------------
+// what was probably meant
+
+// nearest is the one word among words that got was probably meant to be: a
+// letter or two away (one, for a short word), or the only word got begins.
+func nearest(got string, words []string) string {
+	if all := nearestAll(got, words); len(all) == 1 {
+		return all[0]
+	}
+	return ""
+}
+
+// nearestAll is every word that close, when several are equally so.
+func nearestAll(got string, words []string) []string {
+	got = strings.ToLower(got)
+	limit := 2
+	if len(got) <= 4 {
+		limit = 1
+	}
+	bestD := limit + 1
+	var best, starts []string
+	for _, w := range words {
+		if len(got) >= 2 && strings.HasPrefix(w, got) {
+			starts = append(starts, w)
+		}
+		switch d := editDistance(got, strings.ToLower(w)); {
+		case d < bestD:
+			best, bestD = []string{w}, d
+		case d == bestD && d <= limit:
+			best = append(best, w)
+		}
+	}
+	if len(best) > 0 {
+		return best
+	}
+	return starts
+}
+
+// editDistance counts the letters to add, drop, change or swap with their
+// neighbour to make a into b.
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	prev2 := make([]int, len(rb)+1)
+	prev := make([]int, len(rb)+1)
+	cur := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		cur[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+			if i > 1 && j > 1 && ra[i-1] == rb[j-2] && ra[i-2] == rb[j-1] {
+				cur[j] = min(cur[j], prev2[j-2]+1)
+			}
+		}
+		prev2, prev, cur = prev, cur, prev2
+	}
+	return prev[len(rb)]
+}
+
+// dashes writes an option the way it is typed: -e, --expires.
+func dashes(name string) string {
+	if len(name) == 1 {
+		return "-" + name
+	}
+	return "--" + name
+}
+
+// commandNames is tshare's commands as words (not the ones spelled as flags).
+func commandNames() []string {
+	var out []string
+	for name := range commands {
+		if !strings.HasPrefix(name, "-") && !strings.HasPrefix(name, "_") {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// flagNames is every option of a share, as words.
+func flagNames() []string {
+	set := flag.NewFlagSet("names", flag.ContinueOnError)
+	registerFlags(set, defaultConfig())
+	var out []string
+	set.VisitAll(func(f *flag.Flag) {
+		if !strings.HasPrefix(f.Name, "__") {
+			out = append(out, f.Name)
+		}
+	})
+	return out
+}
+
+// flagError puts what the flag package says about a bad argument into a line
+// of ours: which option, the one that was probably meant, where to look. It
+// used to be one line followed by the whole help, which scrolled it away.
+func flagError(err error) error {
+	msg := err.Error()
+	if name, ok := strings.CutPrefix(msg, "flag provided but not defined: -"); ok {
+		if near := nearest(name, flagNames()); near != "" {
+			return fmt.Errorf("there is no option %s — did you mean %s? (tshare help %s)", dashes(name), dashes(near), near)
+		}
+		return fmt.Errorf("there is no option %s (tshare help <word> finds one)", dashes(name))
+	}
+	if name, ok := strings.CutPrefix(msg, "flag needs an argument: -"); ok {
+		if len(name) == 1 {
+			return fmt.Errorf("-%s needs a value", name)
+		}
+		return fmt.Errorf("--%s needs a value (tshare help %s)", name, name)
+	}
+	return errors.New(msg)
+}
+
+// notThere says that a path given to share doesn't exist — and, when it reads
+// like one of tshare's commands, which one was probably meant.
+func notThere(p string, err error) error {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s: %w", p, err)
+	}
+	msg := fmt.Sprintf("there is no file or folder called %q here", p)
+	if !strings.ContainsAny(p, "/.") {
+		// ls and list are one command: equally near is no tie between them
+		if near := nearestAll(p, commandNames()); len(near) > 0 {
+			same := true
+			for _, n := range near {
+				same = same && canonical[n] == canonical[near[0]]
+			}
+			if same {
+				cmd := near[0]
+				for _, n := range near {
+					if n == canonical[n] { // the name it is listed under
+						cmd = n
+					}
+				}
+				msg += " — did you mean: tshare " + cmd + "?"
+			}
+		}
+	}
+	return errors.New(msg)
 }
 
 const version = "1.10.0"
@@ -22,9 +443,12 @@ USAGE
   tshare -i                           blackhole inbox: accept & count uploads, keep nothing
   tshare --hub [dir]                  homescreen-style 2-way remote: upload + grab URLs + browse
   tshare run [--port N] -- <cmd…>     launch any server (auto-detect its port) & expose it
+  tshare run -d -- <cmd…>             …on demand: it sleeps until the link is opened, and
+                                      the first visitor watches a loading bar while it starts
   tshare tui [path]                   terminal UI: every share (click an emoji to copy its
-                                      link), every option to tick, the command built live
-  tshare -w [path]                    the same, opened at the full option list
+                                      link), and a new one started right there
+  tshare -w [path]                    any share in three steps, a screen each: the platform,
+                                      the type of share, its options — space is next
   tshare gui                          point-and-click in your browser: pick, tick, share, manage
   tshare mcp [--allow dir]            MCP server so AI agents can share and manage (see AI.md)
   tshare host [dir]                   auto-detect the stack in a folder & host it
@@ -36,27 +460,70 @@ USAGE
   tshare room install                 one-time: install MiroTalk locally from GitHub
   tshare dash                         iOS-home-screen webui of all your shares (auto-password)
   tshare ollama                       share your local Ollama: its API + a chat page, behind a link
-  tshare rns [listen|send|put|peers]  Reticulum: text, alerts and small files over a mesh
-                                      (LoRa through rnsd, UDP on the LAN) — tshare rns help
+  tshare syncthing [folder…]          an invite to this machine's Syncthing: one command on
+                                      another device pairs the two and adds the folders
+  tshare syncthing join <link> [dir]  take such an invite on this device
+  tshare r [listen|send|put|peers]    Reticulum: text, alerts and small files over a mesh
+                                      (LoRa through rnsd, UDP on the LAN) — tshare r help
+  tshare r trust                      swap mesh addresses in person, by QR code: whoever
+                                      sends the code back is trusted from then on
+  tshare --k-trust [limit]            make a device trusted, and share nothing: a link (and
+                                      QR code) that makes a passkey on whatever opens it,
+                                      for --k-lock shares (also: tshare k trust)
   tshare kuma                         expose your Uptime Kuma monitor at the funnel root
   tshare kuma install                 one-time: install Uptime Kuma natively (git + npm)
   tshare --call                       the link IS a 1:1 video call (built-in WebRTC)
-  tshare set <id> [-p pw] [-e dur] [-n N]   change options on a RUNNING share
-  tshare extend <id> [dur]            push out expiry (no dur = DOUBLE the time left)
-  tshare info <id>                    live stats for a running share
+  tshare set [share] [-p pw] [--no-password] [-e dur] [-x [dur]] [-n N]
+                                      change a RUNNING share. A share is named by its id,
+                                      by what it shares (report.pdf) or by the start of
+                                      either, and needs no name when only one is running
+  tshare extend [share] [dur]         push out expiry (no dur = DOUBLE the time left)
+  tshare info [share]                 live stats for a running share
   tshare ls [--json]                  list active shares
-  tshare rm <id>... | --all           stop share(s), remove funnel mount
+  tshare rm [share]... | --all        stop share(s), remove funnel mount. A name that
+                                      fits several shares stops none: it lists them
   tshare panic                        kill ALL shares NOW & wipe every token/state
   tshare cleanup [-n]                 clear what dead shares left: Tailscale mounts pointing
                                       at nothing, stale records, orphaned downloads (-n: preview)
+  tshare ban [-e dur] [addr|range]... who gets no answer from any share here: the list, or
+                                      more for it (203.0.113.7, 203.0.113.0/24)
+  tshare unban <addr|range>... --all  let them in again (--all: everybody)
+  tshare peer [add | join <code>]     another machine of your tailnet keeps copies of what
+                                      you share, at its own address (tshare help peer)
   tshare template save/ls/rm          manage reusable flag presets (templates)
   tshare resume                       restart shares saved with --persist
   tshare decrypt [-p pw] <f.enc>...   decrypt files received by an --encrypt inbox
   tshare doctor                       check tailscale / funnel / tools
+  tshare help [topic | word | all]    a section of this (tshare help trust), every option
+                                      that mentions a word (tshare help zip), or all of it;
+                                      tshare alone, and tshare help, show the short one
+  tshare completion zsh|bash|fish     Tab completion: commands, options, and the shares
+                                      that are running after rm, set, extend and info
   tshare version                      print version
 
-  While a foreground share runs you can TYPE options to change it live, e.g.
+  While a foreground share runs you can TYPE the same changes at it, e.g.
   "-p secret", "-e 2d", "-x" (double expiry), "-n 5", "--no-password", "info", "stop".
+
+PEER
+  A peer is another machine of your tailnet that keeps copies of what is shared
+  here and serves them at its own address, behind the same secret path: a link
+  that still works while this machine sleeps or is offline. Give people both
+  links, since a Funnel address belongs to one machine and can't move by itself.
+  tshare peer                         how the copies are doing, and why one isn't there
+  tshare peer add                     here: prints the command to run on the other machine
+                                      (its code is good once, for ten minutes)
+  tshare peer join <code>             there: keep copies of what the first machine shares
+  tshare peer copy <share>            copy an app's folder, or more than 20 GB, too
+  tshare peer skip <share>            leave this one out
+  tshare peer apps on|off             there: start the first machine's apps while it is away.
+                                      That runs its commands on this machine (default: off)
+  tshare peer resume                  there: serve copies again after a tshare panic
+  tshare peer remove [name]           no more copies; the ones there are deleted
+  Files, folders and websites are up on both, and changes follow within seconds.
+  An app runs on one of the two at a time; what it writes on the peer is put
+  aside in ~/.tshare/peer/changed when the first is back. Not copied: inboxes and
+  anything else that takes uploads, links with a download limit, passkey locks,
+  servers shared with -s, rooms, calls. Bans count on both.
 
 MEDIA
   Images/video/audio play in the browser (streamable, seekable); every folder
@@ -83,51 +550,96 @@ PIPES (share the result of any command once it finishes)
   (mp4/webm/mp3/png/… ) and named automatically.
 
 SECURITY FLAGS
-  -p, --password <pw>     require a password (HTTP Basic; curl -u :<pw>)
-                          (or set env TSHARE_PASSWORD)
-  -e, --expires <dur>     auto-stop after: 30m, 2h, 1d, 1w, never
+  -p, --password <pw>     require a password (HTTP Basic; curl -u :<pw>), or
+                          set env TSHARE_PASSWORD
+  -e, --expires <dur>     expire after a time: 30m, 2h, 1d, 1w, never
                           (default: 15d; changeable later via tshare set)
   -n, --max <N>           stop after N completed downloads
-      --once              shorthand for -n 1 (burn after reading)
+      --once              stop after one download (-n 1: burn after reading)
       --max-bytes <sz>    stop after ~this many bytes served (1.5× hard ceiling)
-      --max-rate <sz>     throttle served bandwidth, e.g. 2M = ~2 MB/s (default: off)
-      --min-free <sz>     refuse uploads when free disk space < this (default 32G; 0=off)
-      --require-identity  funnel: require a Tailscale login (blocks anon public)
+      --max-rate <sz>     throttle served bandwidth: 2M = ~2 MB/s (default: off)
+      --min-free <sz>     refuse uploads when disk space is low: under this
+                          much free (default 32G; 0=off)
+      --require-identity  require a Tailscale login (funnel: blocks anonymous
+                          public visitors)
+      --ban <dur>         ban whoever keeps guessing: after five wrong links,
+                          passwords or passkeys in ten minutes, no share here
+                          answers them for this long (default 24h; never: off).
+                          The list, and bans by hand: tshare ban
       --encrypt           encrypt received uploads at rest (AES-256-GCM)
-      --abuse-contact <s> show a small-font takedown/abuse line on public pages
-      --legal             show a minimal copyright + removal-request line in the
-                          banner (opt-in; US law mandates no banner for a personal
-                          self-hosted share — this is a courtesy notice, not legal advice)
-      --token-len <n>     secret token length, default 16 (~95 bits)
-      --name <slug>       vanity path instead of random token (weaker secrecy!)
+      --abuse-contact <s> show an abuse contact on public pages (a small-font
+                          takedown line)
+      --legal             show a copyright and removal notice (a minimal line in
+                          the banner; opt-in: US law mandates no banner for a
+                          personal self-hosted share — this is a courtesy
+                          notice, not legal advice)
+
+TRUST
+  Who gets in. Three kinds, a letter each: s the secret link, r a Reticulum
+  address, k a passkey. --r-trust and --k-trust make someone trusted in person,
+  by a QR code. Each works on its own, and takes the same limit: 1x, 10m,
+  "1d,5x" (uses, a time, both); left out, it is 1x,10m.
+      --s-name <slug>     name the secret path yourself (instead of a random
+                          token: weaker secrecy!)
+      --s-len <n>         secret token length (default 16, ~95 bits)
+      --r-send <who>      send the link over Reticulum: to an address or a
+                          trusted name, with the password if there is one
+      --r-notify <who>    send its alerts over Reticulum (files received,
+                          downloads, wrong passwords) to an address or a
+                          trusted name. The first goes at once, the rest a
+                          minute apart: a radio link is slow.
+      --r-trust [limit]   swap Reticulum addresses in person: yours as a QR code
+                          with a six-digit code; whoever sends the code back is
+                          trusted from then on. On its own that is all it does
+                          (as tshare r trust); on a share, they get its link too.
+      --k-lock            only trusted passkeys get in: visitors sign in with
+                          theirs, then use the share as usual. Goes in front of
+                          anything — a file, a site, an app (Jellyfin with -s,
+                          a MiroTalk --room). Needs the https link.
+      --k-only <names>    lock it to these trusted names only (alice,bob)
+      --k-trust [limit]   make a device trusted: a link (and its QR code) that
+                          makes a passkey on whatever opens it, trusted from
+                          then on, on every locked share here. On its own that
+                          is all it does (as tshare k trust); on a share, it
+                          locks that share too.
+      --k-name <name>     name the passkey that link makes (otherwise they
+                          type one)
 
 MODES
-  -t, --tailnet           tailnet-only (tailscale serve) instead of public funnel
-  -u, --upload [dir]      inbox mode: receive files into dir (default ./tshare-inbox)
-                          default is write-only (drop-box). Pair with --full for
-                          full copyparty rights on that folder, or --ro to share
-                          it read-only (browse/download, no further uploads).
-  -i, --blackhole         write-only sink: uploads are read, counted & notified,
-                          but the bytes are discarded (nothing hits disk). Best
-                          over the printed 'lan' URL for a direct throughput test.
-      --room [name]       secret link → a token-gated landing page that opens a
-                          MiroTalk video room (random room id if none given).
-                          -p/-e gate who reaches the join button. With no
-                          --mirotalk-url this uses YOUR LOCAL install: one-time
-                          "tshare room install", then tshare auto-starts it,
-                          mounts it at the funnel root, and stops it on exit.
-                          Media is WebRTC P2P; signaling stays on your node.
-      --mirotalk-url <u>  use a remote self-hosted instance instead
-      --room-name <id>    explicit room id instead of a positional / random one
-      --mirotalk-dir/-port   where the local install lives / which port it uses
+  -t, --tailnet           only your tailnet can open it (tailscale serve
+                          instead of the public funnel)
+  -u, --upload [dir]      an inbox others upload to (into dir, default
+                          ./tshare-inbox). It is write-only, a drop-box: pair
+                          with --full for full copyparty rights on that folder,
+                          or --ro to share it read-only (browse/download, no
+                          further uploads).
+  -i, --blackhole         an inbox that keeps nothing: uploads are read,
+                          counted & notified, but the bytes are discarded
+                          (nothing hits disk). Best over the printed 'lan' URL
+                          for a direct throughput test.
+      --room [name]       a MiroTalk video room behind the link (a token-gated
+                          landing page opens it; random room id if none
+                          given). -p/-e gate who reaches the join button. With
+                          no --mirotalk-url this uses YOUR LOCAL install: a
+                          one-time "tshare room install", then tshare
+                          auto-starts it, mounts it at the funnel root, and
+                          stops it on exit. Media is WebRTC P2P; signaling
+                          stays on your node.
+      --mirotalk-url <u>  use a remote self-hosted MiroTalk instead
+      --room-name <id>    the room's id (instead of a positional or random one)
+      --mirotalk-dir <p>  where the local MiroTalk is installed
+      --mirotalk-port <n> the port the local MiroTalk uses
       --mirotalk-jwt-key <k>
-                          seal room join links as a signed JWT (must match
-                          MiroTalk's jwt.key), so the room never sits in the URL
-      --kuma              expose your Uptime Kuma monitor at the funnel root
-                          (same as: tshare kuma · one-time: tshare kuma install)
-      --kuma-dir/-port <x>  where the native install lives / its port (7702)
-      --dashboard         an iOS-home-screen web UI tiling all your shares, on its
-                          own password-gated link (same as: tshare dash)
+                          sign room join links with this key (for a MiroTalk
+                          changed to take sealed links; default: the JWT_KEY in
+                          its .env, or a key of this machine's own)
+      --kuma              publish your Uptime Kuma monitor (at the funnel root;
+                          same as: tshare kuma · one-time: tshare kuma install)
+      --kuma-dir <p>      where Uptime Kuma is installed
+      --kuma-port <n>     the port Uptime Kuma uses (7702)
+      --dashboard         a home screen of all your shares: an iOS-style web UI
+                          tiling them, on its own password-gated link (same
+                          as: tshare dash)
       --ollama            share the Ollama on this machine: its API, plus a chat
                           page for browsers, behind the link (same as: tshare
                           ollama). The password doubles as the API key, so
@@ -135,30 +647,46 @@ MODES
                           key. Ollama is started if it isn't running. Visitors
                           can ask questions; they can't change your models.
       --ollama-models <list>
-                          only these models (comma-separated) can be used or seen
+                          only these models can be used or seen (comma-separated)
       --ollama-max-tokens <n>
-                          stop the share after about n generated tokens
-      --ollama-admin      also let visitors pull, create, copy and delete models
+                          stop after about n generated tokens
+      --ollama-admin      let visitors change your models too (pull, create,
+                          copy, delete)
       --ollama-url <u>    where Ollama listens (default: $OLLAMA_HOST, else
                           http://127.0.0.1:11434)
-      --call              the secret link IS a built-in 1:1 WebRTC video call —
-                          no MiroTalk needed. Two participants, mute/cam/leave.
-      --p2p               file OR folder share also offers ⚡ DIRECT browser-to-
-                          browser transfer (WebRTC DataChannel): bytes skip the
+      --syncthing         an invite to this machine's Syncthing (same as: tshare
+                          syncthing): the folders named, or every folder it has.
+                          One command on another device — curl <link>join.sh |
+                          sh, or tshare syncthing join <link> — adds this
+                          machine and the folders there, and that device here.
+                          No one clicks accept, and nothing that is there
+                          already, on either side, is replaced. With --ro
+                          devices that join only receive; -n limits how many.
+      --syncthing-solo    devices that join pair with this one only (otherwise
+                          it introduces them, so they sync with each other too)
+      --syncthing-url <u> where Syncthing's API listens (default: read from its
+                          own config.xml)
+      --syncthing-key <k> its API key (default: read from its own config.xml)
+      --call              the link is a 1:1 video call (built-in WebRTC, no
+                          MiroTalk needed). Two participants, mute/cam/leave.
+      --p2p               add ⚡ direct browser-to-browser transfer (WebRTC
+                          DataChannel, for a file or a folder): bytes skip the
                           funnel relay entirely when STUN hole-punch succeeds
                           (most NATs, many CGNATs) — much faster for big files.
                           A local sender tab auto-opens (keep it open); the
                           normal HTTPS download stays as one-click fallback.
                           A folder share gives one ⚡ row per file (see --rar).
-      --rar               split the file/folder into RAR volumes first, then
-                          share the parts (needs rar on PATH). Chunking, not
-                          compression (-m0). Pairs with --p2p so each part fits
-                          an iPhone's ~1.5 GB in-memory receive.
-      --rar-size <sz>     volume size (default 1400M)
+      --rar               share it as RAR volumes (the file or folder is split
+                          first; needs rar on PATH). Chunking, not compression
+                          (-m0). Pairs with --p2p so each part fits an iPhone's
+                          ~1.5 GB in-memory receive.
+      --rar-size <sz>     RAR volume size (default 1400M)
       --stun <urls>       ICE STUN servers (comma list; sane public defaults)
-      --turn <url>        optional TURN relay (+ --turn-user/--turn-pass) for a
-                          guaranteed direct-ish path when hole-punch fails
-      --turn-user/-pass <s>  credentials for that TURN relay
+      --turn <url>        a TURN relay for when hole-punching fails
+                          (+ --turn-user/--turn-pass): a guaranteed direct-ish
+                          path
+      --turn-user <s>     user name for that TURN relay
+      --turn-pass <s>     password for that TURN relay
       --hub [dir]         a homescreen-style 2-way remote (dir default ./tshare-
                           hub): upload files to the host, paste a URL for the
                           host to GRAB (yt-dlp/site or direct file), browse/
@@ -181,52 +709,81 @@ FOLDER ENGINE
       --ro, --read-only   force read-only access (list + download). With -u:
                           share the uploads folder browse-only (no upload)
   -z, --zip               serve a folder as a single .zip download
-      --watch             watch a shared folder; announce new files as they land
+      --watch             watch a folder share for new files (and announce each
+                          as it lands)
 
 WEBSITES & APPS
-      --site, --web       serve a folder as a LIVE website, the way a static host
-                          does: index.html routing, clean URLs (/about →
-                          about.html), single-page-app routes (an unknown page
-                          gets index.html — ship a 404.html for strict 404s),
-                          /dir → /dir/ redirects, gzip and cache validators.
-                          Scripts run (no sandbox); expiry defaults to never.
+      --site, --web       serve a folder as a live website. Like a static host:
+                          index.html routing, clean URLs (/about → about.html),
+                          single-page-app routes (an unknown page gets
+                          index.html — ship a 404.html for strict 404s), /dir →
+                          /dir/ redirects, gzip and cache validators. Scripts
+                          run (no sandbox); expiry defaults to never.
       --root              publish at the root of your node (https://<host>/)
                           instead of a secret /<token>/ path, so root-absolute
                           links (/style.css, fetch('/api')) work unmodified.
                           Public by design — add -p to gate it. One share per
                           node holds the root. A folder or .html implies --site;
                           also works for run/host/-s apps.
-  -g, --gamelink          host a GIGA-NET/1-L multiplayer game page in one shot:
+  -g, --gamelink          host a multiplayer game page in one shot (GIGA-NET/1-L):
                           implies --site --allow-upload, prints + copies a JOIN
                           link for the other player, and auto-opens the page here
                           in host mode — zero clicks (e.g. GigaSnakes). Over
                           funnel/tailnet the game hole-punches via STUN (add
                           --turn for symmetric NAT); -l keeps it LAN-only
-  -s, --server            reverse-proxy a running server URL over the funnel
-                          (auto for localhost URLs; rewrites Host, passes
-                          WebSockets). Root-absolute asset paths need --root.
-      --tmux              launch managed servers (run/host/room) as windows of one
-                          'tshare' tmux session (attach: tmux attach -t tshare;
-                          list: tshare tmux) instead of piped child processes
+  -s, --server            reverse-proxy a running server (its URL, over the
+                          funnel; auto for localhost URLs). Rewrites Host,
+                          passes WebSockets. Root-absolute asset paths need
+                          --root.
+      --tmux              run managed servers in a tmux session (run/host/room
+                          become windows of one 'tshare' session, instead of
+                          piped child processes; attach: tmux attach -t tshare;
+                          list: tshare tmux)
       --dir <path>        working directory for 'tshare run' (else current dir)
 
+ON DEMAND
+  A server tshare starts runs only while its link is used: an app (run, host),
+  copyparty behind a folder, a MiroTalk --room. It starts with the share, and
+  is stopped after 90 minutes with nobody there: no RAM, no CPU. The link is
+  tshare, which stays up and costs next to nothing. The next visitor wakes the
+  server and watches a loading bar that runs as long as a start takes — timed
+  at its first start, and corrected by every start since. Apps and scripts are
+  held instead, and only see a slow first reply. So is a browser, where the
+  start takes under a second.
+    tshare run --port 8096 -- jellyfin       Jellyfin, stopped after 90 idle minutes
+    tshare run -d --port 8096 -- jellyfin    …and not started until somebody watches
+    tshare -d 10m ~/Music                    copyparty, until the folder sat closed for 10m
+    tshare -d never --room                   MiroTalk, up for as long as the share
+    tshare -s http://localhost:8096 -d --d-start 'docker start jellyfin' \
+           --d-stop 'docker stop jellyfin'   a server something else runs
+  -d, --on-demand [idle]  sleep until the link is opened: a server that has
+                          started here before isn't started until its first
+                          visitor. It stops after this long with nobody there
+                          (90m, as without -d). An open page, a stream or a
+                          download is somebody. So is a visitor to another
+                          share's -s to that server: it wakes it, too.
+                          -d never: it stays up for as long as the share
+      --d-start <cmd>     the command that starts it (with -s): for a server
+                          tshare doesn't run itself — a container, a service
+      --d-stop <cmd>      the command that stops it again (with -s)
+
 NETWORK & REACH
-  -l, --local             no tailscale: plain HTTP on your LAN (testing/offline)
+  -l, --local             LAN only, no tailscale: plain HTTP (testing/offline)
       --lan               also answer directly on the LAN — ON by default
-      --lan-https         --local: serve HTTPS with a self-signed cert
-      --no-lan            funnel/serve only — don't also expose on the LAN
+      --lan-https         HTTPS on the LAN with a self-signed cert (with --local)
+      --no-lan            don't also answer on the LAN: funnel/serve only
                           (by default a share is ALSO reachable directly on your
                           LAN via http://<lan-ip>:<port>/<token>, token-gated)
 
 DOWNLOADS & STREAMS (URLs, yt-dlp, stdin)
-  -Y, --yt-dlp            force treating the argument as a yt-dlp URL
-  -a, --yt-audio          yt-dlp: smart audio-only → tagged M4A (cover art)
-      --yt-format <f>     yt-dlp: -f format selector
-      --yt-args "<args>"  yt-dlp: extra raw args (quoted)
-      --playlist          yt-dlp: download the whole playlist (→ folder share)
+  -Y, --yt-dlp            treat the argument as a yt-dlp URL (force it)
+  -a, --yt-audio          audio only, through yt-dlp: a tagged M4A with cover art
+      --yt-format <f>     yt-dlp's -f format selector
+      --yt-args "<args>"  extra raw yt-dlp args (quoted)
+      --playlist          download the whole playlist (yt-dlp → a folder share)
       --fetch             plain HTTP download (wget-style) instead of yt-dlp
       --progressive       serve while it downloads (stdin or URL)
-      --live              live stream: progressive, ends when the source does
+      --live              a live stream: progressive, ends when the source does
 
 ONE-STOP HOSTING (launch a local server and expose it over the funnel)
   tshare run [flags] -- <command…>   run any command that serves on a port; the
@@ -235,7 +792,7 @@ ONE-STOP HOSTING (launch a local server and expose it over the funnel)
                             tshare run -- npm start
                             tshare run --port 8000 -- python3 -m http.server 8000
                           share flags may also follow the command:
-                            tshare run -- node app.js --tmux --name demo
+                            tshare run -- node app.js --tmux --s-name demo
   tshare host [dir]       detect the stack in a folder (package.json→node,
                           compose.yml→docker, app.py/manage.py→python, index.php→php,
                           index.html→static) and host it. Missing runtime? it
@@ -246,14 +803,14 @@ ONE-STOP HOSTING (launch a local server and expose it over the funnel)
 
 MEDIA TRANSFORMS (need ffmpeg / sips / imagemagick on PATH)
       --transcode         re-encode video to a clean, streamable MP4
-      --hevc              transcode target is H.265/HEVC (hardware-accelerated)
-      --265               hardware HEVC to a temp file at constant quality
-                          (implies --transcode --hevc; size floats to hit quality)
-      --cq <n>            constant-quality for --265 (default 50). Encoder-native
+      --hevc              transcode to H.265/HEVC (hardware-accelerated)
+      --265               hardware HEVC at constant quality (to a temp file;
+                          implies --transcode --hevc; size floats to hit quality)
+      --cq <n>            constant quality for --265 (default 50). Encoder-native
                           scale: x265/NVENC lower=better; Apple VideoToolbox higher=better
-      --heif              convert HEIC/HEIF images to JPEG for viewing
+      --heif              convert HEIC/HEIF images to JPEG (for viewing)
       --strip-exif        remove EXIF/metadata from served JPEGs
-      --no-gallery        disable the photo lightbox on image folders
+      --no-gallery        no photo lightbox on image folders
 
 OUTPUT & LIFECYCLE
   -b, --bg                run in background (manage with tshare ls / set / rm)
@@ -261,33 +818,31 @@ OUTPUT & LIFECYCLE
                           restart. The first --persist share installs the login
                           agent that brings shares back (undo: tshare agent
                           uninstall)
-      --profile <name>    use a [name] section from ~/.config/tshare/config
+      --profile <name>    use a profile: a [name] section of
+                          ~/.config/tshare/config
       --template <name>   apply a saved template (== a profile; see: tshare template)
       --no-config         ignore the config file
-      --inline            display in browser instead of forcing download
-  -w, --webwiz            open tshare tui at the full option list: tick, see the
-                          command, then share it
-      --no-repl           don't read option changes typed at a foreground share
+      --inline            display in the browser, not as a download
+  -w, --webwiz            build the share in three steps: the platform, the type
+                          of share, its options (space is next), with the
+                          command shown as it grows — then share it
+      --no-repl           don't read typed option changes (at a foreground share)
       --filename <name>   public file name (stdin shares & single-file renames)
-  -q, --qr                QR code — ON by default when qrencode is installed
-  -c, --copy              copy link to clipboard — ON by default
-      --no-qr             disable the QR code
+  -q, --qr                show the link as a QR code — ON by default when
+                          qrencode is installed
+  -c, --copy              copy the link to the clipboard — ON by default
+      --no-qr             no QR code
       --no-copy           don't touch the clipboard
       --no-open           don't auto-open pages (--p2p sender tab: URL printed instead)
-      --no-notify         disable desktop notifications (uploads received;
+      --no-notify         no desktop notifications (uploads received;
                           invalid/unauthorized access attempts with IP + URL)
-      --notify-rns <addr> also send this share's alerts (files received,
-                          downloads, invalid attempts) as Reticulum messages to
-                          this LXMF address: a phone or handheld off the grid
-      --rns-to <addr>     message the link, and the password if there is one,
-                          to this LXMF address over Reticulum
       --open              also open the link in your browser
       --quiet             print only the URL (also mutes QR auto-display)
       --json              print share metadata as JSON
-      --max-upload <sz>   per-request upload limit, e.g. 500M, 2G (default 5G)
+      --max-upload <sz>   per-request upload limit: 500M, 2G (default 5G)
       --https-port <p>    funnel public port: 443, 8443, 10000 (default 443)
-      --port <p>          pin local backend port (default: auto)
-      --tailscale-bin <p> path to tailscale CLI (or env TAILSCALE)
+      --port <p>          pin the local backend port (default: auto)
+      --tailscale-bin <p> path to the tailscale CLI (or env TAILSCALE)
 
 EXAMPLES
   tshare report.pdf                      simplest: public secret link
@@ -302,7 +857,9 @@ EXAMPLES
   tshare --site ~/blog                   serve a static website over funnel
   tshare --root ~/blog                   …at https://<host>/ so /absolute paths work
   tshare host ~/myapp                    run a node/python/php app and publish it
+  tshare syncthing ~/Notes               pair any device with one command, and sync a folder
   tshare -s http://localhost:5173        share your running dev server
+  tshare run -d -- npm start             …or an app that only runs while it's used
   tshare "https://youtu.be/…"            yt-dlp download → iOS-ready mp4 link
   tshare -t plan.md                      tailnet-only (not public)
   tshare -b bigfile.iso                  background; later: tshare ls / set / rm

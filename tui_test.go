@@ -228,7 +228,7 @@ func (r *rig) opt(name string) *option {
 func TestTUIDrawsWidgetsWhereItSaysTheyAre(t *testing.T) {
 	for _, size := range [][2]int{{30, 110}, {24, 80}, {18, 64}, {50, 200}} {
 		r := newRig(t, size[0], size[1], "/tmp")
-		r.expand = true
+		r.step = 3
 		scr := r.frame()
 		seen := 0
 		for _, w := range r.widgets {
@@ -341,8 +341,8 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 	if !strings.Contains(scr.all(), "--password ••••••") {
 		t.Errorf("the command preview should mask the password:\n%s", scr.all())
 	}
-	// expiry is chips: one click picks one, a second clears it; space on its
-	// label types any other value
+	// expiry is chips: one click picks one, a second clears it; its key and
+	// then digits type any other value
 	r.frame()
 	r.click("q:expires=1d")
 	if o := r.opt("expires"); !o.on || o.value != "1d" {
@@ -352,8 +352,7 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 	if r.opt("expires").on {
 		t.Error("clicking the chosen chip again should clear it")
 	}
-	r.focus = "q:expires"
-	r.keys(" ", "\x15", "9", "0", "m", "\r")
+	r.keys("e", "9", "0", "m", "\r")
 	if o := r.opt("expires"); o.value != "90m" {
 		t.Errorf("typed expiry = %q, want 90m", o.value)
 	}
@@ -372,7 +371,6 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 	}
 	// a value longer than the window shows its end, where the cursor is
 	r.opt("expires").on = false
-	r.focus = "target"
 	r.key(" ")
 	r.keys(splitKeys(strings.Repeat("a", 200) + "/the-end")...)
 	scr = r.frame()
@@ -382,41 +380,289 @@ func TestTUICheckboxesBuildTheCommand(t *testing.T) {
 	r.key("\x1b")
 }
 
-func TestTUIKeyboardReachesEverything(t *testing.T) {
-	r := newRig(t, 24, 90, "/tmp")
-	r.expand = true
-	r.frame()
-	// walking right from the first widget visits every widget once, in order
-	r.focus = r.widgets[0].id
-	visited := map[string]bool{r.focus: true}
-	for i := 0; i < len(r.widgets)+5; i++ {
-		r.key("\t")
+// There is no cursor: everything on the screen has a key of its own. Every
+// widget of every screen — the shares, and each of the three steps — is
+// pressed here by its key, on a fresh screen, and must do what a click on it
+// does. A widget added without a key fails.
+func TestTUIEverythingHasItsOwnKey(t *testing.T) {
+	type calls struct{ dash, agent []bool }
+	full := func(step int) (*rig, *calls) {
+		r, c := newRig(t, 60, 130, "/tmp"), &calls{}
+		r.step = step
+		r.mesh = []meshMsg{{From: strings.Repeat("a", 32), Text: "newest"}, {From: strings.Repeat("b", 32), Text: "before"}}
+		r.dashOn, r.dashAt, r.dashPW = true, stateRec{ID: "dash00", URL: "https://h.ts.net/dash/"}, "dash-pw"
+		r.dashFn = func(on bool) error { c.dash = append(c.dash, on); return nil }
+		r.agentFn = func(on bool) error { c.agent = append(c.agent, on); return nil }
 		r.frame()
-		visited[r.focus] = true
+		return r, c
 	}
-	if len(visited) != len(r.widgets) {
-		t.Errorf("tab reached %d of %d widgets", len(visited), len(r.widgets))
+	type at struct {
+		step int
+		id   string
 	}
-	// walking down from the top reaches the last option, scrolling as it goes,
-	// and the focused widget is always on screen
-	r.focus, r.scroll = "target", 0
-	for i := 0; i < 400; i++ {
-		r.key("\x1b[B")
-		if _, _, w, ok := r.screenPos(r.focus); !ok {
-			t.Fatalf("focus moved to %q, which is off screen (scroll %d, line %d)", r.focus, r.scroll, w.line)
+	var all []at
+	for step := 0; step <= lastStep; step++ {
+		first, _ := full(step)
+		for _, w := range first.widgets {
+			all = append(all, at{step, w.id})
 		}
 	}
-	if r.widgets[r.index(r.focus)].region != 2 {
-		t.Errorf("↓ should end on the bottom row of buttons, ended on %q", r.focus)
+	if len(all) < 150 {
+		t.Fatalf("the four screens should hold every option, share and switch; they have %d widgets", len(all))
 	}
-	for i := 0; i < 400; i++ {
-		r.key("\x1b[A")
+	rowKeys := func(r *rig, id string) []string { // the key a row of step 1 or 2 shows beside it
+		rows := r.platformRows()
+		if r.step == 2 {
+			rows = r.kindRows()
+		}
+		for _, row := range rows {
+			if row.id == id && row.key != "" {
+				return splitKeys(strings.ReplaceAll(row.key, "⏎", "\r"))
+			}
+		}
+		t.Fatalf("step %d has no row %s with a key", r.step, id)
+		return nil
 	}
-	if r.widgets[r.index(r.focus)].region != 0 {
-		t.Errorf("↑ should end in the header, ended on %q", r.focus)
+	lastCopy := func(r *rig) string {
+		if len(r.copied) == 0 {
+			return ""
+		}
+		return r.copied[len(r.copied)-1]
+	}
+	done := func(r *rig) { // let a background action report back
+		select {
+		case f := <-r.post:
+			f()
+		case <-time.After(5 * time.Second):
+			t.Fatal("the action never finished")
+		}
+	}
+	optKeys := func(r *rig, name string) []string {
+		return splitKeys(strings.ReplaceAll(r.keyOf[r.opt(name)].keys, "⏎", "\r"))
+	}
+	for _, a := range all {
+		id := a.id
+		r, c := full(a.step)
+		part := strings.Split(id, ":")
+		fail := func(format string, args ...any) {
+			t.Helper()
+			t.Errorf("step %d, %s: "+format, append([]any{a.step, id}, args...)...)
+		}
+		switch {
+		case id == "agent":
+			if r.key("A"); true {
+				done(r)
+			}
+			if len(c.agent) != 1 || !c.agent[0] {
+				fail("A should turn the login agent on: %v", c.agent)
+			}
+		case id == "dash":
+			r.key("D")
+			r.liveFn = func() []stateRec { return nil }
+			done(r)
+			if len(c.dash) != 1 || c.dash[0] {
+				fail("D should turn the running dashboard off: %v", c.dash)
+			}
+		case id == "dash:link":
+			if r.key("0"); lastCopy(r) != "https://h.ts.net/dash/" {
+				fail("0 copied %q", r.copied)
+			}
+		case id == "dash:pw":
+			if r.keys("0", "0"); lastCopy(r) != "dash-pw" {
+				fail("0 0 copied %q", r.copied)
+			}
+		case id == "target":
+			if r.key(" "); r.mode != "edit" || r.editID != "target" {
+				fail("space should type the target: mode %q, editing %q", r.mode, r.editID)
+			}
+		case id == "host":
+			if r.key("H"); r.kind().id != "site" {
+				fail("H should make the folder a website: %s", r.commandLine(false))
+			}
+			if r.key("H"); r.kind().id != "files" {
+				fail("H again should share it as files: %s", r.commandLine(false))
+			}
+		case id == "all":
+			if r.key("w"); r.step != 1 {
+				fail("w should open the three steps, at the first: step %d", r.step)
+			}
+		case part[0] == "step": // a step of the bar: space and ⌫ walk to it
+			n, _ := strconv.Atoi(part[1])
+			for i := 0; i < lastStep && r.step < n; i++ {
+				r.key(" ")
+			}
+			for i := 0; i < lastStep && r.step > n; i++ {
+				r.key("\x7f")
+			}
+			if r.step != n || r.mode != "" {
+				fail("space and ⌫ should reach step %d: step %d, mode %q", n, r.step, r.mode)
+			}
+		case id == "next":
+			if r.key(" "); r.step != a.step+1 {
+				fail("space should be the next step: step %d", r.step)
+			}
+		case id == "back":
+			if r.key("\x7f"); r.step != a.step-1 {
+				fail("⌫ should be the step before: step %d", r.step)
+			}
+		case id == "p:internet":
+			r.opt("tailnet").on = true
+			if r.keys(rowKeys(r, id)...); r.opt("tailnet").on || r.opt("local").on {
+				fail("its letter should put the link back on the internet: %s", r.commandLine(false))
+			}
+		case part[0] == "k": // a type of share: its letter, or the keys of its flag
+			was := r.kind().id
+			r.keys(rowKeys(r, id)...)
+			switch {
+			case was == part[1] && (r.mode != "edit" || r.editID != "target"):
+				fail("the key of the type it already is should change what it is of: mode %q", r.mode)
+			case r.kind().id != part[1]:
+				fail("its key should make the share a %s, it is a %s: %s", part[1], r.kind().id, r.commandLine(false))
+			}
+		case id == "filter":
+			if r.key("/"); r.mode != "filter" {
+				fail("/ should filter: mode %q", r.mode)
+			}
+		case id == "cmd":
+			if r.key("$"); r.mode != "edit" || r.editID != "cmd" {
+				fail("$ should edit the command: mode %q, editing %q", r.mode, r.editID)
+			}
+		case id == "share":
+			r.key("\r")
+			if argv := r.started(); len(argv) == 0 {
+				fail("⏎ should share")
+			}
+		case id == "runhere":
+			if r.key("!"); r.action != "run" {
+				fail("! should run it here: action %q", r.action)
+			}
+		case id == "copycmd":
+			if r.key("C"); lastCopy(r) != r.commandLine(false) {
+				fail("C copied %q", r.copied)
+			}
+		case part[0] == "mesh":
+			n, _ := strconv.Atoi(part[1])
+			r.keys(strings.Split(strings.Repeat("M", n+1), "")...)
+			if lastCopy(r) != r.mesh[n].From {
+				fail("M ×%d copied %q", n+1, r.copied)
+			}
+		case part[0] == "s": // a share: its digit, and then what to do with it
+			n := -1
+			for i, sh := range r.shares {
+				if sh.ID == part[1] {
+					n = i
+				}
+			}
+			digit, sh := strconv.Itoa(n+1), r.shares[n]
+			switch part[2] {
+			case "url":
+				if r.key(digit); lastCopy(r) != sh.URL {
+					fail("%s copied %q", digit, r.copied)
+				}
+			case "open":
+				if r.keys(digit, "o"); len(r.opened) != 1 || r.opened[0] != sh.URL {
+					fail("%s o opened %q", digit, r.opened)
+				}
+			case "qr": // qrencode may not be installed: either way it is the QR code that was asked for
+				if r.keys(digit, "q"); r.mode != "overlay" && !strings.Contains(r.status, "qrencode") || r.opt("qr").on {
+					fail("%s q should show the share's QR code, not tick --qr: mode %q status %q", digit, r.mode, r.status)
+				}
+			case "stop":
+				if r.keys(digit, "x"); r.mode != "confirm" || !strings.Contains(r.prompt, dashName(sh)) {
+					fail("%s x should ask before stopping it: mode %q prompt %q", digit, r.mode, r.prompt)
+				}
+			default: // its nth link: the digit, n+1 times
+				i, _ := strconv.Atoi(part[2])
+				r.keys(strings.Split(strings.Repeat(digit, i+1), "")...)
+				if lastCopy(r) != shareLinks(sh)[i].URL {
+					fail("%s ×%d copied %q", digit, i+1, r.copied)
+				}
+			}
+		case id == "q:password:gen":
+			if r.keys("p", "\r"); len(r.opt("password").value) != 19 {
+				fail("p ⏎ should make a password up: %q", r.opt("password").value)
+			}
+		case part[0] == "q" && strings.Contains(part[1], "="): // a chip: the flag's key, until it's that value
+			name, want, _ := strings.Cut(part[1], "=")
+			o := r.opt(name)
+			for i := 0; i < 8 && !(o.on && o.value == want); i++ {
+				r.keys(optKeys(r, name)...)
+			}
+			if !o.on || o.value != want {
+				fail("its key should step to %s, got %q", want, o.value)
+			}
+		case part[0] == "q" || part[0] == "o": // an option: its flag's keys — in step 1, its row's
+			o := r.opt(part[1])
+			was := o.on
+			keys := optKeys(r, part[1])
+			if a.step == 1 {
+				keys = rowKeys(r, id)
+			}
+			r.keys(keys...)
+			if o.on == was && strings.Contains(r.status, "it used to") { // s and q explain themselves once
+				r.keys(keys...)
+			}
+			switch {
+			case o.isBool && o.on == was:
+				fail("%q should flip it", r.keyOf[o].keys)
+			case !o.isBool && optPresets[o.primary] == nil && (r.mode != "edit" || r.editID != o.primary):
+				fail("%q should ask for its value: mode %q, editing %q", r.keyOf[o].keys, r.mode, r.editID)
+			case !o.isBool && optPresets[o.primary] != nil && o.value != optPresets[o.primary][0]:
+				fail("%q should pick its first common value, got %q", r.keyOf[o].keys, o.value)
+			}
+		default:
+			fail("nothing in this test presses it: give it a key")
+		}
+	}
+}
+
+// Arrows and the wheel scroll; nothing is ever selected, and nothing on the
+// screen is drawn as a cursor.
+func TestTUIHasNoCursor(t *testing.T) {
+	r := newRig(t, 24, 90, "/tmp")
+	r.step = 3
+	r.frame()
+	cmd := r.commandLine(false)
+	for _, k := range []string{"\x1b[B", "\x1b[B", "\x1b[6~", "\x1b[A", "\x1b[C", "\x1b[D", "\t", "\x1b[Z", "\x1b[F", "\x1b[H", "\x1b[6~"} {
+		r.key(k)
+		r.frame()
+		if r.mode != "" || r.commandLine(false) != cmd || len(r.launched) != 0 || len(r.copied) != 0 {
+			t.Fatalf("%q should only scroll: mode %q, command %q", k, r.mode, r.commandLine(false))
+		}
+		if strings.Contains(r.out.String(), "\x1b[7m") {
+			t.Fatalf("after %q something is drawn in reverse video, like a cursor", k)
+		}
+	}
+	if r.scroll == 0 {
+		t.Error("PgDn should have scrolled the option list")
+	}
+	if r.key("\t"); !strings.Contains(r.status, "no cursor") {
+		t.Errorf("tab should say there's no cursor: %q", r.status)
+	}
+	// End reaches the last option, Home the top
+	r.key("\x1b[F")
+	if scr := r.frame().all(); !strings.Contains(scr, "--no-") || r.scroll == 0 {
+		t.Errorf("End should show the end of the list (scroll %d)", r.scroll)
+	}
+	if r.key("\x1b[H"); r.scroll != 0 {
+		t.Errorf("Home should go back to the top: scroll %d", r.scroll)
+	}
+	// every control shows its key beside it: on the shares screen, and in a step
+	for step, wants := range map[int][]string{
+		0: {"dashboard D", "space", "website mode", " H", "[⏎ Share]", "[! run here]", "[C copy cmd]", " 1 ", "o open · q qr · x stop", "options w"},
+		1: {" i  (•) internet", " t  ( ) tailnet", " rt [ ] swap addresses", "space ▸ 2 type of share", "[⏎ Share]"},
+		2: {" f (•) files", " o ( ) ollama", "( ) blackhole i", "⌫ back", "space ▸ 3 options"},
+	} {
+		r.step = step
+		scr := r.frame().all()
+		for _, want := range wants {
+			if !strings.Contains(scr, want) {
+				t.Errorf("step %d should show %q:\n%s", step, want, scr)
+			}
+		}
 	}
 	// a scrolled click still hits the row under the pointer
-	r.focus, r.scroll = "target", 0
+	r.step, r.scroll = lastStep, 0
 	for i := 0; i < 30; i++ {
 		r.key("\x1b[<65;10;10M") // wheel down
 	}
@@ -430,11 +676,7 @@ func TestTUIKeyboardReachesEverything(t *testing.T) {
 			target = w
 		}
 	}
-	o := r.opt(strings.TrimPrefix(target.id, "o:"))
-	if !o.isBool {
-		o = nil
-	}
-	if o != nil {
+	if o := r.opt(strings.TrimPrefix(target.id, "o:")); o.isBool {
 		was := o.on
 		r.click(target.id)
 		if o.on == was {
@@ -467,20 +709,114 @@ func TestTUIFilterNarrowsTheOptions(t *testing.T) {
 	}
 }
 
-// w is -w: the key that shows every option is the flag that opens with them.
-func TestTUIWShowsEveryOption(t *testing.T) {
+// w is -w: the key that opens the three steps is the flag that opens at them.
+func TestTUIWOpensTheThreeSteps(t *testing.T) {
 	r := newRig(t, 30, 100)
-	if !strings.Contains(r.frame().all(), "all 93 options w") {
-		t.Error("the option list should show its key")
+	if !strings.Contains(r.frame().all(), "▸ any share in three steps: platform, type of share, options w") {
+		t.Error("the shares screen should say what w opens")
 	}
 	r.key("w")
-	scr := r.frame()
-	if !r.expand || !strings.Contains(scr.all(), "▾ all") || r.index("o:persist") < 0 {
-		t.Fatalf("w should show every option: expand=%v", r.expand)
+	scr := r.frame().all()
+	if r.step != 1 || !strings.Contains(scr, "▶ 1 PLATFORM") || r.index("p:internet") < 0 || r.index("target") >= 0 {
+		t.Fatalf("w should open the steps at the first: step %d\n%s", r.step, scr)
+	}
+	r.keys(" ", "w") // folded at step 2 …
+	if r.frame(); r.step != 0 || r.index("target") < 0 || r.index("k:files") >= 0 {
+		t.Errorf("w again should show the shares: step %d", r.step)
+	}
+	if r.key("w"); r.step != 2 { // … w comes back to it
+		t.Errorf("w should come back to the step it left: step %d", r.step)
+	}
+	// and tshare -w starts there
+	if u := newTUI(newBuilder(nil), true); u.step != 1 {
+		t.Errorf("tshare -w should open at step 1, not %d", u.step)
+	}
+}
+
+// No row is spent on nothing, and nothing is said at length: one header row
+// (two in the steps: the bar, and what each step holds), no blank rows, three
+// rows under the body, and every row of a step on one line, with its key and
+// a few words that all fit in 80 columns. Nothing is on two steps.
+func TestTUIIsCompact(t *testing.T) {
+	r := newRig(t, 24, 80)
+	check := func(when string) {
+		t.Helper()
+		r.frame()
+		head := 1
+		if r.step > 0 {
+			head = 2
+		}
+		if len(r.head) != head || len(r.foot) != tuiFootRows || tuiFootRows != 3 {
+			t.Errorf("%s: %d header rows and %d footer rows; there should be %d and 3", when, len(r.head), len(r.foot), head)
+		}
+		for i, row := range r.body {
+			if strings.TrimSpace(rowText(row)) == "" {
+				t.Errorf("%s: body row %d is blank", when, i+1)
+			}
+		}
+	}
+	check("folded")
+	if r.index("q:persist") < 0 || r.index("target") < 0 {
+		t.Fatal("folded, the options people reach for are in view")
+	}
+	if got := rowText(r.body[4]); !strings.HasPrefix(got, " NEW SHARE  space to type a file") {
+		t.Errorf("the new share's heading and its target are one row: %q", got)
 	}
 	r.key("w")
-	if r.frame(); r.expand || r.index("o:persist") >= 0 {
-		t.Error("w again should fold them")
+	for r.step = 1; r.step <= 2; r.step++ { // steps 1 and 2: every row whole, at 80 columns
+		check(fmt.Sprintf("step %d", r.step))
+		for _, row := range r.body {
+			if text := rowText(row); strings.Contains(text, "…") {
+				t.Errorf("step %d: a row is cut short: %q", r.step, text)
+			}
+		}
+	}
+	r.step = lastStep
+	check("the options")
+	if r.index("q:persist") >= 0 || r.index("o:persist") < 0 || r.index("o:tailnet") >= 0 || r.index("o:upload") >= 0 {
+		t.Error("step 3 is every option that isn't a row of step 1 or 2: nothing is listed twice")
+	}
+	seen := 0
+	for _, row := range r.body {
+		for _, c := range row {
+			name, ok := strings.CutPrefix(c.id, "o:")
+			if !ok {
+				continue
+			}
+			seen++
+			o, text := r.opt(name), rowText(row)
+			if strings.Contains(text, "…") || !strings.HasSuffix(strings.TrimRight(text, " "), " "+o.short) {
+				t.Errorf("--%s should be on one line with all of %q: %q", name, o.short, text)
+			}
+			if !strings.HasPrefix(text, " "+r.keyOf[o].keys+" ") {
+				t.Errorf("--%s should start with its key: %q", name, text)
+			}
+		}
+	}
+	owned := 0
+	for _, o := range r.visibleOpts("") {
+		if stepOwned(o) {
+			owned++
+		}
+	}
+	if all := len(r.visibleOpts("")); seen != all-owned || owned < 15 {
+		t.Errorf("%d option rows in step 3, for %d options of which steps 1 and 2 have %d", seen, all, owned)
+	}
+	// a key says what it turned on, in those same few words
+	r.key("t")
+	if want := "--tailnet on · only your tailnet can open it"; r.status != want {
+		t.Errorf("status = %q, want %q", r.status, want)
+	}
+	if foot := r.frame().line(24); !strings.Contains(foot, "--tailnet on") || !strings.HasSuffix(foot, "? keys · esc quit") {
+		t.Errorf("the last line: %q", foot)
+	}
+	// no shares, a mesh message: still nothing blank
+	r.step = 0
+	r.shares, r.liveFn = nil, func() []stateRec { return nil }
+	r.mesh = []meshMsg{{From: "a1b2", Text: "hello"}}
+	check("nothing shared")
+	if got := rowText(r.body[0]); !strings.Contains(got, "SHARES") || !strings.Contains(got, "nothing shared yet") {
+		t.Errorf("no shares is one row: %q", got)
 	}
 }
 
@@ -529,12 +865,13 @@ func TestTUIStopAsksFirst(t *testing.T) {
 // window, and a too-small window says so.
 func TestTUISurvivesAnyWindowSize(t *testing.T) {
 	r := newRig(t, 30, 100, "/tmp")
-	r.expand = true
+	n := 0
 	for h := 1; h <= 40; h += 3 {
 		for w := 1; w <= 170; w += 7 {
-			r.h, r.w = h, w
+			n++
+			r.h, r.w, r.step = h, w, n%(lastStep+1) // the shares, and each step, at every size
 			scr := r.frame()
-			r.keys("\x1b[B", "\t", "-", "o", "\x1b", "p") // the finder, then a field
+			r.keys("\x1b[B", "\t", "-", "o", "\x1b", "1", "p") // scroll, the finder, a share, then a field
 			r.keys(splitKeys("a long value typed mid-resize, well past any narrow window's edge")...)
 			r.frame()
 			if w < tuiMinW || h < tuiMinH {
@@ -546,16 +883,21 @@ func TestTUISurvivesAnyWindowSize(t *testing.T) {
 			for _, rows := range [][]row{r.head, r.body, r.foot} {
 				for _, row := range rows {
 					if rowWidth(row) > w {
-						t.Fatalf("%dx%d (mode %q): a row is %d columns wide: %q", h, w, r.mode, rowWidth(row), rowText(row))
+						t.Fatalf("%dx%d (step %d, mode %q): a row is %d columns wide: %q", h, w, r.step, r.mode, rowWidth(row), rowText(row))
 					}
 				}
 			}
 			// every share keeps its buttons at every width
 			for _, sh := range testShares {
 				for _, part := range []string{":0", ":open", ":qr", ":stop"} {
-					if r.index("s:"+sh.ID+part) < 0 {
+					if r.step == 0 && r.index("s:"+sh.ID+part) < 0 {
 						t.Fatalf("%dx%d: share %s lost its %s", h, w, sh.Title, part)
 					}
+				}
+			}
+			for n := 1; n <= lastStep; n++ { // and the bar keeps its three steps
+				if r.step > 0 && r.index(fmt.Sprintf("step:%d", n)) < 0 {
+					t.Fatalf("%dx%d: the bar lost step %d", h, w, n)
 				}
 			}
 			if r.mode != "" { // leave whatever the keys opened, so sizes don't pile up state
@@ -593,13 +935,33 @@ func TestTUIWithoutATerminalPrintsEverything(t *testing.T) {
 	var b bytes.Buffer
 	newBuilder(nil).printChecklist(&b)
 	out := b.String()
-	for _, want := range []string{webSection, "--root", "--persist", "--ollama", "SECURITY FLAGS", "$ tshare"} {
+	for _, want := range []string{"1 PLATFORM — ", "2 TYPE OF SHARE — ", "3 OPTIONS — ", " i  (x) internet", " t  ( ) tailnet ", " kt [ ] trust a device ", " f    (x) files ", " o    ( ) ollama ",
+		"(x) files ", "( ) app ", "run -- <cmd>", " -da  ( ) dashboard ", " -sy⏎ ( ) syncthing ", webSection, "--root", "--persist", "--ollama", "SECURITY FLAGS", "$ tshare"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("checklist is missing %q", want)
 		}
 	}
 	if strings.Index(out, webSection) > strings.Index(out, "SECURITY FLAGS") {
 		t.Error("the website section should come first")
+	}
+	// a line an option: its key, its flag, a few words — and no blank lines
+	rows := 0
+	for _, l := range strings.Split(strings.TrimRight(out, "\n"), "\n") {
+		if strings.TrimSpace(l) == "" {
+			t.Error("the checklist has a blank line")
+		}
+		if strings.Contains(l, " [ ] -") || strings.Contains(l, " [x] -") {
+			rows++
+		}
+	}
+	if !strings.Contains(out, "\n p ") || !strings.Contains(out, "[ ] -p, --password <pw>") || !strings.Contains(out, " require a password\n") {
+		t.Errorf("a row is the key, the flag and a few words:\n%.400s", out)
+	}
+	if !strings.Contains(out, fmt.Sprintf("3 OPTIONS — %d more flags", rows)) || rows < 70 {
+		t.Errorf("%d option rows in step 3, one line each, should be the count it says:\n%.200s", rows, out)
+	}
+	if strings.Contains(out, "] -t, --tailnet") || strings.Contains(out, "] -u, --upload") {
+		t.Error("a row of step 1 or 2 shouldn't be listed again in step 3")
 	}
 	b.Reset()
 	printGlance(&b)

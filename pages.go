@@ -4,20 +4,26 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"html"
 	"html/template"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -119,12 +125,8 @@ var dirTmpl = template.Must(template.New("dir").Parse(`<!doctype html>
  {{if .AllowUp}}<button class="btn sec" onclick="document.getElementById('file').click()">⇡ upload here</button>{{end}}
 </div>
 <table>
-{{range .Entries}}<tr>
- <td><a class="f {{if .IsDir}}dir{{end}}{{if .Img}} img{{end}}" href="{{.Href}}"{{if .Img}} data-full="{{.Href}}?raw=1"{{end}}>{{.Icon}} {{.Name}}</a></td>
- <td class="dl">{{if .DlHref}}<a href="{{.DlHref}}" title="download">⬇</a>{{end}}</td>
- <td class="sz">{{.Size}}</td><td class="tm">{{.Mod}}</td>
-</tr>{{end}}
-{{if not .Entries}}<tr><td colspan="4" style="color:var(--mut)">empty folder</td></tr>{{end}}
+{{.Rows}}
+{{if not .Rows}}<tr><td colspan="4" style="color:var(--mut)">empty folder</td></tr>{{end}}
 </table>
 {{if .AllowUp}}
 <div class="drop" id="drop">drop files here or click to upload</div>
@@ -762,10 +764,15 @@ audio{width:min(680px,92vw)}
 </body></html>`))
 
 type crumb struct{ Name, Href string }
+
+// entryView is one row of a folder listing.
 type entryView struct {
-	Name, Href, DlHref, Size, Mod, Icon string
-	IsDir                               bool
-	Img                                 bool // image → eligible for the lightbox
+	Name  string
+	IsDir bool
+	Size  int64 // -1: unknown
+	Mod   time.Time
+	key   string      // the name, lower case: what the rows are sorted by
+	de    os.DirEntry // until it has been looked at (statEntries)
 }
 
 func entryIcon(name string, isDir bool) string {
@@ -796,7 +803,7 @@ func isMedia(name string) bool {
 	return false
 }
 
-func (s *share) renderDir(w *respRec, rel, abs, urlBase string) {
+func (s *share) renderDir(w *respRec, r *http.Request, rel, abs, urlBase string) {
 	if w.status != 0 { // already redirected
 		return
 	}
@@ -810,17 +817,9 @@ func (s *share) renderDir(w *respRec, rel, abs, urlBase string) {
 	var entries []entryView
 	if s.mode == "multi" && rel == "" {
 		for _, e := range s.roots {
-			ev := entryView{Name: e.Name, IsDir: e.IsDir, Icon: entryIcon(e.Name, e.IsDir), Img: !e.IsDir && isImageName(e.Name)}
-			if e.IsDir {
-				ev.Href = cur + url.PathEscape(e.Name) + "/"
-				ev.Size = "—"
-			} else {
-				ev.Href = cur + url.PathEscape(e.Name)
-				ev.DlHref = ev.Href + "?dl=1"
-				ev.Size = humanSize(e.Size)
-			}
+			ev := entryView{Name: e.Name, IsDir: e.IsDir, Size: e.Size}
 			if fi, err := os.Stat(e.Abs); err == nil {
-				ev.Mod = fi.ModTime().Format("2006-01-02 15:04")
+				ev.Mod = fi.ModTime()
 			}
 			entries = append(entries, ev)
 		}
@@ -830,33 +829,22 @@ func (s *share) renderDir(w *respRec, rel, abs, urlBase string) {
 			http.Error(w, "500 cannot list folder", http.StatusInternalServerError)
 			return
 		}
+		entries = make([]entryView, 0, len(des))
 		for _, de := range des {
-			name := de.Name()
-			if strings.HasPrefix(name, ".") {
-				continue
+			if name := de.Name(); !strings.HasPrefix(name, ".") {
+				entries = append(entries, entryView{Name: name, IsDir: de.IsDir(), de: de})
 			}
-			ev := entryView{Name: name, IsDir: de.IsDir(), Icon: entryIcon(name, de.IsDir()), Img: !de.IsDir() && isImageName(name)}
-			if de.IsDir() {
-				ev.Href = cur + url.PathEscape(name) + "/"
-				ev.Size = "—"
-			} else {
-				ev.Href = cur + url.PathEscape(name)
-				ev.DlHref = ev.Href + "?dl=1"
-				if fi, err := de.Info(); err == nil {
-					ev.Size = humanSize(fi.Size())
-				}
-			}
-			if fi, err := de.Info(); err == nil {
-				ev.Mod = fi.ModTime().Format("2006-01-02 15:04")
-			}
-			entries = append(entries, ev)
 		}
+		statEntries(entries)
+	}
+	for i := range entries {
+		entries[i].key = strings.ToLower(entries[i].Name)
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].IsDir != entries[j].IsDir {
 			return entries[i].IsDir
 		}
-		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+		return entries[i].key < entries[j].key
 	})
 
 	title := "shared files"
@@ -874,24 +862,155 @@ func (s *share) renderDir(w *respRec, rel, abs, urlBase string) {
 		title = parts[len(parts)-1]
 	}
 
-	hasImg := false
-	for _, e := range entries {
-		if e.Img {
-			hasImg = true
-			break
-		}
-	}
+	rows, hasImg := dirRows(entries, cur)
+	page := pageBufs.Get().(*bytes.Buffer)
+	page.Reset()
+	defer pageBufs.Put(page)
 	data := map[string]any{
-		"Title": title, "Crumbs": crumbs, "Entries": entries,
+		"Title": title, "Crumbs": crumbs, "Rows": rows,
 		"AllowUp": s.upDir != "" && s.mode == "dir",
 		"ZipHref": cur + "__zip", "UploadURL": cur + "__upload",
 		"Gallery": hasImg && !s.cfg.NoGallery,
 		"Abuse":   s.abuseHTML(),
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := dirTmpl.Execute(w, data); err != nil && !s.cfg.Quiet {
-		log.Printf("template: %v", err)
+	if err := dirTmpl.Execute(page, data); err != nil {
+		if !s.cfg.Quiet {
+			log.Printf("template: %v", err)
+		}
+		http.Error(w, "500 cannot list folder", http.StatusInternalServerError)
+		return
 	}
+	writePage(w, r, page.Bytes())
+}
+
+// statEntries fills in the size and time of each entry: one lstat apiece, and
+// for a big folder several at once — on a network drive each takes its time,
+// and they were the larger half of what a long listing cost.
+func statEntries(entries []entryView) {
+	stat := func(e *entryView) {
+		if fi, err := e.de.Info(); err == nil {
+			e.Size, e.Mod = fi.Size(), fi.ModTime()
+		} else {
+			e.Size = -1 // gone between the listing and the look: shown without a size
+		}
+		e.de = nil
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if len(entries) < 256 || workers < 2 {
+		for i := range entries {
+			stat(&entries[i])
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	chunk := (len(entries) + workers - 1) / workers
+	for lo := 0; lo < len(entries); lo += chunk {
+		hi := lo + chunk
+		if hi > len(entries) {
+			hi = len(entries)
+		}
+		wg.Add(1)
+		go func(part []entryView) {
+			defer wg.Done()
+			for i := range part {
+				stat(&part[i])
+			}
+		}(entries[lo:hi])
+	}
+	wg.Wait()
+}
+
+// dirRows is the listing's table rows, written out by hand: a template walks
+// every field of every row by reflection, which for a few thousand files was
+// most of the page's cost after the lstats. cur is this folder's URL, ours
+// throughout; a name is somebody else's (an upload names its own file), so it
+// is escaped as a path segment where it is part of a link and as text where
+// it is shown — exactly what the template did (TestDirRowsEscapeLikeTheTemplate).
+func dirRows(entries []entryView, cur string) (rows template.HTML, hasImg bool) {
+	var b strings.Builder
+	b.Grow(len(entries) * (2*len(cur) + 220))
+	hcur := html.EscapeString(cur)
+	for i := range entries {
+		e := &entries[i]
+		img := !e.IsDir && isImageName(e.Name)
+		hasImg = hasImg || img
+		href := hcur + html.EscapeString(url.PathEscape(e.Name))
+		b.WriteString("<tr>\n <td><a class=\"f ")
+		if e.IsDir {
+			href += "/"
+			b.WriteString("dir")
+		}
+		if img {
+			b.WriteString(" img")
+		}
+		b.WriteString("\" href=\"")
+		b.WriteString(href)
+		if img {
+			b.WriteString("\" data-full=\"")
+			b.WriteString(href)
+			b.WriteString("?raw=1")
+		}
+		b.WriteString("\">")
+		b.WriteString(entryIcon(e.Name, e.IsDir))
+		b.WriteByte(' ')
+		b.WriteString(html.EscapeString(e.Name))
+		b.WriteString("</a></td>\n <td class=\"dl\">")
+		if !e.IsDir {
+			b.WriteString("<a href=\"")
+			b.WriteString(href)
+			b.WriteString("?dl=1\" title=\"download\">⬇</a>")
+		}
+		b.WriteString("</td>\n <td class=\"sz\">")
+		switch {
+		case e.IsDir:
+			b.WriteString("—")
+		case e.Size >= 0:
+			b.WriteString(humanSize(e.Size))
+		}
+		b.WriteString("</td><td class=\"tm\">")
+		if !e.Mod.IsZero() {
+			b.WriteString(e.Mod.Format("2006-01-02 15:04"))
+		}
+		b.WriteString("</td>\n</tr>")
+	}
+	return template.HTML(b.String()), hasImg
+}
+
+var (
+	pageBufs  = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+	pageGzips = sync.Pool{New: func() any { // fastest level: a listing is repetition, which any level folds away
+		zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return zw
+	}}
+)
+
+// writePage sends a page tshare made, compressed when the visitor takes that
+// and it is big enough to matter: a listing is one link after another, each
+// with the whole secret path in it, so it packs to a twentieth — and over a
+// Funnel link every byte crosses the internet.
+func writePage(w http.ResponseWriter, r *http.Request, page []byte) {
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Add("Vary", "Accept-Encoding")
+	if len(page) < 2048 || !acceptsGzip(r) {
+		h.Set("Content-Length", strconv.Itoa(len(page)))
+		w.Write(page)
+		return
+	}
+	zb := pageBufs.Get().(*bytes.Buffer)
+	zb.Reset()
+	defer pageBufs.Put(zb)
+	zw := pageGzips.Get().(*gzip.Writer)
+	zw.Reset(zb)
+	zw.Write(page)
+	zw.Close()
+	pageGzips.Put(zw)
+	h.Set("Content-Encoding", "gzip")
+	h.Set("Content-Length", strconv.Itoa(zb.Len()))
+	w.Write(zb.Bytes())
 }
 
 func (s *share) renderInbox(w *respRec, urlBase string) {

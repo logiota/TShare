@@ -6,7 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"flag"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -36,8 +36,28 @@ func init() {
 	register(func([]string) { cmdDoctor() }, "doctor")
 }
 
+// peerHooks is what the rest of tshare tells the module for peers (peer.go), and
+// asks of it; peering is nil in a build without it.
+type peerHooks struct {
+	Also     func(*share) string // the share's address on the peer, "" for none
+	Spec     func(*share) any    // the share as a peer needs to know it
+	Start    func()              // go on with it, if there is a peer
+	Ended    func(id string)     // a share was stopped on purpose ("": every one)
+	Stopped  func(stateRec)      // somebody stopped this one here
+	Panicked func()
+	Link     func(stateRec) string // where its copy is now, "" for none
+	Check    func() (ok bool, line string)
+}
+
+var peering *peerHooks
+
 func cmdLs(args []string) {
 	recs := loadStates()
+	for i := range recs {
+		if peering != nil {
+			recs[i].Also = peering.Link(recs[i])
+		}
+	}
 	for _, a := range args {
 		if a == "--json" || a == "-json" {
 			b, _ := json.MarshalIndent(recs, "", "  ")
@@ -55,6 +75,8 @@ func cmdLs(args []string) {
 		state := "live"
 		if !recAlive(r) {
 			state = "dead"
+		} else if r.Demand != "" { // -d: asleep, waking or awake
+			state = r.Demand
 		}
 		exp := "never"
 		if !r.Expires.IsZero() {
@@ -70,75 +92,82 @@ func cmdLs(args []string) {
 		}
 		fmt.Printf("  %-8s %-6s %-6s %-5s %-9s %s\n", r.ID, r.Mode, state, dl, exp, r.URL)
 		fmt.Printf("  %-8s → %s\n", "", r.Target)
+		if p := strings.SplitN(r.CopyOf, "/", 3); len(p) == 3 {
+			fmt.Printf("  %-8s ⧉ a copy from %s (tshare peer)\n", "", p[2])
+		}
+		if r.Also != "" {
+			fmt.Printf("  %-8s ⧉ also at %s\n", "", r.Also)
+		}
+		if r.Trust != "" && r.Trust != r.URL { // --k-trust on a share: the link to show in person, while it's good
+			fmt.Printf("  %-8s 🔑 trust link: %s\n", "", r.Trust)
+		}
+		if r.Mesh != "" { // --r-trust: the address on offer, and the code to send it
+			fmt.Printf("  %-8s 📡 %s · code %s\n", "", r.Mesh, r.MeshCode)
+		}
 	}
 }
 
 func cmdRm(args []string) {
 	all := false
-	var ids []string
+	var names []string
 	for _, a := range args {
 		if a == "--all" || a == "-a" || a == "all" {
 			all = true
 		} else {
-			ids = append(ids, a)
+			names = append(names, a)
 		}
 	}
 	recs := loadStates()
-	if len(recs) == 0 {
+	var targets []stateRec
+	switch {
+	case all:
+		targets = recs
+	case len(recs) == 0:
 		fmt.Println("nothing to stop")
 		return
+	case len(names) == 0: // nothing named: the only share there is
+		var live []stateRec
+		for _, r := range recs {
+			if recAlive(r) {
+				live = append(live, r)
+			}
+		}
+		switch {
+		case len(recs) == 1:
+			targets = recs
+		case len(live) == 1:
+			targets = live
+		default:
+			log.Fatalf("tshare: %d shares — say which to stop, by id or name (or --all):\n%s", len(recs), shareLines(recs))
+		}
+	default:
+		// Every name has to mean exactly one share before any is stopped: the
+		// start of an id used to stop every share it fitted.
+		seen := map[string]bool{}
+		var errs []string
+		for _, n := range names {
+			r, err := oneShare(recs, n)
+			if err != nil {
+				errs = append(errs, err.Error())
+			} else if !seen[r.ID] {
+				seen[r.ID] = true
+				targets = append(targets, r)
+			}
+		}
+		if len(errs) > 0 {
+			log.Fatalf("tshare: nothing stopped — %s", strings.Join(errs, "\n"))
+		}
 	}
-	match := func(r stateRec) bool {
-		if all {
-			return true
-		}
-		for _, id := range ids {
-			if r.ID == id || strings.HasPrefix(r.ID, id) {
-				return true
-			}
-		}
-		return false
+	if len(targets) == 0 {
+		fmt.Println("nothing to stop")
 	}
-	n := 0
-	for _, r := range recs {
-		if !match(r) {
-			continue
-		}
-		n++
-		killed := false
-		if recAlive(r) { // never signal a pid the kernel reused after a reboot
-			syscall.Kill(r.PID, syscall.SIGTERM)
-			for i := 0; i < 30 && pidAlive(r.PID); i++ {
-				time.Sleep(100 * time.Millisecond)
-			}
-			if pidAlive(r.PID) {
-				syscall.Kill(r.PID, syscall.SIGKILL)
-				killed = true
-			}
-		}
-		// belt & braces: remove funnel mount + state even if process is gone;
-		// reap owned managed servers (run/host/room) if the share died uncleanly.
-		// A share we just SIGKILLed never ran its own cleanup, and its pid can
-		// still read as alive for a moment — so `killed` decides, not a re-probe.
-		dead := killed || !recAlive(r)
-		if dead {
-			reapProcs(r.Procs, syscall.SIGTERM)
-		}
-		if !r.Local {
-			c := &config{Tailnet: r.Tailnet, HTTPSPort: r.HTTPSPort}
-			tsUnmount(c, r.Token)
-			if r.RootMount && dead {
-				tsUnmount(c, "")
-			}
-		}
-		os.Remove(stateFile(r.ID))
-		os.Remove(persistFile(r.ID))
-		os.Remove(filepath.Join(ctlDir(), r.ID+".sock"))
-		fmt.Printf("  ✓ stopped %s (%s)\n", r.ID, r.URL)
-	}
+	stopShares(targets)
 	// rm all: also sweep every resume record and stale control socket, so the
 	// keepalive/resume loop can't resurrect any of them 60s later.
 	if all {
+		if peering != nil {
+			peering.Ended("")
+		}
 		if des, err := os.ReadDir(persistDir()); err == nil {
 			for _, de := range des {
 				os.Remove(filepath.Join(persistDir(), de.Name()))
@@ -150,9 +179,202 @@ func cmdRm(args []string) {
 			}
 		}
 	}
-	if n == 0 {
-		fmt.Println("no matching share id — see: tshare ls")
+}
+
+// stopShares stops shares side by side: all are asked to stop at once and
+// waited for together, so ten take as long as one, and each is looked at
+// every few milliseconds (a fixed tenth of a second apiece was most of what
+// `tshare rm` cost). What a share left behind is then cleared one after the
+// other: Tailscale's configuration is changed by one command at a time.
+func stopShares(targets []stateRec) {
+	asked := make([]bool, len(targets))
+	killed := make([]bool, len(targets))
+	for i, r := range targets {
+		if recAlive(r) { // never signal a pid the kernel reused after a reboot
+			asked[i] = syscall.Kill(r.PID, syscall.SIGTERM) == nil
+		}
 	}
+	running := func() bool {
+		for i, r := range targets {
+			if asked[i] && pidAlive(r.PID) {
+				return true
+			}
+		}
+		return false
+	}
+	// Each share has three seconds, as it had when they were stopped one after
+	// another — and a little more for each one that lets go of a mount beside
+	// it, since Tailscale takes those in turn.
+	wait := 3 * time.Second
+	for _, r := range targets {
+		if !r.Local {
+			wait += 300 * time.Millisecond
+		}
+	}
+	deadline := time.Now().Add(wait)
+	for delay := 2 * time.Millisecond; running() && time.Now().Before(deadline); {
+		time.Sleep(delay)
+		if delay < 50*time.Millisecond {
+			delay *= 2
+		}
+	}
+	for i, r := range targets {
+		if asked[i] && pidAlive(r.PID) {
+			syscall.Kill(r.PID, syscall.SIGKILL)
+			killed[i] = true
+		}
+	}
+	// A share that stopped when asked took its own mount down. Tailscale is
+	// asked once whether each did (several shares letting go at the same
+	// moment can get in each other's way there) and only a mount that is
+	// still up is taken down from here: one question, where there used to be
+	// a second unmount for every share.
+	var mounted map[string]string
+	known := false
+	for i, r := range targets {
+		if !r.Local && asked[i] && !killed[i] {
+			mounted, known = tsMounted(&config{})
+			break
+		}
+	}
+	for i, r := range targets {
+		// belt & braces: remove funnel mount + state even if process is gone;
+		// reap owned managed servers (run/host/room) if the share died uncleanly.
+		// A share we just SIGKILLed never ran its own cleanup, and its pid can
+		// still read as alive for a moment — so `killed` decides, not a re-probe.
+		dead := killed[i] || !recAlive(r)
+		if dead {
+			reapProcs(r.Procs, syscall.SIGTERM)
+		}
+		// A share that was dead already, or that had to be killed, took
+		// nothing down; and where Tailscale couldn't be asked, nothing is known.
+		if !r.Local {
+			port := strconv.Itoa(r.HTTPSPort)
+			tidied := asked[i] && !killed[i] && known
+			c := &config{Tailnet: r.Tailnet, HTTPSPort: r.HTTPSPort}
+			if _, up := mounted[port+"/"+r.Token]; up || !tidied {
+				tsUnmount(c, r.Token)
+			}
+			if r.RootMount && dead {
+				if !known {
+					mounted, known = tsMounted(&config{})
+				}
+				// the guard may have the root again already: that stays
+				if to, up := mounted[port+"/"]; !known || up && !isGuard(r.HTTPSPort, to) {
+					tsUnmount(c, "")
+				}
+			}
+		}
+		os.Remove(stateFile(r.ID))
+		os.Remove(persistFile(r.ID))
+		os.Remove(filepath.Join(ctlDir(), r.ID+".sock"))
+		os.Remove(sideDoorOf(r.ID))
+		fmt.Printf("  ✓ stopped %s (%s)\n", r.ID, r.URL)
+		if peering != nil {
+			peering.Ended(r.ID)
+			peering.Stopped(r)
+		}
+	}
+	// The last share to go gives the root of the node back (the guard, in
+	// silence.go) — unless it was killed, or Tailscale didn't let it.
+	ports := map[int]bool{}
+	for _, r := range targets {
+		if !r.Local && !ports[r.HTTPSPort] {
+			ports[r.HTTPSPort] = true
+			releaseGuard(&config{Tailnet: r.Tailnet, HTTPSPort: r.HTTPSPort}, mounted, known)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// which share a command is about
+
+// matchShares is the shares that arg names: by id, or by what they share (a
+// file's name, a folder's, an app's). An id or a name in full wins; otherwise
+// every share arg is the start of — of its id as written, of its name in any
+// case.
+func matchShares(recs []stateRec, arg string) []stateRec {
+	if arg == "" {
+		return nil
+	}
+	low := strings.ToLower(arg)
+	var exact, starts []stateRec
+	for _, r := range recs {
+		if r.ID == arg { // an id is one share, whatever another one is called
+			return []stateRec{r}
+		}
+	}
+	for _, r := range recs {
+		name := strings.ToLower(r.Title)
+		switch {
+		case name == low:
+			exact = append(exact, r)
+		case strings.HasPrefix(r.ID, arg) || strings.HasPrefix(name, low):
+			starts = append(starts, r)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	return starts
+}
+
+// shareLines lists shares one to a line, for "which one?".
+func shareLines(recs []stateRec) string {
+	var b strings.Builder
+	for _, r := range recs {
+		what := r.Title
+		if what == "" {
+			what = r.Target
+		}
+		if !recAlive(r) {
+			what += "  (dead)"
+		}
+		fmt.Fprintf(&b, "  %-8s %-6s %s\n", r.ID, r.Mode, what)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// oneShare is the one share among recs that arg names, or what to say when it
+// names none or several.
+func oneShare(recs []stateRec, arg string) (stateRec, error) {
+	switch m := matchShares(recs, arg); {
+	case len(m) == 1:
+		return m[0], nil
+	case len(m) > 1:
+		return stateRec{}, fmt.Errorf("%q could be any of %d shares — say more of its id or its name:\n%s", arg, len(m), shareLines(m))
+	case len(recs) == 0:
+		return stateRec{}, fmt.Errorf("no share is called %q: none is running (start one: tshare <path>)", arg)
+	}
+	return stateRec{}, fmt.Errorf("no share is called %q. There %s:\n%s", arg, plural(len(recs), "is", "are"), shareLines(recs))
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+// theShare is the running share a command is about, and the rest of its
+// arguments. The first argument names it, by id or by what it shares; with
+// one share running it needn't be named at all. rest says whether an argument
+// that names no share can be the first of the rest: `tshare extend 2d`.
+func theShare(args []string, rest func(string) bool) (stateRec, []string, error) {
+	recs := liveShares()
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		if len(matchShares(recs, args[0])) > 0 || rest == nil || !rest(args[0]) {
+			r, err := oneShare(recs, args[0])
+			return r, args[1:], err
+		}
+	}
+	switch len(recs) {
+	case 1:
+		return recs[0], args, nil
+	case 0:
+		return stateRec{}, nil, errors.New("no share is running (start one: tshare <path>)")
+	}
+	return stateRec{}, nil, fmt.Errorf("%d shares are running — say which, by id or name:\n%s", len(recs), shareLines(recs))
 }
 
 // reapProcs stops managed servers recorded in a share's state: kill each
@@ -171,10 +393,17 @@ func reapProcs(procs []procRec, sig syscall.Signal) {
 // drain), tear down every funnel mount, and wipe all local state — share
 // records, resume/persist records and control sockets — so no token survives.
 func cmdPanic() {
+	if peering != nil {
+		peering.Panicked() // first, or it starts again what is killed here
+	}
 	recs := loadStates()
+	guards := map[int]*config{} // where the root may be left with a guard that is gone
 	for _, r := range recs {
 		if recAlive(r) {
 			syscall.Kill(r.PID, syscall.SIGKILL) // no waiting — this is a panic
+		}
+		if r.Guard {
+			guards[r.HTTPSPort] = &config{Tailnet: r.Tailnet, HTTPSPort: r.HTTPSPort}
 		}
 		// SIGKILL means the share's own cleanup never ran: reap owned managed
 		// servers (process groups / tmux windows) and the funnel ROOT mount too.
@@ -188,6 +417,7 @@ func cmdPanic() {
 		os.Remove(stateFile(r.ID))
 		os.Remove(persistFile(r.ID))
 		os.Remove(filepath.Join(ctlDir(), r.ID+".sock"))
+		os.Remove(sideDoorOf(r.ID))
 	}
 	// belt & braces: clear any orphaned records/sockets left by crashed shares.
 	wipeDir := func(dir string) {
@@ -198,6 +428,12 @@ func cmdPanic() {
 		}
 	}
 	wipeDir(stateDir())
+	if peering != nil {
+		peering.Ended("")
+	}
+	for _, c := range guards {
+		releaseGuard(c, nil, false)
+	}
 	wipeDir(persistDir())
 	wipeDir(ctlDir())
 	fmt.Printf("  ✓ panic: killed %d share(s), unmounted funnels, wiped all tokens & state\n", len(recs))
@@ -207,18 +443,20 @@ func cmdPanic() {
 // the time remaining (the default); pass a duration to add that instead.
 // A share with no expiry ("never") is already immortal, so it's a no-op.
 func cmdExtend(args []string) {
-	if len(args) == 0 {
-		fmt.Println("usage: tshare extend <id> [duration]   (no duration = double the time left)")
-		return
+	r, rest, err := theShare(args, func(a string) bool { d, err := parseDuration(a); return err == nil && d > 0 })
+	if err != nil {
+		log.Fatalf("tshare: %v", err)
 	}
-	id := resolveID(args[0])
-	form := url.Values{}
-	if len(args) >= 2 && strings.TrimSpace(args[1]) != "" {
-		form.Set("extend", args[1]) // add this much
-	} else {
-		form.Set("extend", "double") // default: double remaining
+	form := url.Values{"extend": {"double"}} // no time given: double what's left
+	if len(rest) > 0 && strings.TrimSpace(rest[0]) != "" {
+		form.Set("extend", rest[0])
 	}
-	client, err := ctlClient(id)
+	postChanges(r, form)
+}
+
+// postChanges asks a running share, over its control socket, to change.
+func postChanges(r stateRec, form url.Values) {
+	client, err := ctlClient(r.ID)
 	if err != nil {
 		log.Fatalf("tshare: %v", err)
 	}
@@ -235,12 +473,16 @@ func cmdExtend(args []string) {
 	var out struct {
 		Changed []string `json:"changed"`
 	}
-	if json.Unmarshal(b, &out) == nil && len(out.Changed) > 0 {
-		for _, ch := range out.Changed {
-			fmt.Printf("  ✓ %s\n", ch)
-		}
-	} else {
+	if json.Unmarshal(b, &out) != nil || len(out.Changed) == 0 {
 		fmt.Println(strings.TrimSpace(string(b)))
+		return
+	}
+	what := r.ID // the share may not have been named: say which it was
+	if r.Title != "" {
+		what = r.Title + " (" + r.ID + ")"
+	}
+	for _, ch := range out.Changed {
+		fmt.Printf("  ✓ %s: %s\n", what, ch)
 	}
 }
 
@@ -282,6 +524,18 @@ func cmdDoctor() {
 	} else {
 		fmt.Printf("no\n    %s\n    → enable the funnel attribute: https://tailscale.com/kb/1223/funnel\n",
 			strings.TrimSpace(string(out)))
+	}
+
+	for _, l := range portLines() {
+		fmt.Printf("  %s %s\n", okm(l.ok), l.text)
+	}
+	if n := len(loadBans()); n > 0 {
+		fmt.Printf("  ✓ banned: %d %s (tshare ban)\n", n, plural(n, "address or range", "addresses and ranges"))
+	}
+	if peering != nil {
+		if ok, line := peering.Check(); line != "" {
+			fmt.Printf("  %s %s\n", okm(ok), line)
+		}
 	}
 
 	// A funnel link is only truly public if the *.ts.net name resolves on the
@@ -375,53 +629,10 @@ func (s *share) ctlServe() {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		var changed []string
-		if r.Form.Has("password") {
-			s.mu.Lock()
-			s.password = r.Form.Get("password")
-			s.mu.Unlock()
-			if r.Form.Get("password") == "" {
-				changed = append(changed, "password cleared")
-			} else {
-				changed = append(changed, "password updated")
-			}
-		}
-		if r.Form.Has("expires") {
-			d, err := parseDuration(r.Form.Get("expires"))
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			s.mu.Lock()
-			if d == 0 {
-				s.expiresAt = time.Time{}
-				changed = append(changed, "expiry removed")
-			} else {
-				s.expiresAt = time.Now().Add(d)
-				changed = append(changed, "expires "+s.expiresAt.Format("Jan 2 15:04"))
-			}
-			s.mu.Unlock()
-		}
-		if r.Form.Has("extend") {
-			note, err := s.doExtend(r.Form.Get("extend"))
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			changed = append(changed, note)
-		}
-		if r.Form.Has("max") {
-			n, err := strconv.ParseInt(r.Form.Get("max"), 10, 64)
-			if err != nil || n < 0 {
-				http.Error(w, "max must be a non-negative integer", http.StatusBadRequest)
-				return
-			}
-			s.maxDL.Store(n)
-			changed = append(changed, fmt.Sprintf("max downloads → %d", n))
-		}
-		s.updateState() // after releasing s.mu (lock order: stateMu → mu)
-		if len(changed) > 0 {
-			s.rePersist() // a new deadline must survive the next restart too
+		changed, err := s.applyChanges(r.Form)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 		if !s.cfg.Quiet && len(changed) > 0 {
 			log.Printf("⚙ settings changed: %s", strings.Join(changed, "; "))
@@ -430,6 +641,10 @@ func (s *share) ctlServe() {
 		b, _ := json.Marshal(map[string]any{"ok": true, "changed": changed})
 		w.Write(b)
 	})
+	if peering != nil {
+		mux.HandleFunc("/copy", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(peering.Spec(s)) })
+	}
+	mux.HandleFunc("/guest", ctlGuest) // does this visitor hold a link of ours? (bans.go)
 	// local unix socket, but a header timeout still keeps a wedged client
 	// from pinning a goroutine forever
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
@@ -437,19 +652,11 @@ func (s *share) ctlServe() {
 }
 
 // resolveID expands a (possibly prefix) id to a known share id.
-func resolveID(id string) string {
-	for _, r := range loadStates() {
-		if r.ID == id || strings.HasPrefix(r.ID, id) {
-			return r.ID
-		}
-	}
-	return id
-}
 
 func ctlClient(id string) (*http.Client, error) {
 	sock := filepath.Join(ctlDir(), id+".sock")
 	if _, err := os.Stat(sock); err != nil {
-		return nil, fmt.Errorf("share %q has no control socket here — is it running? (tshare ls)", id)
+		return nil, fmt.Errorf("share %s can't be changed from here: its control socket is gone (tshare ls)", id)
 	}
 	return &http.Client{
 		Timeout: 5 * time.Second,
@@ -463,70 +670,151 @@ func ctlClient(id string) (*http.Client, error) {
 }
 
 func cmdSet(args []string) {
-	if len(args) == 0 {
-		fmt.Println("usage: tshare set <id> [-p password] [-e duration|never] [-n max-downloads]")
-		return
+	r, rest, err := theShare(args, nil)
+	if err != nil {
+		log.Fatalf("tshare: %v", err)
 	}
-	id := resolveID(args[0])
-	fs := flag.NewFlagSet("set", flag.ExitOnError)
-	pw := fs.String("p", "", "")
-	fs.StringVar(pw, "password", "", "")
-	exp := fs.String("e", "", "")
-	fs.StringVar(exp, "expires", "", "")
-	max := fs.String("n", "", "")
-	fs.StringVar(max, "max", "", "")
-	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: tshare set <id> [-p password] [-e duration|never] [-n max-downloads]")
+	form, err := parseChanges(rest, false)
+	if err != nil {
+		log.Fatalf("tshare: %v", err)
 	}
-	fs.Parse(args[1:])
-	form := url.Values{}
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "p", "password":
-			form.Set("password", *pw)
-		case "e", "expires":
-			form.Set("expires", *exp)
-		case "n", "max":
-			form.Set("max", *max)
-		}
-	})
 	if len(form) == 0 {
-		fmt.Println("nothing to change — pass -p, -e and/or -n")
-		return
+		log.Fatalf("tshare: nothing to change. tshare set [share] %s", changeWords)
 	}
-	client, err := ctlClient(id)
-	if err != nil {
-		log.Fatalf("tshare: %v", err)
-	}
-	resp, err := client.Post("http://tshare/set", "application/x-www-form-urlencoded",
-		strings.NewReader(form.Encode()))
-	if err != nil {
-		log.Fatalf("tshare: %v", err)
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		log.Fatalf("tshare: %s", strings.TrimSpace(string(b)))
-	}
-	var out struct {
-		Changed []string `json:"changed"`
-	}
-	if json.Unmarshal(b, &out) == nil && len(out.Changed) > 0 {
-		for _, ch := range out.Changed {
-			fmt.Printf("  ✓ %s\n", ch)
+	postChanges(r, form)
+}
+
+// changeWords is what can be changed while a share runs. It is the same
+// wherever it is typed: after `tshare set`, or at the share itself.
+const changeWords = "-p <password> · --no-password · -e <time|never> · -x [time] · -n <downloads>"
+
+// parseChanges reads those words into the form a share's control socket
+// takes. typed: at the share itself, where `x` and `extend` need no dash.
+func parseChanges(args []string, typed bool) (url.Values, error) {
+	form := url.Values{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, val, hasVal := strings.Cut(a, "=")
+		dashed := strings.HasPrefix(name, "-")
+		name = strings.TrimLeft(name, "-")
+		value := func() (string, error) {
+			if hasVal {
+				return val, nil
+			}
+			if i+1 < len(args) {
+				i++
+				return args[i], nil
+			}
+			return "", fmt.Errorf("%s needs a value", a)
 		}
-	} else {
-		fmt.Println(strings.TrimSpace(string(b)))
+		var err error
+		var v string
+		switch {
+		case dashed && (name == "p" || name == "password"):
+			if v, err = value(); err == nil {
+				form.Set("password", v)
+			}
+		case dashed && name == "no-password":
+			form.Set("password", "")
+		case dashed && (name == "e" || name == "expires"):
+			if v, err = value(); err == nil {
+				form.Set("expires", v)
+			}
+		case dashed && (name == "n" || name == "max"):
+			if v, err = value(); err == nil {
+				form.Set("max", v)
+			}
+		case (dashed || typed) && (name == "x" || name == "extend"):
+			v = "double" // no time given: double what's left
+			if hasVal {
+				v = val
+			} else if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				v = args[i]
+			}
+			form.Set("extend", v)
+		default:
+			err = fmt.Errorf("%q can't be changed while a share runs. What can: %s", a, changeWords)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
+	if form.Has("extend") && form.Has("expires") {
+		return nil, errors.New("-e sets the time that's left and -x adds to it: give one of them")
+	}
+	return form, nil
+}
+
+// applyChanges makes the changes a form asks for, all of them or none:
+// everything is checked before anything is changed.
+func (s *share) applyChanges(form url.Values) ([]string, error) {
+	var (
+		expires time.Duration
+		max     int64
+		err     error
+		changed []string
+	)
+	if form.Has("expires") {
+		if expires, err = parseDuration(form.Get("expires")); err != nil {
+			return nil, fmt.Errorf("-e: %v", err)
+		}
+	}
+	if form.Has("max") {
+		if max, err = strconv.ParseInt(form.Get("max"), 10, 64); err != nil || max < 0 {
+			return nil, errors.New("-n takes a number of downloads (0: no limit)")
+		}
+	}
+	if form.Has("extend") { // the one change that can still fail: first, so that nothing is half done
+		note, err := s.doExtend(form.Get("extend"))
+		if err != nil {
+			return nil, err
+		}
+		changed = append(changed, note)
+	}
+	if form.Has("password") {
+		pw := form.Get("password")
+		s.mu.Lock()
+		s.password = pw
+		s.mu.Unlock()
+		if pw == "" {
+			changed = append(changed, "password cleared")
+		} else {
+			changed = append(changed, "password updated")
+		}
+	}
+	if form.Has("expires") {
+		s.mu.Lock()
+		if expires == 0 {
+			s.expiresAt = time.Time{}
+			changed = append(changed, "never expires")
+		} else {
+			s.expiresAt = time.Now().Add(expires)
+			changed = append(changed, "expires "+s.expiresAt.Format("Jan 2 15:04"))
+		}
+		s.mu.Unlock()
+	}
+	if form.Has("max") {
+		s.maxDL.Store(max)
+		if max == 0 {
+			changed = append(changed, "no download limit")
+		} else {
+			changed = append(changed, fmt.Sprintf("stops after %d downloads", max))
+		}
+	}
+	s.updateState() // after releasing s.mu (lock order: stateMu → mu)
+	if len(changed) > 0 {
+		s.rePersist() // a new deadline must survive the next restart too
+	}
+	return changed, nil
 }
 
 func cmdInfo(args []string) {
-	if len(args) == 0 {
-		fmt.Println("usage: tshare info <id>")
-		return
+	r, _, err := theShare(args, nil)
+	if err != nil {
+		log.Fatalf("tshare: %v", err)
 	}
-	id := resolveID(args[0])
-	client, err := ctlClient(id)
+	client, err := ctlClient(r.ID)
 	if err != nil {
 		log.Fatalf("tshare: %v", err)
 	}
@@ -543,8 +831,6 @@ func cmdInfo(args []string) {
 // interactive: change options on a running foreground share by typing them
 
 func (s *share) repl() {
-	fmt.Fprintln(os.Stderr, "  ⌨  live controls — type options to change them, e.g.:")
-	fmt.Fprintln(os.Stderr, "       -p secret   -e 2d   -n 5   --no-password   info   stop")
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -555,17 +841,11 @@ func (s *share) repl() {
 			s.trigger("typed stop")
 			return
 		case "help", "?":
-			fmt.Fprintln(os.Stderr, "  options: -p <pw> | --no-password | -e <dur|never> | -x [dur] | -n <N> | info | stop")
+			fmt.Fprintln(os.Stderr, "  "+changeWords+" · info · stop")
 		case "info":
 			fmt.Fprintf(os.Stderr, "  ↳ %d downloads · %d uploads · %d viewing · expires %s\n",
 				s.dl.Load(), s.upCount.Load(), s.viewers.Load(), s.expiresLabel())
-		case "-x", "x", "extend":
-			s.replExtend("")
 		default:
-			if f := strings.Fields(line); len(f) == 2 && (f[0] == "-x" || f[0] == "x" || f[0] == "extend") {
-				s.replExtend(f[1])
-				continue
-			}
 			s.applyOptionLine(line)
 		}
 	}
@@ -573,15 +853,6 @@ func (s *share) repl() {
 
 // replExtend handles the live `-x [dur]` control: double the remaining time,
 // or add an explicit duration.
-func (s *share) replExtend(spec string) {
-	note, err := s.doExtend(spec)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "  ? %v\n", err)
-		return
-	}
-	s.updateState()
-	fmt.Fprintf(os.Stderr, "  ⚙ %s\n", note)
-}
 
 // abuseHTML returns the small-font notice for share pages, or "" when neither
 // --abuse-contact nor --legal is set. Two opt-in flavours:
@@ -633,60 +904,17 @@ func (s *share) expiresLabel() string {
 
 // applyOptionLine parses a line of flags and applies them to the live share.
 func (s *share) applyOptionLine(line string) {
-	fs := flag.NewFlagSet("live", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	pw := fs.String("p", "\x00", "")
-	fs.StringVar(pw, "password", "\x00", "")
-	noPw := fs.Bool("no-password", false, "")
-	exp := fs.String("e", "\x00", "")
-	fs.StringVar(exp, "expires", "\x00", "")
-	maxs := fs.String("n", "\x00", "")
-	fs.StringVar(maxs, "max", "\x00", "")
-	if err := fs.Parse(shellSplit(line)); err != nil {
+	form, err := parseChanges(shellSplit(line), true)
+	if err == nil && len(form) == 0 {
+		err = errors.New("nothing to change")
+	}
+	var changed []string
+	if err == nil {
+		changed, err = s.applyChanges(form)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "  ? %v (try: help)\n", err)
 		return
 	}
-	var changed []string
-	if *noPw {
-		s.mu.Lock()
-		s.password = ""
-		s.mu.Unlock()
-		changed = append(changed, "password cleared")
-	} else if *pw != "\x00" {
-		s.mu.Lock()
-		s.password = *pw
-		s.mu.Unlock()
-		changed = append(changed, "password updated")
-	}
-	if *exp != "\x00" {
-		d, err := parseDuration(*exp)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "  ? bad duration %q\n", *exp)
-			return
-		}
-		s.mu.Lock()
-		if d == 0 {
-			s.expiresAt = time.Time{}
-		} else {
-			s.expiresAt = time.Now().Add(d)
-		}
-		s.mu.Unlock()
-		changed = append(changed, "expiry "+s.expiresLabel())
-	}
-	if *maxs != "\x00" {
-		n, err := strconv.ParseInt(*maxs, 10, 64)
-		if err != nil || n < 0 {
-			fmt.Fprintln(os.Stderr, "  ? -n needs a non-negative integer")
-			return
-		}
-		s.maxDL.Store(n)
-		changed = append(changed, fmt.Sprintf("max-dl → %d", n))
-	}
-	if len(changed) == 0 {
-		fmt.Fprintln(os.Stderr, "  ? nothing changed (try: help)")
-		return
-	}
-	s.updateState()
-	s.rePersist() // a new deadline must survive the next restart too
 	fmt.Fprintf(os.Stderr, "  ⚙ %s\n", strings.Join(changed, "; "))
 }

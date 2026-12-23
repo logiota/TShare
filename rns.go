@@ -10,7 +10,7 @@ package main
 // the part that reads as tshare.
 //
 // One machine runs at most one node: `tshare rns listen`. Everything else that
-// wants the mesh (send, put, a share's --notify-rns) asks it over a private
+// wants the mesh (send, put, a share's --r-notify) asks it over a private
 // socket, and only when it isn't running starts a short-lived node of its own.
 
 import (
@@ -37,7 +37,7 @@ import (
 )
 
 func init() {
-	register(cmdRNS, "rns")
+	register(cmdRNS, "rns", "r")
 	rnsCheck = checkRNSFlags
 	shareStarted = append(shareStarted, rnsShareStarted)
 }
@@ -169,19 +169,31 @@ func (c *rnsConfig) flags(fs *flag.FlagSet) {
 	fs.BoolVar(&c.noNotify, "no-notify", c.noNotify, "")
 }
 
-const rnsUsage = `tshare rns — text, alerts and small files over Reticulum
+const rnsUsage = `tshare r — text, alerts and small files over Reticulum   (tshare rns is the same)
 
-  tshare rns                        your address (made on first use), and announce it
-  tshare rns listen [-b]            receive messages: printed, notified, files to the inbox
-      --control <addr,...>          these addresses may text: ls, stop <id>, extend <id> [dur]
+  tshare r                          your address (made on first use), and announce it
+  tshare r listen [-b]              receive messages: printed, notified, files to the inbox
+      --control <who,...>           these may text: ls, stop <id>, extend <id> [dur]
       --page                        serve your shares as a NomadNet page (anyone on the mesh
                                     who browses to you sees the links: add --page-allow)
-      --page-allow <addr,...>       only these identities may read the page
+      --page-allow <who,...>        only these may read the page; "trusted" is everyone you trust
       --inbox <dir>                 where received files go (default ~/.tshare/rns/inbox)
-  tshare rns send <addr> <text…>    send a message (--title t, --wait 60s)
-  tshare rns put <addr> <file>      send a file (up to 1 MB) as an LXMF attachment
-  tshare rns peers                  addresses heard, with their names
-  tshare rns stop                   stop the listener
+  tshare r send <who> <text…>       send a message (--title t, --wait 60s)
+  tshare r put <who> <file>         send a file (up to 1 MB) as an LXMF attachment
+  tshare r peers                    addresses heard, with their names
+  tshare r stop                     stop the listener
+
+Trust, swapped in person (<who> is an address, an lxma:// link, or a trusted name):
+  tshare r trust [limit]            show your address as a QR code, and a six-digit code;
+                                    whoever sends you that code is trusted from then on.
+                                    limit: uses and/or time, like 1x, 10m, "1d,5x" (default 1x,10m)
+      --name n                      what to call them (default: the name they announce)
+      --control                     …and let them text ls, stop, extend
+      --no-qr                       don't draw the QR code
+  tshare r trust <who> <code>       the other side: trust them, and send the code you saw
+  tshare r trust <who>              trust an address you already know (scanned, or read out)
+  tshare r trusted                  who you trust
+  tshare r untrust <name|address>   stop trusting them
 
 Where it connects (flags, or the same keys in ~/.tshare/rns/config):
   --rnsd auto|yes|no                a local rnsd's shared instance (default: auto, used when
@@ -192,8 +204,9 @@ Where it connects (flags, or the same keys in ~/.tshare/rns/config):
   --name "…"                        the name others see (default: tshare on <host>)
   --stamp-cost n --enforce-stamps   ask senders for proof of work; refuse messages without it
 
-On a share:  tshare --notify-rns <addr> …   alerts as messages
-             tshare --rns-to <addr> …       message the link (and password)
+On a share:  tshare --r-notify <who> …    alerts as messages
+             tshare --r-send <who> …      message the link (and password)
+             tshare --r-trust [limit] …   offer the swap; whoever takes it gets the link
 `
 
 // ---------------------------------------------------------------------------
@@ -308,6 +321,15 @@ type rnsSession struct {
 	node *rnsNode
 	lx   *lxmfRouter
 	page *rnsDest
+
+	// rns_trust.go: the trusted addresses (re-read when the file changes),
+	// and the offer to trust the next one that sends the code
+	trustMu  sync.Mutex
+	trust    map[string]trustRec
+	trustAt  time.Time
+	trustMod time.Time
+	swapMu   sync.Mutex
+	swap     *rnsSwap
 }
 
 func openSession(c *rnsConfig, inbound bool) (*rnsSession, error) {
@@ -362,6 +384,7 @@ func openSession(c *rnsConfig, inbound bool) (*rnsSession, error) {
 		return fail(fmt.Errorf("--rnsd %q: auto, yes or no", c.rnsd))
 	}
 	loadKnown(n)
+	pinTrusted(n)
 	s := &rnsSession{cfg: c, id: id, node: n}
 	s.lx = newLXMF(n, id, c.name, c.stampCost, c.enforce, inbound)
 	return s, nil
@@ -507,6 +530,11 @@ type nodeReq struct {
 	Text  string   `json:"text,omitempty"`
 	Files []string `json:"files,omitempty"`
 	Wait  float64  `json:"wait,omitempty"`
+	// trust-open, trust-poll
+	Limit   string `json:"limit,omitempty"`
+	Name    string `json:"name,omitempty"`
+	Control bool   `json:"control,omitempty"`
+	Since   int    `json:"since,omitempty"`
 }
 
 type nodeResp struct {
@@ -516,6 +544,12 @@ type nodeResp struct {
 	Address    string   `json:"address,omitempty"`
 	Name       string   `json:"name,omitempty"`
 	Interfaces []string `json:"interfaces,omitempty"`
+	// trust-open, trust-poll
+	Code   string       `json:"code,omitempty"`
+	Lxma   string       `json:"lxma,omitempty"`
+	Events []trustEvent `json:"events,omitempty"`
+	Open   bool         `json:"open,omitempty"`
+	Why    string       `json:"why,omitempty"`
 }
 
 func askNode(req nodeReq, timeout time.Duration) (*nodeResp, error) {
@@ -590,15 +624,36 @@ func (s *rnsSession) handle(req nodeReq, quit func()) nodeResp {
 	case "quit":
 		go quit()
 		return nodeResp{OK: true}
+	case "trust-open":
+		sw, err := s.openSwap(req.Limit, req.Name, req.Control)
+		if err != nil {
+			return nodeResp{Error: err.Error()}
+		}
+		s.lx.announce()
+		fmt.Printf("        offering trust to whoever sends the code (%s)\n", sw.offer.limit)
+		return nodeResp{OK: true, Code: sw.code, Address: s.address(), Lxma: lxmaURI(s.id)}
+	case "trust-poll", "trust-close":
+		s.swapMu.Lock()
+		sw := s.swap
+		s.swapMu.Unlock()
+		if sw == nil {
+			return nodeResp{OK: true, Why: "no offer is open"}
+		}
+		if req.Op == "trust-close" {
+			sw.offer.end("it was withdrawn")
+		}
+		evs, open, why := sw.state(req.Since)
+		return nodeResp{OK: true, Events: evs, Open: open, Why: why}
 	}
 	return nodeResp{Error: "unknown request " + req.Op}
 }
 
 func (s *rnsSession) sendMessage(req nodeReq) (string, error) {
-	to, err := parseAddr(req.To)
+	who, err := rnsWho(req.To)
 	if err != nil {
 		return "", err
 	}
+	to, _ := parseAddr(who)
 	var fields mpMap
 	if len(req.Files) > 0 {
 		var atts []any
@@ -661,13 +716,17 @@ func cmdRNS(args []string) {
 	if err != nil {
 		log.Fatalf("tshare: %v", err)
 	}
+	ownName := c.name
 	fs := flag.NewFlagSet("rns "+sub, flag.ExitOnError)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, rnsUsage) }
 	c.flags(fs)
 	var title string
 	var wait time.Duration
-	var bg bool
+	var bg, control, noQR bool
 	switch sub {
+	case "trust":
+		fs.BoolVar(&control, "control", false, "")
+		fs.BoolVar(&noQR, "no-qr", false, "")
 	case "listen":
 		fs.Var(listFlag{&c.control}, "control", "")
 		fs.Var(listFlag{&c.control}, "rns-control", "")
@@ -700,12 +759,13 @@ func cmdRNS(args []string) {
 		}
 	case "send", "put":
 		if len(pos) < 2 {
-			log.Fatalf("usage: tshare rns %s <address> <%s>", sub, map[string]string{"send": "text…", "put": "file"}[sub])
+			log.Fatalf("usage: tshare r %s <address|name> <%s>", sub, map[string]string{"send": "text…", "put": "file"}[sub])
 		}
-		req := nodeReq{To: pos[0], Title: title, Wait: wait.Seconds()}
-		if _, err := parseAddr(req.To); err != nil {
+		to, err := rnsWho(pos[0])
+		if err != nil {
 			log.Fatalf("tshare: %v", err)
 		}
+		req := nodeReq{To: to, Title: title, Wait: wait.Seconds()}
 		if sub == "send" {
 			req.Text = strings.Join(pos[1:], " ")
 		} else {
@@ -729,6 +789,25 @@ func cmdRNS(args []string) {
 			log.Fatalf("tshare: not delivered: %v", err)
 		}
 		fmt.Printf("delivered (%s)\n", method)
+	case "trust":
+		name := ""
+		fs.Visit(func(f *flag.Flag) { // --name here names them, not you
+			if f.Name == "name" {
+				name, c.name = f.Value.String(), ownName
+			}
+		})
+		if err := rnsTrustCmd(c, fs, pos, name, control, !noQR); err != nil {
+			log.Fatalf("tshare: %v", err)
+		}
+	case "trusted":
+		rnsTrustedList()
+	case "untrust":
+		if len(pos) != 1 {
+			log.Fatal("usage: tshare r untrust <name|address>")
+		}
+		if err := rnsUntrust(pos[0]); err != nil {
+			log.Fatalf("tshare: %v", err)
+		}
 	case "peers":
 		rnsPeers()
 	case "stop":
@@ -740,26 +819,6 @@ func cmdRNS(args []string) {
 	default:
 		fmt.Fprint(os.Stderr, rnsUsage)
 		os.Exit(2)
-	}
-}
-
-// parseInterleaved lets flags come after positional arguments, as tshare's
-// own flags do.
-func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
-	var pos []string
-	for {
-		if err := fs.Parse(args); err != nil {
-			return nil, err
-		}
-		args = fs.Args()
-		if len(args) == 0 {
-			return pos, nil
-		}
-		if args[0] == "--" {
-			return append(pos, args[1:]...), nil
-		}
-		pos = append(pos, args[0])
-		args = args[1:]
 	}
 }
 
@@ -863,10 +922,11 @@ func rnsListenBackground(args []string) {
 func rnsListen(c *rnsConfig) error {
 	control := map[string]bool{}
 	for _, a := range c.control {
-		b, err := parseAddr(a)
+		who, err := rnsWho(a)
 		if err != nil {
 			return fmt.Errorf("--control: %v", err)
 		}
+		b, _ := parseAddr(who)
 		control[string(b)] = true
 	}
 	s, err := openSession(c, true)
@@ -924,13 +984,17 @@ func rnsListen(c *rnsConfig) error {
 // received prints a message, notifies, saves attachments, and hands commands
 // from allowed addresses to remote control.
 func (s *rnsSession) received(m *lxMessage, verified bool, method string, ctl *rnsControl) {
-	from := s.node.nameOf(m.source)
+	rec, trusted := s.trustedRec(m.source)
+	from := firstNonEmpty(rec.Name, s.node.nameOf(m.source))
 	who := hexAddr(m.source)
 	if from != "" {
 		who = from + " <" + who + ">"
 	}
-	if !verified {
+	switch {
+	case !verified:
 		who += " (unverified: no announce heard from it)"
+	case trusted:
+		who = "✓ " + who
 	}
 	text := cleanText(string(m.content), 4000)
 	title := cleanText(string(m.title), 200)
@@ -946,7 +1010,10 @@ func (s *rnsSession) received(m *lxMessage, verified bool, method string, ctl *r
 	for _, f := range saved {
 		fmt.Printf("        saved %s\n", f)
 	}
-	if verified && ctl.allowed[string(m.source)] && ctl.handle(m.source, text) {
+	if s.trySwap(m, text) { // the code of an open offer: trusted from here on
+		return
+	}
+	if verified && (ctl.allowed[string(m.source)] || (trusted && rec.Control)) && ctl.handle(m.source, text) {
 		return
 	}
 	if !s.cfg.noNotify {
@@ -1107,19 +1174,33 @@ func controlExtend(args []string) string {
 
 func (s *rnsSession) servePage(allow []string) error {
 	ok := map[string]bool{}
+	trusted := false
 	for _, a := range allow {
-		b, err := parseAddr(a)
+		if a == "trusted" { // whoever is trusted, now or later
+			trusted = true
+			continue
+		}
+		who, err := rnsWho(a)
 		if err != nil {
 			return fmt.Errorf("--page-allow: %v", err)
 		}
+		b, _ := parseAddr(who)
 		ok[string(b)] = true
 	}
 	d := &rnsDest{name: "nomadnetwork.node", identity: s.id, acceptLinks: true,
 		appData: func() []byte { return []byte(s.cfg.name) }}
 	var check func(*rnsIdentity) bool
-	if len(ok) > 0 {
+	if len(ok) > 0 || trusted {
 		check = func(id *rnsIdentity) bool {
-			return id != nil && (ok[string(id.hash)] || ok[string(destHash(lxmfDeliveryName, id))])
+			if id == nil {
+				return false
+			}
+			lx := destHash(lxmfDeliveryName, id)
+			if ok[string(id.hash)] || ok[string(lx)] {
+				return true
+			}
+			_, is := s.trustedRec(lx)
+			return trusted && is
 		}
 	}
 	d.handle("/page/index.mu", check, func(string, any, []byte, *rnsLink) any { return []byte(sharesPage(s.cfg.name)) })
@@ -1158,38 +1239,70 @@ func sharesPage(name string) string {
 }
 
 // ---------------------------------------------------------------------------
-// shares: --notify-rns and --rns-to
+// shares: --r-send, --r-notify and --r-trust
 
 func checkRNSFlags(c *config) error {
-	for flag, v := range map[string]string{"--notify-rns": c.NotifyRNS, "--rns-to": c.RNSTo} {
-		if v != "" {
-			if _, err := parseAddr(v); err != nil {
+	for flag, v := range map[string]*string{"--r-send": &c.RSend, "--r-notify": &c.RNotify} {
+		if *v != "" {
+			addr, err := rnsWho(*v) // a trusted name becomes its address here, once
+			if err != nil {
 				return fmt.Errorf("%s: %v", flag, err)
 			}
+			*v = addr
+		}
+	}
+	if c.RTrust != "" {
+		if _, err := parseTrustLimit(c.RTrust); err != nil {
+			return fmt.Errorf("--r-trust: %v", err)
 		}
 	}
 	return nil
 }
 
+// linkMessage is a share's link as a message: the link, and its password.
+func linkMessage(s *share) string {
+	text := s.prettyURL()
+	if s.cfg.Password != "" {
+		text += "\npassword: " + s.cfg.Password
+	}
+	return text
+}
+
 func rnsShareStarted(s *share) {
 	c := s.cfg
-	if c.RNSTo != "" {
+	if c.RSend != "" {
 		go func() {
-			text := s.prettyURL()
-			if c.Password != "" {
-				text += "\npassword: " + c.Password
-			}
-			method, err := rnsSend(nodeReq{To: c.RNSTo, Title: s.title(), Text: text, Wait: 300})
+			method, err := rnsSend(nodeReq{To: c.RSend, Title: s.title(), Text: linkMessage(s), Wait: 300})
 			if err != nil {
-				log.Printf("rns: the link wasn't delivered to %s: %v", c.RNSTo, err)
+				log.Printf("rns: the link wasn't delivered to %s: %v", c.RSend, err)
 			} else if !c.Quiet {
-				log.Printf("rns: sent the link to %s (%s)", c.RNSTo, method)
+				log.Printf("rns: sent the link to %s (%s)", c.RSend, method)
 			}
 		}()
 	}
-	if c.NotifyRNS != "" {
-		a := newAlerter(c.NotifyRNS, s.title())
+	if c.RNotify != "" {
+		a := newAlerter(c.RNotify, s.title())
 		alertSinks = append(alertSinks, a.add)
+	}
+	if c.RTrust != "" { // swap addresses in person; whoever does gets this share's link
+		go func() {
+			rc, err := loadRNSConfig()
+			if err == nil {
+				err = rnsOfferTrust(rc, swapOpts{limit: c.RTrust, qr: !c.NoQR, quiet: c.Quiet || c.JSON || c.daemonChild,
+					opened: func(addr, code, lxma string) { s.setMesh(lxma, code) },
+					closed: func() { s.setMesh("", "") },
+					trusted: func(ev trustEvent, send func(title, text string) error) {
+						if err := send(s.title(), linkMessage(s)); err != nil {
+							log.Printf("rns: the link wasn't delivered to %s: %v", ev.Name, err)
+						} else if !c.Quiet {
+							log.Printf("rns: sent the link to %s", ev.Name)
+						}
+					}})
+			}
+			if err != nil {
+				log.Printf("rns: --r-trust: %v", err)
+			}
+		}()
 	}
 }
 

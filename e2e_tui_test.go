@@ -144,7 +144,8 @@ func TestE2ETUI(t *testing.T) {
 	tm.waitText("NEW SHARE")
 	tm.waitText("[✓] local network only") // flags given on the command line come ticked
 	tm.waitText("$ tshare --local --no-notify /")
-	tm.wait("a 112-column frame", func(s *screen) bool { return displayWidth(s.line(2)) == 112 })
+	// the rule above the command spans the window: 32 rows, the last three the footer
+	tm.wait("a 112-column frame", func(s *screen) bool { return displayWidth(s.line(30)) == 112 })
 
 	// a checkbox, by mouse: tick it, see the command change, untick it
 	tm.click("[ ] one download")
@@ -164,8 +165,18 @@ func TestE2ETUI(t *testing.T) {
 	// a long flag by the first letters of its words: -noo is --no-open, taken
 	// as soon as the letters fit only it
 	tm.send("-noo")
-	tm.waitText("[✓] --no-open")
+	tm.waitText("--no-open on")
 	tm.waitText("--no-open --no-notify")
+	// there is no cursor to move: tab says so, and what isn't a flag has its
+	// own key beside it — C copies the command
+	tm.send("\t")
+	tm.waitText("there's no cursor here")
+	tm.waitText("[C copy cmd]")
+	tm.send("C")
+	eventually(t, "the command on the clipboard", 5*time.Second, func() bool {
+		c := clipboard()
+		return strings.HasPrefix(c, "tshare ") && strings.Contains(c, "--password pw123") && strings.Contains(c, "--no-open --no-notify /")
+	})
 
 	// ⏎ shares it, in the background; the link is copied and the share listed
 	tm.send("\r")
@@ -196,7 +207,8 @@ func TestE2ETUI(t *testing.T) {
 	tm.send("1")
 	eventually(t, "1 1 to copy the next link", 5*time.Second, func() bool { return clipboard() != rec.URL && clipboard() != "" })
 
-	// stop asks first; n keeps it, y stops it
+	// stop asks first; n keeps it, y stops it — by mouse, then by its keys:
+	// the share's digit, then x
 	tm.click("[stop]")
 	tm.waitText("Stop sharing")
 	tm.send("n")
@@ -204,7 +216,9 @@ func TestE2ETUI(t *testing.T) {
 	if _, running := e.state(rec.ID); !running {
 		t.Fatal("answering n must not stop the share")
 	}
-	tm.click("[stop]")
+	tm.send("1")
+	tm.waitText("x stop")
+	tm.send("x")
 	tm.waitText("Stop sharing")
 	tm.send("y")
 	tm.waitText("nothing shared yet")
@@ -229,17 +243,59 @@ func TestE2ETUI(t *testing.T) {
 
 func TestE2EWizardAndNoTerminal(t *testing.T) {
 	e := newEnv(t)
-	// -w is the same screen with every option listed
-	tm := e.startTerm(40, 120, e.file("hello.txt", "hello"), "-w")
+	f := e.file("hello.txt", "hello")
+	// -w is any share in three steps, and space is next. 1: the platform
+	tm := e.startTerm(40, 120, "-w", "--no-notify")
+	tm.waitText("▶ 1 PLATFORM")
+	tm.waitText("Where does the link work, and who gets in?")
+	tm.waitText("you ━┳━") // the picture of who gets in, and how
+	tm.send("l")           // a row's letter, and its flag's: LAN only
+	tm.waitText("(•) LAN only")
+	tm.waitText("$ tshare --local --no-notify")
+	// 2: the type of share. Files can't do without a file: space asks for it
+	tm.send(" ")
+	tm.waitText("▶ 2 TYPE OF SHARE")
+	tm.waitText("⚠ files needs a file or folder")
+	tm.send(" ")
+	tm.waitText("files — a file or folder:")
+	tm.send(f + "\r")
+	// 3: the options — every other flag, by its letters or a filter
+	tm.waitText("▶ 3 OPTIONS")
+	tm.waitText("📄 hello.txt")
 	tm.waitText("WEBSITES & APPS")
 	tm.send("/ollama\r")
 	tm.waitText("--ollama-max-tokens")
 	tm.send("?")
-	tm.waitText("the keys are the flags")
+	tm.waitText("any share in three steps, and nothing needs a cursor")
 	tm.send("x") // closes the help
 	tm.waitText("/ ollama")
 	tm.send("\x1b") // clears the filter
-	tm.waitText("--site ")
+	tm.waitText("--root ")
+	tm.send("-onc") // letters until one flag fits (-on is --once and --on-demand), as on the shares screen
+	tm.waitText("--once on")
+	tm.send("\x7f") // ⌫ is the step before; what was built stays
+	tm.waitText("▶ 2 TYPE OF SHARE")
+	tm.waitText("a file · 5 B")
+	// ⏎ shares it from any step, and shows it among the shares
+	tm.send("\r")
+	tm.waitText("[stop]")
+	tm.waitText("SHARES 1")
+	var rec stateRec
+	eventually(t, "the share to be recorded", 10*time.Second, func() bool {
+		recs, _ := os.ReadDir(e.home + "/.tshare/shares")
+		for _, de := range recs {
+			if r, ok := e.state(strings.TrimSuffix(de.Name(), ".json")); ok && r.Mode == "file" {
+				rec = r
+				return true
+			}
+		}
+		return false
+	})
+	code, body := httpGet(rec.URL)
+	expect(t, "the share the three steps started", status(code, body), "200 hello")
+	if code, _ := httpGet(rec.URL); code == 200 {
+		t.Error("--once: the second download should be refused")
+	}
 	tm.send("\x1b")
 	select {
 	case <-tm.done:

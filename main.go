@@ -53,9 +53,21 @@ var (
 	commands   = map[string]func(args []string){}
 	defaultRun = builtinShare // bare `tshare [flags] <path>`; the full engine replaces it
 
+	// fixArgs rewrites the command line before anything reads it: the flag
+	// package has no optional values, so a flag whose value may be left out
+	// (--k-trust) gets its default written in.
+	fixArgs func(args []string) []string
 	// defineFlags declares every tshare flag on fs. The flags module sets it;
 	// without one the core knows no flags, and refuses to pass any through.
 	defineFlags func(fs *flag.FlagSet)
+
+	// bootTimeOf asks the kernel when this machine started, where a build has
+	// a way to (boot_darwin.go). main.go alone runs sysctl(8) for it on a Mac.
+	bootTimeOf func() (time.Time, bool)
+
+	// helpFor prints the help for one word (a command's name); the help module
+	// sets it, and `tshare <command> --help` asks it.
+	helpFor func(word string)
 
 	// loginAgent is the macOS login agent that brings --persist shares back
 	// after a reboot, filled in by the agent module; nil when it isn't built in.
@@ -69,6 +81,9 @@ type agentHooks struct {
 	ForPersist func(quiet bool) // install it on first --persist, saying what it did
 }
 
+// ownHelp is the commands that answer --help themselves.
+var ownHelp = map[string]bool{"r": true, "rns": true, "k": true, "key": true, "keys": true, "passkey": true, "passkeys": true, "help": true}
+
 // register binds a subcommand handler to one or more first-argument names.
 func register(run func(args []string), names ...string) {
 	for _, n := range names {
@@ -76,14 +91,26 @@ func register(run func(args []string), names ...string) {
 			panic("tshare: command registered twice: " + n)
 		}
 		commands[n] = run
+		canonical[n] = names[0]
 	}
 }
 
+// canonical is the first of a command's names, for each of them: ls for list.
+var canonical = map[string]string{}
+
 func main() {
 	log.SetFlags(0)
+	if fixArgs != nil { // spell out what may be left off, once, for everything that reads the arguments
+		os.Args = append(os.Args[:1:1], fixArgs(os.Args[1:])...)
+	}
 	args := os.Args[1:]
 	if len(args) > 0 {
 		if run, ok := commands[args[0]]; ok {
+			// `tshare ollama --help` is about ollama, not the whole help
+			if helpFor != nil && len(args) == 2 && (args[1] == "--help" || args[1] == "-h") && !ownHelp[args[0]] {
+				helpFor(args[0])
+				return
+			}
 			run(args[1:])
 			return
 		}
@@ -120,10 +147,22 @@ type stateRec struct {
 	Created   time.Time `json:"created"`
 	Expires   time.Time `json:"expires,omitempty"`
 	Procs     []procRec `json:"procs,omitempty"`      // managed servers we own (run/host/room) → reap on rm/panic
+	FellBack  bool      `json:"fell_back,omitempty"`  // tailnet-only because Funnel can't be had here
 	RootMount bool      `json:"root_mount,omitempty"` // we hold the funnel/serve root path
+	Guard     bool      `json:"guard,omitempty"`      // can take over the guard at the root (silence.go) when the share that keeps it ends
+	CopyOf    string    `json:"copy_of,omitempty"`    // a copy of another machine's share (peer.go): "<machine>/<its id there>/<the machine's name>"
+	Also      string    `json:"also,omitempty"`       // where a peer has a copy of it
 	LAN       string    `json:"lan_url,omitempty"`    // the same share reached directly on the local network
 	GameJoin  string    `json:"game_join,omitempty"`  // --gamelink: the JOIN link (child's live session id)
 	GameHost  string    `json:"game_host,omitempty"`  // --gamelink: the auto-host (#gnhost) link
+	Locked    bool      `json:"locked,omitempty"`     // --k-lock: only trusted passkeys get in
+	Trust     string    `json:"trust,omitempty"`      // --k-trust: the link that enrolls a passkey, while it's good
+	Mesh      string    `json:"mesh,omitempty"`       // --r-trust: this machine's Reticulum address (lxma://…), while it's on offer
+	MeshCode  string    `json:"mesh_code,omitempty"`  // and the code whoever sends back is trusted by
+	Demand    string    `json:"on_demand,omitempty"`  // -d: its server is asleep, waking or awake
+	StartMS   int64     `json:"start_ms,omitempty"`   // -d: how long that server takes to start (the loading bar's length)
+
+	ServerPort int `json:"server_port,omitempty"` // -d: the port that server listens on, or did last; another share's -s to it comes in by this one's side door
 }
 
 // procRec is how a managed server is recorded in the share state so another
@@ -181,6 +220,12 @@ var (
 // in which case callers fall back to the plain pid check).
 func bootTime() time.Time {
 	bootOnce.Do(func() {
+		if bootTimeOf != nil {
+			if t, ok := bootTimeOf(); ok {
+				bootAt = t
+				return
+			}
+		}
 		if runtime.GOOS == "darwin" {
 			// kern.boottime: "{ sec = 1789000000, usec = 0 } Tue Sep  9 ..."
 			out, err := exec.Command("sysctl", "-n", "kern.boottime").Output()
@@ -312,7 +357,9 @@ var reservedFlags = map[string]bool{
 }
 
 // launchShare starts a share in the background and returns its published state.
-func launchShare(argv []string) (stateRec, error) {
+func launchShare(argv []string) (stateRec, error) { return launchShareEnv(argv) }
+
+func launchShareEnv(argv []string, env ...string) (stateRec, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return stateRec{}, err
@@ -321,6 +368,7 @@ func launchShare(argv []string) (stateRec, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, insertArgs(argv, launchFlags...)...)
+	cmd.Env = append(os.Environ(), env...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	runErr := cmd.Run()
@@ -447,6 +495,9 @@ func runSelf(timeout time.Duration, args ...string) (string, error) {
 // tshare's own flags, never the private --__ markers, never the launch flags a
 // front end owns, and every value-taking flag must have its value.
 func checkCallerArgs(args []string) error {
+	if fixArgs != nil {
+		args = fixArgs(args) // read as tshare will read them: -d and --k-trust may come without a value
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if !strings.HasPrefix(a, "-") || a == "-" {
@@ -607,9 +658,8 @@ func builtinHandler(root string, isDir bool, token, pw string, requireToken bool
 		p := r.URL.Path
 		if rest, ok := strings.CutPrefix(p, "/"+token); ok && (rest == "" || rest[0] == '/') {
 			p = rest
-		} else if requireToken {
-			http.NotFound(w, r)
-			return
+		} else if requireToken { // no answer: a 404 would say that something is here
+			panic(http.ErrAbortHandler)
 		}
 		if pw != "" {
 			if _, got, ok := r.BasicAuth(); !ok || subtle.ConstantTimeCompare([]byte(got), []byte(pw)) != 1 {

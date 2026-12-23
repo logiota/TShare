@@ -34,8 +34,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 // ---------------------------------------------------------------------------
@@ -1308,28 +1306,4 @@ func parseResourceAdv(b []byte) (*resourceAdv, error) {
 	a.encrypted, a.compressed, a.split = a.f&1 != 0, a.f&2 != 0, a.f&4 != 0
 	a.isRequest, a.isResponse, a.hasMetadata = a.f&8 != 0 && a.q != nil, a.f&16 != 0 && a.q != nil, a.f&32 != 0
 	return a, nil
-}
-
-// ---------------------------------------------------------------------------
-// text from strangers
-
-// cleanText makes text from the network safe to print: no terminal control
-// sequences, no invalid UTF-8, and no more than max runes (0: no limit).
-// Newlines and tabs stay.
-func cleanText(s string, max int) string {
-	var b strings.Builder
-	n := 0
-	for _, r := range strings.ToValidUTF8(s, "�") {
-		if r == '\n' || r == '\t' {
-		} else if unicode.IsControl(r) || r == utf8.RuneError || (r >= 0x200B && r <= 0x200F) || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069) {
-			continue
-		}
-		if max > 0 && n >= max {
-			b.WriteString("…")
-			break
-		}
-		b.WriteRune(r)
-		n++
-	}
-	return b.String()
 }
