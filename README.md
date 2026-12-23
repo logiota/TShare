@@ -46,7 +46,7 @@ tshare rm bigfile.iso                  # stop one, by name or id (rm --all stops
                                        #    plain `tshare rm` when only one is running)
 tshare extend bigfile.iso              # double the time left (or: extend bigfile.iso 3d)
 tshare panic                           # kill ALL shares NOW & wipe every token
-tshare node add                        # a second machine keeps copies, for when this one is off
+tshare peer add                        # another machine keeps copies, for when this one is off
 ```
 
 yt-dlp built in — just hand tshare a video URL and it downloads, then shares:
@@ -394,32 +394,32 @@ The list is `~/.tshare/bans.json`, and a change to it counts in every running sh
 
 Funnel is on or off for a whole port. A `tailscale serve` on port 443 therefore takes every public link there off the internet, and a Funnel link there would put tailnet-only ones on it. So whichever kind comes second goes to a port of its own (8443, then 10000), and tshare says so; with `--https-port` it refuses instead. After a restart, `tshare resume` starts the public ones first, so they keep port 443. If something else did it, `tshare doctor` lists the public links that are off the internet.
 
-## A second node (`tshare node`)
+## Peers: copies on another machine (`tshare peer`)
 
-Another machine of your tailnet can keep copies of what you share and serve them at its own address, behind the same secret path. Then there is still a link that works while the first machine sleeps, is offline or breaks.
+A peer is another machine of your tailnet that keeps copies of what you share and serves them at its own address, behind the same secret path. Then there is still a link that works while the first machine sleeps, is offline or breaks.
 
 ```sh
-tshare node add                 # on the first: prints the command for the second
-tshare node join <code>         # on the second (tshare installed, same tailnet)
-tshare node                     # on either: what is copied, how far it is, and what isn't, with the reason
+tshare peer add                 # on the first machine: prints the command for the peer
+tshare peer join <code>         # on the peer (tshare installed, same tailnet)
+tshare peer                     # on either: what is copied, how far it is, and what isn't, with the reason
 ```
 
 The code is good once, for ten minutes. From then on each share shows both links (`also …` when it starts, `⧉ also at …` in `tshare ls`). **Give people both**: a Funnel address belongs to one machine, and Tailscale's shared names don't work with Funnel, so no public link can move over by itself.
 
-| | On the second node |
+| | On the peer |
 |---|---|
 | files, folders, zips, websites | up all the time; changes follow within about ten seconds (a folder with very many files: a little later), and passwords, expiry and `tshare rm` do too |
-| apps (`tshare run`, `tshare host`) | after `tshare node copy <share>` on the first and `tshare node apps on` on the second: the folder is copied, and the app starts there only while the first is away (about half a minute), and stops when it is back |
-| more than 20 GB | after `tshare node copy <share>` |
-| inboxes and anything that takes uploads, `--once` / `-n` / `--max-bytes`, `--k-lock`, `-s`, rooms, calls, Kuma, Ollama, Syncthing, `-l` | not copied: they can't be in two places, and `tshare node` says why |
+| apps (`tshare run`, `tshare host`) | after `tshare peer copy <share>` on the first machine and `tshare peer apps on` on the peer: the folder is copied, and the app starts there only while the first is away (about half a minute), and stops when it is back |
+| more than 20 GB | after `tshare peer copy <share>` |
+| inboxes and anything that takes uploads, `--once` / `-n` / `--max-bytes`, `--k-lock`, `-s`, rooms, calls, Kuma, Ollama, Syncthing, `-l` | not copied: they can't be in two places, and `tshare peer` says why |
 
-- **It copies one way.** What an app writes on the second node isn't merged back: when the first returns, what changed is put aside in `~/.tshare/node/changed/`, `tshare node` points there, and the copy becomes the first one's again.
+- **It copies one way.** What an app writes on the peer isn't merged back: when the first returns, what changed is put aside in `~/.tshare/peer/changed/`, `tshare peer` points there, and the copy becomes the first one's again.
 - **Of an app, only its folder is copied**, hidden files included (not `.git`). A database elsewhere, installed programs and environment variables aren't. If only the connection between the two breaks, the app runs on both until they see each other again.
 - **Stopped here, stopped there.** `tshare rm`, Ctrl-C, expiry and `tshare panic` end the copy as well: at once if the two can reach each other, otherwise when they next can, and at the latest when the share expires. A crash or a shutdown isn't a wish to stop, so the copies stay up until the first machine is back.
-- **Bans count on both.** Whoever is banned on one node gets no answer from the other; lift a ban where it was made.
-- On the second node, `tshare rm` of a copy keeps it off there (`tshare node copy <share>` brings it back), and `tshare node remove` ends the pairing from either side and deletes the copies.
+- **Bans count on both.** Whoever is banned on one machine gets no answer from the other; lift a ban where it was made.
+- On the peer, `tshare rm` of a copy keeps it off there (`tshare peer copy <share>` brings it back), and `tshare peer remove` ends the pairing from either side and deletes the copies.
 
-The two talk directly over the tailnet, never through Funnel: the first listens on its tailnet address only, with TLS 1.3, a certificate the code pinned, and a key the second got when it was paired. The second node holds copies of your files, your links and their passwords, so pair only machines you trust as much as this one. If your tailnet has access rules, the second must be allowed to reach the first (its port is in `~/.tshare/node/node.json`). Joining installs the login agent on macOS, so that it goes on after a restart; on Linux, run `tshare resume` at login.
+The two talk directly over the tailnet, never through Funnel: the first machine listens on its tailnet address only, with TLS 1.3, a certificate the code pinned, and a key the peer got when it was paired. The peer holds copies of your files, your links and their passwords, so pair only machines you trust as much as this one. If your tailnet has access rules, the peer must be allowed to reach the first machine (its port is in `~/.tshare/peer/peer.json`). Joining installs the login agent on macOS, so that it goes on after a restart; on Linux, run `tshare resume` at login.
 
 ## Uptime Kuma monitor (`tshare kuma`)
 
@@ -633,7 +633,7 @@ Every other file is a module that registers what it adds when it's built in. The
 | Syncthing invites | `-tags nosyncthing` | `tshare syncthing`, `--syncthing` |
 | Reticulum | `-tags norns` | `tshare r`, `--r-send`, `--r-notify`, `--r-trust` |
 | passkeys | `-tags nokeys` | `tshare k`, `--k-lock`, `--k-only`, `--k-trust` |
-| the second node | `-tags nonode` | `tshare node` |
+| peers | `-tags nopeer` | `tshare peer` |
 | cleanup | `-tags nocleanup` | `tshare cleanup` |
 | the login agent | `-tags noagent` | `tshare agent`, and `--persist` installing it for you |
 
@@ -650,7 +650,7 @@ make mrns      # Reticulum against microReticulum's own interop programs (after 
 make vectors   # remake the Reticulum test vectors from the reference
 ```
 
-`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, an app, a folder and a service on demand (put to sleep, then woken by a browser and by a script; behind a door by default, and not with `-d never`), strangers who get not one byte back and guessers who are banned (through a stand-in for Tailscale's proxy, with shares killed under it), Ollama, a Syncthing invite taken by three devices (with `tshare syncthing join`, and with `curl … | sh`), the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), two nodes that keep copies (one of them shut down, killed, brought back, unpaired and panicked), two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages, and an address swap by code), and passkeys with a software authenticator standing in for a phone (a trust link used up, sign-in in front of a file, an app and a server at the root, `--k-only`, `untrust`). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard, yt-dlp and Syncthing, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent, your Syncthing or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
+`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, an app, a folder and a service on demand (put to sleep, then woken by a browser and by a script; behind a door by default, and not with `-d never`), strangers who get not one byte back and guessers who are banned (through a stand-in for Tailscale's proxy, with shares killed under it), Ollama, a Syncthing invite taken by three devices (with `tshare syncthing join`, and with `curl … | sh`), the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), a peer that keeps copies (the first machine shut down, killed, brought back, unpaired and panicked), two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages, and an address swap by code), and passkeys with a software authenticator standing in for a phone (a trust link used up, sign-in in front of a file, an app and a server at the root, `--k-only`, `untrust`). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard, yt-dlp and Syncthing, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent, your Syncthing or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
 
 Reticulum is held to the reference implementation three ways, and to microReticulum one. Unit tests reproduce vectors made by the Python reference byte for byte (keys, announces, packets, a Link handshake, interface access codes, LXMF messages and stamps), and fuzz every parser. Two tshare nodes run the whole stack against each other in memory, including a medium that drops 8% of packets. `make interop` runs tshare against the reference itself over UDP, in both directions: packets and proofs, a Link's whole life, requests, Resources (compressed too), and LXMF as a packet, over a Link and as a Resource with a file, with the reference demanding stamps and ratchets. `make mrns` puts tshare where the four native test programs of [microReticulum](https://github.com/attermann/microReticulum) expect their peer (a packet each way, a Link closed once from each end, a request, a Resource); all four pass. They need a clone and a C++ build, so they aren't part of `make check`, and they must be built with `make mrns-build`: built plainly, they announce to the whole local network.
 
@@ -668,7 +668,7 @@ Reticulum is held to the reference implementation three ways, and to microReticu
 - Path traversal blocked (clean + symlink-resolved confinement); dotfiles inside shared folders are never listed, served, or zipped; upload names sanitized, collisions auto-renamed, size-capped.
 - `noindex` headers everywhere; access log shows every request live (404/401/410 and unanswered ones flagged with ⚠; under a valid link also raised as desktop notifications with IP + URL); `tailscale serve` requests show the tailnet identity.
 - Requests without a valid link get no answer, and whoever keeps guessing is banned from every share here ([how, and what can't be hidden](#strangers-get-no-answer-and-guessers-are-banned)). The address a visitor is banned by is the one Tailscale reports, and only Tailscale's word is taken for it: a header sent by anybody else is ignored.
-- A second node ([`tshare node`](#a-second-node-tshare-node)) gets the files, links and passwords of the shares it copies, over a pinned TLS connection inside the tailnet. It follows only options tshare itself would have sent, refuses file lists that lead outside a copy's folder, and starts another machine's apps only after `tshare node apps on`.
+- A peer ([`tshare peer`](#peers-copies-on-another-machine-tshare-peer)) gets the files, links and passwords of the shares it copies, over a pinned TLS connection inside the tailnet. It follows only options tshare itself would have sent, refuses file lists that lead outside a copy's folder, and starts another machine's apps only after `tshare peer apps on`.
 - Inline-viewed files are served with `Content-Security-Policy: sandbox` (no script execution), and SVG always downloads rather than rendering.
 - Each share is its own process + funnel path mount (`/​<token>`), so shares coexist and revoke independently (`tshare rm` kills the process *and* removes the mount, even if the process already died).
 - State in `~/.tshare/` (0700). Killed with SIGKILL? The funnel mount can linger pointing at a dead port — `tshare rm <id>` cleans it.

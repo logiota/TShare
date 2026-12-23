@@ -283,7 +283,7 @@ func daemonize(s *share) error {
 			fmt.Printf("\n  ✓ sharing in background  (id %s, pid %d)\n", rec.ID, pid)
 			fmt.Printf("  link     %s\n", rec.URL)
 			if rec.Also != "" {
-				fmt.Printf("  also     %s   (a copy on the second node)\n", rec.Also)
+				fmt.Printf("  also     %s   (a copy on the peer)\n", rec.Also)
 			}
 			if rec.GameJoin != "" {
 				fmt.Printf("  🎮 join  %s   ← send THIS to the other player\n", rec.GameJoin)
@@ -389,8 +389,8 @@ func savePersist(s *share) error {
 func init() { register(cmdResume, "resume") }
 
 func cmdResume(args []string) {
-	if secondNode != nil {
-		secondNode.Start()
+	if peering != nil {
+		peering.Start()
 	}
 	des, err := os.ReadDir(persistDir())
 	if err != nil || len(des) == 0 {

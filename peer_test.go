@@ -1,4 +1,4 @@
-//go:build unix && !nonode
+//go:build unix && !nopeer
 
 package main
 
@@ -167,11 +167,11 @@ func TestCheckTree(t *testing.T) {
 		}
 	}
 	if got := ownFlags([]string{"--site=true", "--copyparty-args=-v /:/:rw", "-p=x", "--no-notify=true", "--d-start=rm -rf ~", "--", "x"}); strings.Join(got, " ") != "--no-notify=true --site=true" {
-		t.Errorf("options another node sends: %q", got)
+		t.Errorf("options another machine sends: %q", got)
 	}
 }
 
-// folderSource serves a folder as the first node does; the hooks play what
+// folderSource serves a folder as the first machine does; the hooks play what
 // happens to it meanwhile.
 type folderSource struct {
 	roots  []copyRoot
@@ -347,7 +347,7 @@ func TestCopyIsBroughtUpToDate(t *testing.T) {
 	if _, err := sync(); err != nil {
 		t.Fatal(err)
 	}
-	same("after the first node is back")
+	same("after the first machine is back")
 
 	// a disk with no room is said so before it is full
 	if free, err := diskFree(string(d)); err == nil {
@@ -365,13 +365,13 @@ func (l *listSource) file(context.Context, string, copyFile, int64) (io.ReadClos
 	return nil, errors.New("not to be asked for")
 }
 
-func TestNodeCode(t *testing.T) {
-	c := nodeCode{Addr: "100.64.0.1:23456", Pin: strings.Repeat("a", 64), Secret: "s"}
-	if got, err := parseNodeCode(" " + c.String() + "\n"); err != nil || got != c {
+func TestPeerCode(t *testing.T) {
+	c := peerCode{Addr: "100.64.0.1:23456", Pin: strings.Repeat("a", 64), Secret: "s"}
+	if got, err := parsePeerCode(" " + c.String() + "\n"); err != nil || got != c {
 		t.Errorf("%+v %v", got, err)
 	}
 	for _, bad := range []string{"", "x", c.String()[:40], "!!!"} {
-		if _, err := parseNodeCode(bad); err == nil {
+		if _, err := parsePeerCode(bad); err == nil {
 			t.Errorf("%q isn't a code", bad)
 		}
 	}
@@ -380,29 +380,29 @@ func TestNodeCode(t *testing.T) {
 	}
 }
 
-// A second node that was asleep itself must not take the first for gone, and a
+// A peer that was asleep itself must not take the first for gone, and a
 // name another machine gives itself is only ever a name.
 func TestAwayAndNames(t *testing.T) {
-	tk := &nodeTaker{lastOK: time.Now().Add(-9 * time.Hour)}
+	tk := &peerTaker{lastOK: time.Now().Add(-9 * time.Hour)}
 	if tk.away() {
 		t.Error("nobody was asked yet")
 	}
 	if tk.fails = awayTicks; !tk.away() {
 		t.Error("asked in vain often enough")
 	}
-	for in, want := range map[string]string{"my-mac_2": "my-mac_2", "": "node", "a\x1b[31m b/c": "a31mbc", "../": "node"} {
-		if got := nodeName(in); got != want {
-			t.Errorf("nodeName(%q) = %q, want %q", in, got, want)
+	for in, want := range map[string]string{"my-mac_2": "my-mac_2", "": "peer", "a\x1b[31m b/c": "a31mbc", "../": "peer"} {
+		if got := peerName(in); got != want {
+			t.Errorf("peerName(%q) = %q, want %q", in, got, want)
 		}
 	}
-	g := &nodeGiver{told: map[string]time.Time{"heard": time.Now().Add(-time.Hour), "just": time.Now()}}
-	left := g.goodbyes([]nodePeer{{Key: "heard", Since: time.Now()}, {Key: "just", Since: time.Now()}, {Key: "off", Since: time.Now()}, {Key: "gone", Since: time.Now().AddDate(0, -2, 0)}})
+	g := &peerGiver{told: map[string]time.Time{"heard": time.Now().Add(-time.Hour), "just": time.Now()}}
+	left := g.goodbyes([]peerRec{{Key: "heard", Since: time.Now()}, {Key: "just", Since: time.Now()}, {Key: "off", Since: time.Now()}, {Key: "gone", Since: time.Now().AddDate(0, -2, 0)}})
 	if len(left) != 2 || left[0].Key != "just" || left[1].Key != "off" {
 		t.Errorf("who still has to hear it: %+v", left)
 	}
 }
 
-func TestBansOfTheOtherNode(t *testing.T) {
+func TestBansOfTheOtherPeer(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	mk := func(s string) ban { p, _ := parseRange(s); return ban{Range: p, Since: time.Now().Round(0), Why: "x"} }
 	changeBans(func([]ban) []ban { return []ban{mk("203.0.113.1")} })
@@ -416,7 +416,7 @@ func TestBansOfTheOtherNode(t *testing.T) {
 	}
 	bansFrom("two", []ban{mk("203.0.113.1"), mk("203.0.113.2"), mk("127.0.0.1")})
 	if got := list(); got != "203.0.113.1/ 203.0.113.1/two 203.0.113.2/two" {
-		t.Errorf("both nodes' bans, and never this machine itself: %s", got)
+		t.Errorf("both machines' bans, and never this machine itself: %s", got)
 	}
 	if n := len(ownBans()); n != 1 {
 		t.Errorf("only the ones made here are told on, or they would never end: %d", n)

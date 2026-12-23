@@ -1,34 +1,34 @@
-//go:build unix && !nonode
+//go:build unix && !nopeer
 
 package main
 
-// A second node (`tshare node`): another machine of the same tailnet keeps a
+// A peer (`tshare peer`): another machine of the same tailnet that keeps a
 // copy of what is shared here and serves it at its own address, behind the
 // same secret path, so that there is still a link that works when this
 // machine sleeps, is offline or breaks.
 //
-// The two are paired once: `tshare node add` prints a command with a code in
-// it, which is run on the other machine. From then on the second node asks the
-// first every ten seconds what is shared, over the tailnet: a TLS connection to
-// the first's tailnet address, each end sure of the other (the certificate's
-// fingerprint was in the code, and pairing gave the second a key).
+// The two are paired once: `tshare peer add` prints a command with a code in
+// it, which is run on the other machine. From then on the peer asks the first
+// machine every ten seconds what is shared, over the tailnet: a TLS connection
+// to the first's tailnet address, each end sure of the other (the certificate's
+// fingerprint was in the code, and pairing gave the peer a key).
 //
 //   - Files, folders and websites are up on both at once.
 //   - An app tshare starts (run, host) is copied when that is asked for, and
-//     started on the second only while the first can't be reached: two running
+//     started on the peer only while the first can't be reached: two running
 //     copies of one app would each go their own way.
-//   - What can't be in two places isn't copied, and `tshare node` says why:
-//     inboxes, one-download links, passkeys, rooms (copyNever, node_copy.go).
+//   - What can't be in two places isn't copied, and `tshare peer` says why:
+//     inboxes, one-download links, passkeys, rooms (copyNever, peer_copy.go).
 //   - A share that is stopped here stops there. One that vanishes with this
 //     machine (a crash, a shutdown) stays up there.
-//   - Who is banned on one node gets no answer from the other.
+//   - Who is banned on one of the two gets no answer from the other.
 //
 // There is no single link that moves over by itself: a Funnel address belongs
 // to one machine, and Tailscale's shared names (Services) don't work with it.
 //
-// One process does all this on either side, `tshare node run`: started when
+// One process does all this on either side, `tshare peer run`: started when
 // it is needed, by whichever tshare comes first, and at login by `resume`.
-// Optional: build with -tags nonode to leave it out.
+// Optional: build with -tags nopeer to leave it out.
 
 import (
 	"bytes"
@@ -70,110 +70,110 @@ import (
 )
 
 func init() {
-	register(cmdNode, "node", "nodes")
-	secondNode = &nodeHooks{Also: nodeAlso, Spec: func(s *share) any { return s.copySpec() }, Start: startNode,
-		Ended: nodeEnded, Stopped: nodeStopped, Panicked: nodePanicked, Link: nodeLink, Check: nodeCheck}
+	register(cmdPeer, "peer", "peers")
+	peering = &peerHooks{Also: peerAlso, Spec: func(s *share) any { return s.copySpec() }, Start: startPeers,
+		Ended: peerEnded, Stopped: peerStopped, Panicked: peerPanicked, Link: peerLink, Check: peerCheck}
 	shareStarted = append(shareStarted, func(s *share) {
 		if !s.cfg.Local {
-			startNode()
+			startPeers()
 		}
 	})
 }
 
-// nodeTick is how often a second node asks the first.
-var nodeTick = func() time.Duration {
-	if d, err := time.ParseDuration(os.Getenv("TSHARE_NODE_TICK")); err == nil && d > 0 { // for tests
+// peerTick is how often a peer asks the first machine.
+var peerTick = func() time.Duration {
+	if d, err := time.ParseDuration(os.Getenv("TSHARE_PEER_TICK")); err == nil && d > 0 { // for tests
 		return d
 	}
 	return 10 * time.Second
 }()
 
 const (
-	awayTicks  = 3 // the first node is away when it hasn't answered for this many
+	awayTicks  = 3 // the first machine is away when it hasn't answered for this many
 	graceTicks = 6 // a share that vanished without being stopped is held on to for this many
 	inviteFor  = 10 * time.Minute
 )
 
 // ---------------------------------------------------------------------------
-// what a node knows of itself and the others (~/.tshare/node/node.json)
+// what a machine knows of itself and the others (~/.tshare/peer/peer.json)
 
-type nodeConf struct {
+type peerConf struct {
 	ID      string       `json:"id"`
 	Name    string       `json:"name"`
 	Cert    string       `json:"cert"`
 	Key     string       `json:"key"`
 	Port    int          `json:"port"`
-	Invites []nodeInvite `json:"invites,omitempty"`
-	Gives   []nodePeer   `json:"gives,omitempty"` // they hold copies of what is shared here
-	Takes   []nodePeer   `json:"takes,omitempty"` // what they share is copied here
-	Left    []nodePeer   `json:"left,omitempty"`  // no longer paired, and not told yet: their copies end when they hear it
+	Invites []peerInvite `json:"invites,omitempty"`
+	Gives   []peerRec    `json:"gives,omitempty"` // they hold copies of what is shared here
+	Takes   []peerRec    `json:"takes,omitempty"` // what they share is copied here
+	Left    []peerRec    `json:"left,omitempty"`  // no longer paired, and not told yet: their copies end when they hear it
 
 	Copy   map[string]bool `json:"copy,omitempty"`   // by secret path: copied because somebody said so…
 	Skip   map[string]bool `json:"skip,omitempty"`   // …or not
-	Apps   bool            `json:"apps,omitempty"`   // commands from another node may be run here
-	Paused bool            `json:"paused,omitempty"` // after a panic: no copy is served until `tshare node resume`
+	Apps   bool            `json:"apps,omitempty"`   // commands from another machine may be run here
+	Paused bool            `json:"paused,omitempty"` // after a panic: no copy is served until `tshare peer resume`
 }
 
-type nodeInvite struct {
+type peerInvite struct {
 	Hash  string    `json:"hash"`
 	Until time.Time `json:"until"`
 }
 
-type nodePeer struct {
+type peerRec struct {
 	ID    string    `json:"id"`
 	Name  string    `json:"name"`
 	Host  string    `json:"host"`           // its name on the tailnet, which is in its links
 	Addr  string    `json:"addr,omitempty"` // where it is asked
 	Pin   string    `json:"pin,omitempty"`  // of its certificate
-	Key   string    `json:"key"`            // what the second node shows; the first keeps only its hash
+	Key   string    `json:"key"`            // what the peer shows; the first machine keeps only its hash
 	Since time.Time `json:"since"`
 }
 
 // forget what was said about single shares, once there is nobody it is for.
-func (n *nodeConf) forget() {
+func (n *peerConf) forget() {
 	if len(n.Gives)+len(n.Takes) == 0 {
 		n.Copy, n.Skip = nil, nil
 	}
 }
 
-// nodeName is a node's name as it is shown and noted: another machine says it.
-func nodeName(s string) string {
+// peerName is a machine's name as it is shown and noted: it says that itself.
+func peerName(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
 			return r
 		}
 		return -1
 	}, s)
-	return cmp.Or(shorten(s, 63), "node")
+	return cmp.Or(shorten(s, 63), "peer")
 }
 
-func nodePath(parts ...string) string {
-	return filepath.Join(append([]string{filepath.Dir(stateDir()), "node"}, parts...)...)
+func peerPath(parts ...string) string {
+	return filepath.Join(append([]string{filepath.Dir(stateDir()), "peer"}, parts...)...)
 }
 
-func loadNode() (n nodeConf) {
-	if b, err := os.ReadFile(nodePath("node.json")); err == nil {
+func loadPeers() (n peerConf) {
+	if b, err := os.ReadFile(peerPath("peer.json")); err == nil {
 		json.Unmarshal(b, &n)
 	}
 	return n
 }
 
-// changeNode changes the file, one process at a time.
-func changeNode(change func(*nodeConf) error) error {
-	if err := os.MkdirAll(nodePath(), 0o700); err != nil {
+// changePeers changes the file, one process at a time.
+func changePeers(change func(*peerConf) error) error {
+	if err := os.MkdirAll(peerPath(), 0o700); err != nil {
 		return err
 	}
-	return locked(nodePath("node.json.lock"), func() error {
-		n := loadNode()
+	return locked(peerPath("peer.json.lock"), func() error {
+		n := loadPeers()
 		if err := change(&n); err != nil {
 			return err
 		}
-		return writeJSON(nodePath("node.json"), n)
+		return writeJSON(peerPath("peer.json"), n)
 	})
 }
 
-// born gives this node what it is known by, the first time.
-func (n *nodeConf) born(name string) error {
+// born gives this machine what it is known by, the first time.
+func (n *peerConf) born(name string) error {
 	if n.ID != "" {
 		return nil
 	}
@@ -181,7 +181,7 @@ func (n *nodeConf) born(name string) error {
 	if err != nil {
 		return err
 	}
-	tmpl := x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "tshare node"},
+	tmpl := x509.Certificate{SerialNumber: big.NewInt(time.Now().UnixNano()), Subject: pkix.Name{CommonName: "tshare peer"},
 		NotBefore: time.Now().Add(-24 * time.Hour), NotAfter: time.Now().AddDate(100, 0, 0),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
@@ -195,7 +195,7 @@ func (n *nodeConf) born(name string) error {
 	n.Cert = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 	n.Key = string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kd}))
 	n.ID, n.Name = randToken(12), name
-	for try := 0; try < 50; try++ { // one it keeps: the other node remembers it
+	for try := 0; try < 50; try++ { // one it keeps: the peer remembers it
 		n.Port = 32000 - 1 - mrand.IntN(12000)
 		if ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(n.Port)); err == nil {
 			ln.Close()
@@ -205,7 +205,7 @@ func (n *nodeConf) born(name string) error {
 	return nil
 }
 
-func (n nodeConf) pin() string {
+func (n peerConf) pin() string {
 	b, _ := pem.Decode([]byte(n.Cert))
 	if b == nil {
 		return ""
@@ -228,36 +228,36 @@ func tailnetSelf() (host, addr string, err error) {
 	return host, ts.Self.TailscaleIPs[0], nil
 }
 
-// nodeCode is what `node add` prints and `node join` takes.
-type nodeCode struct {
+// peerCode is what `peer add` prints and `peer join` takes.
+type peerCode struct {
 	Addr   string `json:"a"`
 	Pin    string `json:"p"`
 	Secret string `json:"s"`
 }
 
-func (c nodeCode) String() string {
+func (c peerCode) String() string {
 	b, _ := json.Marshal(c)
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func parseNodeCode(s string) (c nodeCode, err error) {
+func parsePeerCode(s string) (c peerCode, err error) {
 	b, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(s))
 	if err == nil {
 		err = json.Unmarshal(b, &c)
 	}
 	if _, _, e := net.SplitHostPort(c.Addr); err != nil || e != nil || len(c.Pin) != 64 || c.Secret == "" {
-		return c, errors.New("that isn't a code from `tshare node add` (all of it, in one piece?)")
+		return c, errors.New("that isn't a code from `tshare peer add` (all of it, in one piece?)")
 	}
 	return c, nil
 }
 
-// nodeClient speaks to the one node that has this certificate.
-func nodeClient(pin string) *http.Client {
+// peerClient speaks to the one machine that has this certificate.
+func peerClient(pin string) *http.Client {
 	return &http.Client{Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, // no authority signed it: it is known by its fingerprint
 			VerifyConnection: func(cs tls.ConnectionState) error {
 				if len(cs.PeerCertificates) == 0 || pinOf(cs.PeerCertificates[0].Raw) != pin {
-					return errors.New("that is not the node this one was paired with")
+					return errors.New("that is not the machine this one was paired with")
 				}
 				return nil
 			}},
@@ -270,14 +270,14 @@ func nodeClient(pin string) *http.Client {
 }
 
 // ---------------------------------------------------------------------------
-// what the two tell each other, and `tshare node` tells you
+// what the two tell each other, and `tshare peer` tells you
 
-type nodeAsk struct { // POST /state
+type peerAsk struct { // POST /state
 	Copies []copyStatus `json:"copies"`
 	Bans   []ban        `json:"bans"`
 }
 
-type nodeAnswer struct {
+type peerAnswer struct {
 	Name   string     `json:"name"`
 	Shares []copySpec `json:"shares"`
 	Bans   []ban      `json:"bans"`
@@ -293,9 +293,9 @@ type copyStatus struct {
 	Total int64  `json:"total,omitempty"`
 }
 
-type nodeStatus struct { // status.json, as `tshare node run` last wrote it
+type peerReport struct { // status.json, as `tshare peer run` last wrote it
 	Shares []copySpec             `json:"shares"` // what is shared here, for the others
-	Gives  map[string]peerStatus  `json:"gives"`  // by node
+	Gives  map[string]peerStatus  `json:"gives"`  // by its ID
 	Takes  map[string]*peerStatus `json:"takes"`
 }
 
@@ -307,9 +307,9 @@ type peerStatus struct {
 }
 
 // ---------------------------------------------------------------------------
-// the first node: says what is shared, and hands out the files
+// the first machine: says what is shared, and hands out the files
 
-type nodeGiver struct {
+type peerGiver struct {
 	looking sync.Mutex // one look at a time
 
 	mu     sync.Mutex
@@ -322,16 +322,16 @@ type nodeGiver struct {
 	told   map[string]time.Time // which of conf.Left have heard it, by key
 }
 
-func offerFile(id string) string { return nodePath("offers", id+".json") }
+func offerFile(id string) string { return peerPath("offers", id+".json") }
 
 // look sees what is shared now. A share is asked over its control socket, and
 // what it says is kept: one that goes down with its record in place, or hardly
-// a minute ago, is still offered, so that a second node doesn't take a reboot
+// a minute ago, is still offered, so that a peer doesn't take a reboot
 // here for "it was stopped". Stopping one on purpose takes the file away.
-func (g *nodeGiver) look(conf nodeConf) {
+func (g *peerGiver) look(conf peerConf) {
 	g.looking.Lock()
 	defer g.looking.Unlock()
-	os.MkdirAll(nodePath("offers"), 0o700)
+	os.MkdirAll(peerPath("offers"), 0o700)
 	now := time.Now()
 	var shares []copySpec
 	live := map[string]bool{}
@@ -353,7 +353,7 @@ func (g *nodeGiver) look(conf nodeConf) {
 		}
 		shares = append(shares, sp)
 	}
-	des, _ := os.ReadDir(nodePath("offers"))
+	des, _ := os.ReadDir(peerPath("offers"))
 	for _, de := range des {
 		id := strings.TrimSuffix(de.Name(), ".json")
 		if live[id] {
@@ -369,7 +369,7 @@ func (g *nodeGiver) look(conf nodeConf) {
 			last = g.born
 		}
 		over := !sp.Expires.IsZero() && now.After(sp.Expires)
-		if over || !isPersisted(id) && now.Sub(last) > graceTicks*nodeTick {
+		if over || !isPersisted(id) && now.Sub(last) > graceTicks*peerTick {
 			os.Remove(offerFile(id))
 			continue
 		}
@@ -391,13 +391,13 @@ func (g *nodeGiver) look(conf nodeConf) {
 }
 
 // prepare decides whether a share is copied, and lists its files.
-func (g *nodeGiver) prepare(conf nodeConf, sp *copySpec) {
+func (g *peerGiver) prepare(conf peerConf, sp *copySpec) {
 	switch {
 	case conf.Skip[sp.Token]:
-		sp.Why, sp.Ask = "you left it out (tshare node copy "+sp.ID+" takes it in)", true
+		sp.Why, sp.Ask = "you left it out (tshare peer copy "+sp.ID+" takes it in)", true
 	case sp.Why != "":
 	case len(sp.App) > 0 && !conf.Copy[sp.Token]:
-		sp.Why, sp.Ask = "it is an app: tshare node copy "+sp.ID+" copies its folder too", true
+		sp.Why, sp.Ask = "it is an app: tshare peer copy "+sp.ID+" copies its folder too", true
 	default:
 		t, err := g.files(*sp, g.freshness())
 		if err != nil {
@@ -406,18 +406,18 @@ func (g *nodeGiver) prepare(conf nodeConf, sp *copySpec) {
 		}
 		sp.Hash, sp.Files, sp.Bytes = t.hash, len(t.abs), t.bytes
 		if t.bytes > copyAuto && !conf.Copy[sp.Token] {
-			sp.Why, sp.Ask = "it is "+humanSize(t.bytes)+": tshare node copy "+sp.ID+" copies it all the same", true
+			sp.Why, sp.Ask = "it is "+humanSize(t.bytes)+": tshare peer copy "+sp.ID+" copies it all the same", true
 		}
 	}
 }
 
-// freshness is how old a list may be: while no other node asks, any will do.
-func (g *nodeGiver) freshness() time.Duration {
+// freshness is how old a list may be: while no peer asks, any will do.
+func (g *peerGiver) freshness() time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, p := range g.peers {
-		if time.Since(p.Seen) < awayTicks*nodeTick {
-			return nodeTick
+		if time.Since(p.Seen) < awayTicks*peerTick {
+			return peerTick
 		}
 	}
 	return time.Hour
@@ -426,7 +426,7 @@ func (g *nodeGiver) freshness() time.Duration {
 // files is the list of a share's files, not older than this — but going
 // through a big folder is never more than a fiftieth of the time. A negative
 // age asks for a new one whatever it takes.
-func (g *nodeGiver) files(sp copySpec, age time.Duration) (*copyTree, error) {
+func (g *peerGiver) files(sp copySpec, age time.Duration) (*copyTree, error) {
 	g.mu.Lock()
 	t := g.trees[sp.ID]
 	g.mu.Unlock()
@@ -461,8 +461,8 @@ func askSpec(id string) (sp copySpec, err error) {
 	return sp, json.NewDecoder(resp.Body).Decode(&sp)
 }
 
-// listen answers other nodes on this machine's tailnet address, and only there.
-func (g *nodeGiver) listen(conf nodeConf) error {
+// listen answers peers on this machine's tailnet address, and only there.
+func (g *peerGiver) listen(conf peerConf) error {
 	g.mu.Lock()
 	on := g.srv != nil
 	g.mu.Unlock()
@@ -506,12 +506,12 @@ func fromTailnet(r *http.Request) bool {
 	return a.IsLoopback() || slices.ContainsFunc(tailnetRanges, func(p netip.Prefix) bool { return p.Contains(a) })
 }
 
-// only lets paired nodes in.
-func (g *nodeGiver) only(next func(http.ResponseWriter, *http.Request, nodePeer)) http.HandlerFunc {
+// only lets paired peers in.
+func (g *peerGiver) only(next func(http.ResponseWriter, *http.Request, peerRec)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key := hashKey(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 		if fromTailnet(r) {
-			for _, p := range loadNode().Gives {
+			for _, p := range loadPeers().Gives {
 				if subtle.ConstantTimeCompare([]byte(p.Key), []byte(key)) == 1 {
 					next(w, r, p)
 					return
@@ -527,7 +527,7 @@ func (g *nodeGiver) only(next func(http.ResponseWriter, *http.Request, nodePeer)
 	}
 }
 
-type nodeJoin struct {
+type peerJoin struct {
 	Secret string `json:"secret,omitempty"`
 	ID     string `json:"id"`
 	Name   string `json:"name"`
@@ -535,53 +535,53 @@ type nodeJoin struct {
 	Key    string `json:"key,omitempty"`
 }
 
-// join pairs a node that has the code from `tshare node add`: once.
-func (g *nodeGiver) join(w http.ResponseWriter, r *http.Request) {
-	var ask nodeJoin
+// join pairs a machine that has the code from `tshare peer add`: once.
+func (g *peerGiver) join(w http.ResponseWriter, r *http.Request) {
+	var ask peerJoin
 	if r.Method != "POST" || !fromTailnet(r) || json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&ask) != nil {
 		http.Error(w, "no", http.StatusBadRequest)
 		return
 	}
-	var answer nodeJoin
-	err := changeNode(func(n *nodeConf) error {
-		i := slices.IndexFunc(n.Invites, func(v nodeInvite) bool {
+	var answer peerJoin
+	err := changePeers(func(n *peerConf) error {
+		i := slices.IndexFunc(n.Invites, func(v peerInvite) bool {
 			return time.Now().Before(v.Until) && subtle.ConstantTimeCompare([]byte(v.Hash), []byte(hashKey(ask.Secret))) == 1
 		})
 		switch {
 		case i < 0:
-			return errors.New("that code was used already, or is more than ten minutes old: tshare node add makes another")
+			return errors.New("that code was used already, or is more than ten minutes old: tshare peer add makes another")
 		case ask.ID == n.ID:
 			return errors.New("that is the machine the code is from: run it on the other one")
 		case ask.ID == "" || ask.Host == "":
-			return errors.New("that node doesn't say who it is")
+			return errors.New("that machine doesn't say who it is")
 		}
 		n.Invites = slices.Delete(n.Invites, i, i+1)
-		ask.Name = nodeName(ask.Name)
-		n.Left = slices.DeleteFunc(n.Left, func(p nodePeer) bool { return p.ID == ask.ID })
-		answer = nodeJoin{ID: n.ID, Name: n.Name, Key: randToken(32)}
+		ask.Name = peerName(ask.Name)
+		n.Left = slices.DeleteFunc(n.Left, func(p peerRec) bool { return p.ID == ask.ID })
+		answer = peerJoin{ID: n.ID, Name: n.Name, Key: randToken(32)}
 		if host, _, err := tailnetSelf(); err == nil {
 			answer.Host = host
 		}
-		n.Gives = append(slices.DeleteFunc(n.Gives, func(p nodePeer) bool { return p.ID == ask.ID }),
-			nodePeer{ID: ask.ID, Name: ask.Name, Host: ask.Host, Key: hashKey(answer.Key), Since: time.Now()})
+		n.Gives = append(slices.DeleteFunc(n.Gives, func(p peerRec) bool { return p.ID == ask.ID }),
+			peerRec{ID: ask.ID, Name: ask.Name, Host: ask.Host, Key: hashKey(answer.Key), Since: time.Now()})
 		return nil
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
 	}
-	g.look(loadNode())
+	g.look(loadPeers())
 	json.NewEncoder(w).Encode(answer)
 }
 
-func (g *nodeGiver) state(w http.ResponseWriter, r *http.Request, p nodePeer) {
-	var ask nodeAsk
+func (g *peerGiver) state(w http.ResponseWriter, r *http.Request, p peerRec) {
+	var ask peerAsk
 	if json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&ask) != nil {
 		http.Error(w, "no", http.StatusBadRequest)
 		return
 	}
 	bansFrom(p.Name, ask.Bans)
-	ans := nodeAnswer{Name: loadNode().Name, Bans: ownBans(), Shares: []copySpec{}}
+	ans := peerAnswer{Name: loadPeers().Name, Bans: ownBans(), Shares: []copySpec{}}
 	g.mu.Lock()
 	g.peers[p.ID] = peerStatus{Seen: time.Now(), Copies: ask.Copies}
 	for _, sp := range g.shares {
@@ -601,30 +601,30 @@ func (g *nodeGiver) state(w http.ResponseWriter, r *http.Request, p nodePeer) {
 	json.NewEncoder(w).Encode(ans)
 }
 
-// leave is a second node that wants no more copies.
-func (g *nodeGiver) leave(w http.ResponseWriter, r *http.Request, p nodePeer) {
+// leave is a peer that wants no more copies.
+func (g *peerGiver) leave(w http.ResponseWriter, r *http.Request, p peerRec) {
 	bansFrom(p.Name, nil)
-	if err := changeNode(func(n *nodeConf) error {
-		n.Gives = slices.DeleteFunc(n.Gives, func(q nodePeer) bool { return q.ID == p.ID })
+	if err := changePeers(func(n *peerConf) error {
+		n.Gives = slices.DeleteFunc(n.Gives, func(q peerRec) bool { return q.ID == p.ID })
 		return nil
 	}); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	}
 }
 
-// goodbyes is which of the nodes that are no longer paired still have to hear
+// goodbyes is which of the peers that are no longer paired still have to hear
 // it. One that is offline has a month: by then its copies have expired, unless
 // they never do.
-func (g *nodeGiver) goodbyes(left []nodePeer) []nodePeer {
+func (g *peerGiver) goodbyes(left []peerRec) []peerRec {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return slices.DeleteFunc(slices.Clone(left), func(p nodePeer) bool {
+	return slices.DeleteFunc(slices.Clone(left), func(p peerRec) bool {
 		told := g.told[p.Key]
-		return !told.IsZero() && time.Since(told) > awayTicks*nodeTick || time.Since(p.Since) > 30*24*time.Hour
+		return !told.IsZero() && time.Since(told) > awayTicks*peerTick || time.Since(p.Since) > 30*24*time.Hour
 	})
 }
 
-func (g *nodeGiver) share(r *http.Request) (copySpec, bool) {
+func (g *peerGiver) share(r *http.Request) (copySpec, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, sp := range g.shares {
@@ -635,7 +635,7 @@ func (g *nodeGiver) share(r *http.Request) (copySpec, bool) {
 	return copySpec{}, false
 }
 
-func (g *nodeGiver) list(w http.ResponseWriter, r *http.Request, _ nodePeer) {
+func (g *peerGiver) list(w http.ResponseWriter, r *http.Request, _ peerRec) {
 	sp, ok := g.share(r)
 	if !ok {
 		http.Error(w, "not shared", http.StatusNotFound)
@@ -651,7 +651,7 @@ func (g *nodeGiver) list(w http.ResponseWriter, r *http.Request, _ nodePeer) {
 
 // file sends one file of the list, or the rest of it — if it is still the one
 // that was listed.
-func (g *nodeGiver) file(w http.ResponseWriter, r *http.Request, _ nodePeer) {
+func (g *peerGiver) file(w http.ResponseWriter, r *http.Request, _ peerRec) {
 	sp, ok := g.share(r)
 	if !ok {
 		http.Error(w, "not shared", http.StatusNotFound)
@@ -680,37 +680,37 @@ func (g *nodeGiver) file(w http.ResponseWriter, r *http.Request, _ nodePeer) {
 }
 
 // ---------------------------------------------------------------------------
-// the second node: keeps the copies, and serves them
+// the peer: keeps the copies, and serves them
 
-type nodeTaker struct {
-	peer   nodePeer
-	remote *nodeRemote
+type peerTaker struct {
+	peer   peerRec
+	remote *peerRemote
 	stop   context.CancelFunc
 	ctx    context.Context
 
 	mu     sync.Mutex
-	shares []copySpec // as the first node last said
+	shares []copySpec // as the first machine last said
 	known  bool       // it has said so, now or before this process started
 	lastOK time.Time
 	fails  int // asked in vain, one after the other
 	err    error
 	status map[string]copyStatus
-	down   map[string]time.Time // since when a share isn't up there, though the node is
+	down   map[string]time.Time // since when a share isn't up there, though the machine is
 	again  map[string]time.Time // not to be tried before
 	busy   map[string]bool      // being copied now
 }
 
-func (t *nodeTaker) dir(id string) copyDir {
-	return copyDir(nodePath("copies", t.peer.ID, id))
+func (t *peerTaker) dir(id string) copyDir {
+	return copyDir(peerPath("copies", t.peer.ID, id))
 }
 
-func (t *nodeTaker) lastFile() string { return nodePath("copies", t.peer.ID, "last.json") }
+func (t *peerTaker) lastFile() string { return peerPath("copies", t.peer.ID, "last.json") }
 
-func newTaker(p nodePeer) *nodeTaker {
-	t := &nodeTaker{peer: p, remote: &nodeRemote{peer: p, client: nodeClient(p.Pin)},
+func newTaker(p peerRec) *peerTaker {
+	t := &peerTaker{peer: p, remote: &peerRemote{peer: p, client: peerClient(p.Pin)},
 		status: map[string]copyStatus{}, down: map[string]time.Time{}, again: map[string]time.Time{}, busy: map[string]bool{}}
 	t.ctx, t.stop = context.WithCancel(context.Background())
-	os.MkdirAll(nodePath("copies", p.ID), 0o700)
+	os.MkdirAll(peerPath("copies", p.ID), 0o700)
 	if b, err := os.ReadFile(t.lastFile()); err == nil { // the first may be the one that is down
 		t.known = json.Unmarshal(b, &t.shares) == nil
 	}
@@ -719,17 +719,17 @@ func newTaker(p nodePeer) *nodeTaker {
 
 // away counts, and doesn't look at the clock: a machine that wakes up was out
 // of touch for hours itself, and that says nothing about the other one.
-func (t *nodeTaker) away() bool { return t.fails >= awayTicks }
+func (t *peerTaker) away() bool { return t.fails >= awayTicks }
 
-// ask gets the first node's word. It returns false when the pairing is over.
-func (t *nodeTaker) ask() bool {
+// ask gets the first machine's word. It returns false when the pairing is over.
+func (t *peerTaker) ask() bool {
 	t.mu.Lock()
-	ask := nodeAsk{Copies: t.copiesLocked(), Bans: ownBans()}
+	ask := peerAsk{Copies: t.copiesLocked(), Bans: ownBans()}
 	t.mu.Unlock()
 	body, _ := json.Marshal(ask)
-	ctx, cancel := context.WithTimeout(t.ctx, max(2*nodeTick, 5*time.Second))
+	ctx, cancel := context.WithTimeout(t.ctx, max(2*peerTick, 5*time.Second))
 	defer cancel()
-	var ans nodeAnswer
+	var ans peerAnswer
 	resp, err := t.remote.do(ctx, "POST", "/state", bytes.NewReader(body), 0)
 	if err == nil {
 		err = json.NewDecoder(resp.Body).Decode(&ans)
@@ -761,7 +761,7 @@ func sameJSON(a, b any) bool {
 	return bytes.Equal(x, y)
 }
 
-func (t *nodeTaker) copiesLocked() []copyStatus {
+func (t *peerTaker) copiesLocked() []copyStatus {
 	out := []copyStatus{}
 	for _, sp := range t.shares {
 		if st, ok := t.status[sp.ID]; ok {
@@ -771,14 +771,14 @@ func (t *nodeTaker) copiesLocked() []copyStatus {
 	return out
 }
 
-func (t *nodeTaker) set(sp copySpec, state, link, note string) {
+func (t *peerTaker) set(sp copySpec, state, link, note string) {
 	t.mu.Lock()
 	t.status[sp.ID] = copyStatus{ID: sp.ID, Title: sp.Title, State: state, Link: link, Note: note}
 	t.mu.Unlock()
 }
 
 // copyMark is what a copy's record says about where it is from.
-func (t *nodeTaker) copyMark(id string) string { return t.peer.ID + "/" + id + "/" + t.peer.Name }
+func (t *peerTaker) copyMark(id string) string { return t.peer.ID + "/" + id + "/" + t.peer.Name }
 
 func copyFrom(mark string) (peer, id, name string) {
 	p := strings.SplitN(mark, "/", 3)
@@ -789,7 +789,7 @@ func copyFrom(mark string) (peer, id, name string) {
 }
 
 // tend sees to it that what should be served here is, and nothing else.
-func (t *nodeTaker) tend(conf nodeConf) {
+func (t *peerTaker) tend(conf peerConf) {
 	running := map[string]stateRec{}
 	for _, r := range loadStates() {
 		switch peer, id, _ := copyFrom(r.CopyOf); {
@@ -825,14 +825,14 @@ func (t *nodeTaker) tend(conf nodeConf) {
 		}
 		why := sp.Why
 		if conf.Skip[sp.Token] {
-			why = "it was stopped here (tshare node copy " + sp.ID + " brings it back)"
+			why = "it was stopped here (tshare peer copy " + sp.ID + " brings it back)"
 		} else if over {
 			why = "it has expired"
 		}
 		t.set(sp, "no", "", why)
 	}
 	// what isn't shared there any more goes, once that is certain
-	des, _ := os.ReadDir(nodePath("copies", t.peer.ID))
+	des, _ := os.ReadDir(peerPath("copies", t.peer.ID))
 	for _, de := range des {
 		if id := de.Name(); de.IsDir() && !wanted[id] {
 			t.drop(id, running)
@@ -841,7 +841,7 @@ func (t *nodeTaker) tend(conf nodeConf) {
 }
 
 // tendOne does the next thing one share needs.
-func (t *nodeTaker) tendOne(conf nodeConf, sp copySpec, running map[string]stateRec, away bool) {
+func (t *peerTaker) tendOne(conf peerConf, sp copySpec, running map[string]stateRec, away bool) {
 	d := t.dir(sp.ID)
 	have, _, synced := d.load()
 	if sp.Hold { // nothing new about it can be had now: what is here stays
@@ -861,7 +861,7 @@ func (t *nodeTaker) tendOne(conf nodeConf, sp copySpec, running map[string]state
 	busy := t.busy[sp.ID]
 	free, again := !busy && len(t.busy) < copiesAtOnce(sp.Bytes), t.again[sp.ID]
 	t.mu.Unlock()
-	gone := away || !since.IsZero() && time.Since(since) > awayTicks*nodeTick
+	gone := away || !since.IsZero() && time.Since(since) > awayTicks*peerTick
 
 	want := synced && !conf.Paused && (!app || gone && conf.Apps)
 	if up && !want {
@@ -891,7 +891,7 @@ func (t *nodeTaker) tendOne(conf nodeConf, sp copySpec, running map[string]state
 			rec, err := t.launch(d, have, mark)
 			if err != nil {
 				t.mu.Lock()
-				t.again[sp.ID] = time.Now().Add(6 * nodeTick)
+				t.again[sp.ID] = time.Now().Add(6 * peerTick)
 				t.mu.Unlock()
 				log.Printf("%s can't be served here: %v", sp.Title, err)
 				t.set(sp, "error", "", "it can't be served here: "+err.Error())
@@ -926,9 +926,9 @@ func (t *nodeTaker) tendOne(conf nodeConf, sp copySpec, running map[string]state
 	case !synced:
 		t.set(sp, "copying", "", "")
 	case conf.Paused:
-		t.set(sp, "no", "", "copies are off after a panic here: tshare node resume")
+		t.set(sp, "no", "", "copies are off after a panic here: tshare peer resume")
 	case app && !conf.Apps:
-		t.set(sp, "no", "", "apps from another node aren't started here: tshare node apps on")
+		t.set(sp, "no", "", "another machine's apps aren't started here: tshare peer apps on")
 	case app && !haveCommand(d, sp):
 		t.set(sp, "error", "", sp.App[0]+" isn't installed here, so it couldn't be started")
 	case app:
@@ -960,7 +960,7 @@ func appCommand(d copyDir, sp copySpec) (out []string) {
 	return out
 }
 
-func (t *nodeTaker) sync(d copyDir, sp copySpec) {
+func (t *peerTaker) sync(d copyDir, sp copySpec) {
 	var last time.Time
 	var mu sync.Mutex
 	note, err := d.sync(t.ctx, t.remote, sp, func(done, total int64) {
@@ -979,7 +979,7 @@ func (t *nodeTaker) sync(d copyDir, sp copySpec) {
 	defer t.mu.Unlock()
 	delete(t.busy, sp.ID)
 	if err != nil && t.ctx.Err() == nil {
-		t.again[sp.ID] = time.Now().Add(2 * nodeTick)
+		t.again[sp.ID] = time.Now().Add(2 * peerTick)
 		if st := t.status[sp.ID]; st.State != "up" {
 			t.status[sp.ID] = copyStatus{ID: sp.ID, Title: sp.Title, State: "error", Note: "not copied yet: " + err.Error()}
 		}
@@ -1003,8 +1003,8 @@ func specPrint(sp copySpec) string {
 	return pinOf(b)
 }
 
-// launch serves a copy, as an ordinary share of this node.
-func (t *nodeTaker) launch(d copyDir, sp copySpec, mark string) (stateRec, error) {
+// launch serves a copy, as an ordinary share of this machine.
+func (t *peerTaker) launch(d copyDir, sp copySpec, mark string) (stateRec, error) {
 	var args []string
 	if len(sp.App) > 0 {
 		args = append(args, "run", "--dir", d.paths(sp)[0])
@@ -1041,7 +1041,7 @@ func stopCopy(r stateRec) {
 }
 
 // drop ends a copy and takes its files away, but for what an app wrote here.
-func (t *nodeTaker) drop(id string, running map[string]stateRec) {
+func (t *peerTaker) drop(id string, running map[string]stateRec) {
 	t.mu.Lock()
 	busy := t.busy[id]
 	t.mu.Unlock()
@@ -1065,8 +1065,8 @@ func (t *nodeTaker) drop(id string, running map[string]stateRec) {
 	t.mu.Unlock()
 }
 
-// end is the pairing's: everything from that node goes.
-func (t *nodeTaker) end() {
+// end is the pairing's: everything from that machine goes.
+func (t *peerTaker) end() {
 	t.stop()
 	running := map[string]stateRec{}
 	for _, r := range loadStates() {
@@ -1083,14 +1083,14 @@ func (t *nodeTaker) end() {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	des, _ := os.ReadDir(nodePath("copies", t.peer.ID))
+	des, _ := os.ReadDir(peerPath("copies", t.peer.ID))
 	for _, de := range des {
 		if de.IsDir() {
 			t.drop(de.Name(), running)
 		}
 	}
 	os.Remove(t.lastFile())
-	os.Remove(nodePath("copies", t.peer.ID)) // if nothing had to stay
+	os.Remove(peerPath("copies", t.peer.ID)) // if nothing had to stay
 }
 
 // noteChanged remembers where a share's changes were put by, until somebody
@@ -1100,7 +1100,7 @@ func noteChanged(dir, title string) {
 	defer noting.Unlock()
 	m := kept()
 	m[dir] = title
-	writeJSON(nodePath("changed.json"), m)
+	writeJSON(peerPath("changed.json"), m)
 }
 
 var noting sync.Mutex
@@ -1108,7 +1108,7 @@ var noting sync.Mutex
 // kept is the title of each folder with changes that are still there.
 func kept() map[string]string {
 	m := map[string]string{}
-	if b, err := os.ReadFile(nodePath("changed.json")); err == nil {
+	if b, err := os.ReadFile(peerPath("changed.json")); err == nil {
 		json.Unmarshal(b, &m)
 	}
 	for dir := range m {
@@ -1127,9 +1127,9 @@ func shorten(s string, n int) string {
 }
 
 // ---------------------------------------------------------------------------
-// bans, the same on both nodes
+// bans, the same on both machines
 
-// ownBans are the ones made here: those are told to the other node.
+// ownBans are the ones made here: those are told to the other machine.
 func ownBans() []ban {
 	out := []ban{}
 	for _, b := range loadBans() {
@@ -1140,7 +1140,7 @@ func ownBans() []ban {
 	return out
 }
 
-// bansFrom takes over the other node's, all of them each time: one that was
+// bansFrom takes over the other machine's, all of them each time: one that was
 // lifted there is lifted here.
 func bansFrom(name string, list []ban) {
 	list = slices.DeleteFunc(slices.Clone(list), func(b ban) bool { return !b.Range.IsValid() || checkBan(b.Range) != nil })
@@ -1165,13 +1165,13 @@ func bansFrom(name string, list []ban) {
 // ---------------------------------------------------------------------------
 // the process that does it
 
-// startNode sees to it that `tshare node run` runs, if there is anything to do.
-func startNode() {
-	n := loadNode()
+// startPeers sees to it that `tshare peer run` runs, if there is anything to do.
+func startPeers() {
+	n := loadPeers()
 	if len(n.Gives)+len(n.Takes)+len(n.Invites)+len(n.Left) == 0 {
 		return
 	}
-	if f := nodeLock(); f == nil {
+	if f := peerLock(); f == nil {
 		return // it does
 	} else {
 		f.Close()
@@ -1182,7 +1182,7 @@ func startNode() {
 	}
 	dir := filepath.Join(filepath.Dir(stateDir()), "logs")
 	os.MkdirAll(dir, 0o700)
-	file := filepath.Join(dir, "node.log")
+	file := filepath.Join(dir, "peer.log")
 	if fi, err := os.Stat(file); err == nil && fi.Size() > 1<<20 {
 		os.Rename(file, file+".old")
 	}
@@ -1191,8 +1191,8 @@ func startNode() {
 		return
 	}
 	defer out.Close()
-	cmd := exec.Command(exe, "node", "run")
-	cmd.Dir, cmd.Stdout, cmd.Stderr = nodePath(), out, out
+	cmd := exec.Command(exe, "peer", "run")
+	cmd.Dir, cmd.Stdout, cmd.Stderr = peerPath(), out, out
 	cmd.Env = withoutEnv(withoutEnv(os.Environ(), daemonEnv), "TSHARE_PASSWORD") // whoever starts it: it is nobody's child
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if cmd.Start() == nil {
@@ -1200,9 +1200,9 @@ func startNode() {
 	}
 }
 
-// nodeLock is held by the one process; nil while another has it.
-func nodeLock() *os.File {
-	f, err := os.OpenFile(nodePath("lock"), os.O_CREATE|os.O_RDWR, 0o600)
+// peerLock is held by the one process; nil while another has it.
+func peerLock() *os.File {
+	f, err := os.OpenFile(peerPath("lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil
 	}
@@ -1213,35 +1213,35 @@ func nodeLock() *os.File {
 	return f
 }
 
-func nodeRun() {
-	lock := nodeLock()
+func peerRun() {
+	lock := peerLock()
 	if lock == nil {
 		return
 	}
 	defer lock.Close()
 	lock.Truncate(0)
 	lock.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
-	os.Setenv("TSHARE_NODE", "1") // what it stops wasn't stopped by a person (nodeStopped)
+	os.Setenv("TSHARE_PEER", "1") // what it stops wasn't stopped by a person (peerStopped)
 	log.SetFlags(log.LstdFlags)
-	log.Printf("node: started, pid %d", os.Getpid())
-	g := &nodeGiver{trees: map[string]*copyTree{}, seen: map[string]time.Time{}, peers: map[string]peerStatus{}, told: map[string]time.Time{}, born: time.Now()}
-	takers := map[string]*nodeTaker{}
+	log.Printf("peer: started, pid %d", os.Getpid())
+	g := &peerGiver{trees: map[string]*copyTree{}, seen: map[string]time.Time{}, peers: map[string]peerStatus{}, told: map[string]time.Time{}, born: time.Now()}
+	takers := map[string]*peerTaker{}
 	listening, me := "", programMark()
 	for {
 		began := time.Now()
-		conf := loadNode()
-		conf.Invites = slices.DeleteFunc(conf.Invites, func(v nodeInvite) bool { return began.After(v.Until) })
+		conf := loadPeers()
+		conf.Invites = slices.DeleteFunc(conf.Invites, func(v peerInvite) bool { return began.After(v.Until) })
 		var wg sync.WaitGroup
 		if len(conf.Gives)+len(conf.Invites)+len(conf.Left) > 0 {
 			err := g.listen(conf)
 			if s := fmt.Sprint(err); err != nil && s != listening {
-				log.Printf("node: other nodes can't ask this one yet: %v", err)
+				log.Printf("peer: no peer can ask this machine yet: %v", err)
 				listening = s
 			}
 			wg.Add(1)
 			go func() { defer wg.Done(); g.look(conf) }()
 			if left := g.goodbyes(conf.Left); len(left) < len(conf.Left) {
-				changeNode(func(n *nodeConf) error { n.Left = g.goodbyes(n.Left); return nil })
+				changePeers(func(n *peerConf) error { n.Left = g.goodbyes(n.Left); return nil })
 			}
 		}
 		for _, p := range conf.Takes {
@@ -1258,9 +1258,9 @@ func nodeRun() {
 			go func() {
 				defer wg.Done()
 				if !t.ask() {
-					log.Printf("node: %s has ended the pairing", p.Name)
-					changeNode(func(n *nodeConf) error {
-						n.Takes = slices.DeleteFunc(n.Takes, func(q nodePeer) bool { return q == p })
+					log.Printf("peer: %s has ended the pairing", p.Name)
+					changePeers(func(n *peerConf) error {
+						n.Takes = slices.DeleteFunc(n.Takes, func(q peerRec) bool { return q == p })
 						n.forget()
 						return nil
 					})
@@ -1272,37 +1272,37 @@ func nodeRun() {
 		}
 		wg.Wait()
 		// pairings that are over, now or while nothing ran here
-		conf = loadNode()
+		conf = loadPeers()
 		takes := func(id string) bool {
-			return slices.ContainsFunc(conf.Takes, func(p nodePeer) bool { return p.ID == id })
+			return slices.ContainsFunc(conf.Takes, func(p peerRec) bool { return p.ID == id })
 		}
-		des, _ := os.ReadDir(nodePath("copies"))
+		des, _ := os.ReadDir(peerPath("copies"))
 		for _, de := range des {
 			if id := de.Name(); !takes(id) {
 				t := takers[id]
 				if t == nil {
-					t = newTaker(nodePeer{ID: id})
+					t = newTaker(peerRec{ID: id})
 				}
 				t.end()
 				delete(takers, id)
 			}
 		}
-		writeNodeStatus(g, takers)
-		if len(conf.Gives)+len(conf.Takes)+len(conf.Left) == 0 && !slices.ContainsFunc(conf.Invites, func(v nodeInvite) bool { return time.Now().Before(v.Until) }) {
-			log.Printf("node: nothing to do any more")
-			os.RemoveAll(nodePath("offers"))
-			os.Remove(nodePath("status.json"))
+		writePeerReport(g, takers)
+		if len(conf.Gives)+len(conf.Takes)+len(conf.Left) == 0 && !slices.ContainsFunc(conf.Invites, func(v peerInvite) bool { return time.Now().Before(v.Until) }) {
+			log.Printf("peer: nothing to do any more")
+			os.RemoveAll(peerPath("offers"))
+			os.Remove(peerPath("status.json"))
 			return
 		}
 		if now := programMark(); now != me && now != "" { // tshare was updated: go on as the new one
 			if time.Sleep(time.Second); programMark() == now {
 				if exe, err := os.Executable(); err == nil {
-					log.Printf("node: tshare was updated, starting the new one")
+					log.Printf("peer: tshare was updated, starting the new one")
 					syscall.Exec(exe, os.Args, os.Environ())
 				}
 			}
 		}
-		time.Sleep(max(nodeTick-time.Since(began), nodeTick/5))
+		time.Sleep(max(peerTick-time.Since(began), peerTick/5))
 	}
 }
 
@@ -1318,8 +1318,8 @@ func programMark() string {
 	return fmt.Sprint(fi.Size(), fi.ModTime().UnixNano())
 }
 
-func writeNodeStatus(g *nodeGiver, takers map[string]*nodeTaker) {
-	st := nodeStatus{Gives: map[string]peerStatus{}, Takes: map[string]*peerStatus{}, Shares: []copySpec{}}
+func writePeerReport(g *peerGiver, takers map[string]*peerTaker) {
+	st := peerReport{Gives: map[string]peerStatus{}, Takes: map[string]*peerStatus{}, Shares: []copySpec{}}
 	g.mu.Lock()
 	for _, sp := range g.shares {
 		sp.Password, sp.Roots, sp.App = "", nil, nil
@@ -1338,11 +1338,11 @@ func writeNodeStatus(g *nodeGiver, takers map[string]*nodeTaker) {
 		st.Takes[id] = ps
 		t.mu.Unlock()
 	}
-	writeJSON(nodePath("status.json"), st)
+	writeJSON(peerPath("status.json"), st)
 }
 
-func loadNodeStatus() (st nodeStatus) {
-	if b, err := os.ReadFile(nodePath("status.json")); err == nil {
+func loadPeerReport() (st peerReport) {
+	if b, err := os.ReadFile(peerPath("status.json")); err == nil {
 		json.Unmarshal(b, &st)
 	}
 	return st
@@ -1351,9 +1351,9 @@ func loadNodeStatus() (st nodeStatus) {
 // ---------------------------------------------------------------------------
 // where the rest of tshare meets this
 
-// nodeAlso is this share's address on the second node, "" if it has none.
-func nodeAlso(s *share) string {
-	n := loadNode()
+// peerAlso is this share's address on the peer, "" if it has none.
+func peerAlso(s *share) string {
+	n := loadPeers()
 	if len(n.Gives) == 0 || s.cfg.Local || s.cfg.copyOf != "" || n.Skip[s.token] {
 		return ""
 	}
@@ -1364,14 +1364,14 @@ func nodeAlso(s *share) string {
 	return linkAt(sp.URL, n.Gives[0].Host)
 }
 
-// nodeLink is where a share's copy is: as the second node says, or, as long as
-// it hasn't said, where it will be.
-func nodeLink(r stateRec) string {
-	n := loadNode()
+// peerLink is where a share's copy is: as the peer says, or, as long as it
+// hasn't said, where it will be.
+func peerLink(r stateRec) string {
+	n := loadPeers()
 	if len(n.Gives) == 0 || r.CopyOf != "" {
 		return ""
 	}
-	st := loadNodeStatus()
+	st := loadPeerReport()
 	for _, p := range n.Gives {
 		for _, c := range st.Gives[p.ID].Copies {
 			if c.ID == r.ID && c.Link != "" {
@@ -1382,13 +1382,13 @@ func nodeLink(r stateRec) string {
 	return r.Also
 }
 
-// nodeCheck is a line for tshare doctor, "" without a second node.
-func nodeCheck() (ok bool, line string) {
-	n, st := loadNode(), loadNodeStatus()
+// peerCheck is a line for tshare doctor, "" without a peer.
+func peerCheck() (ok bool, line string) {
+	n, st := loadPeers(), loadPeerReport()
 	ok = true
 	var parts []string
-	say := func(what string, p nodePeer, seen time.Time) {
-		if time.Since(seen) > awayTicks*nodeTick {
+	say := func(what string, p peerRec, seen time.Time) {
+		if time.Since(seen) > awayTicks*peerTick {
 			ok = false
 			what += " (not in touch)"
 		}
@@ -1407,7 +1407,7 @@ func nodeCheck() (ok bool, line string) {
 	if len(parts) == 0 {
 		return true, ""
 	}
-	return ok, "second node: " + strings.Join(parts, ", ") + " · tshare node"
+	return ok, "peer: " + strings.Join(parts, ", ") + " · tshare peer"
 }
 
 func linkAt(link, host string) string {
@@ -1422,45 +1422,45 @@ func linkAt(link, host string) string {
 	return u.String()
 }
 
-// nodeEnded: a share was stopped on purpose, so its copies end too.
-func nodeEnded(id string) {
+// peerEnded: a share was stopped on purpose, so its copies end too.
+func peerEnded(id string) {
 	if id == "" {
-		os.RemoveAll(nodePath("offers"))
+		os.RemoveAll(peerPath("offers"))
 		return
 	}
 	os.Remove(offerFile(id))
 }
 
-// nodeStopped: somebody stopped a copy here. It stays stopped.
-func nodeStopped(r stateRec) {
-	if r.CopyOf == "" || os.Getenv("TSHARE_NODE") != "" {
+// peerStopped: somebody stopped a copy here. It stays stopped.
+func peerStopped(r stateRec) {
+	if r.CopyOf == "" || os.Getenv("TSHARE_PEER") != "" {
 		return
 	}
 	_, id, name := copyFrom(r.CopyOf)
-	if changeNode(func(n *nodeConf) error {
+	if changePeers(func(n *peerConf) error {
 		if n.Skip == nil {
 			n.Skip = map[string]bool{}
 		}
 		n.Skip[r.Token] = true
 		return nil
 	}) == nil {
-		fmt.Printf("    it was a copy from %s, and stays off here: tshare node copy %s brings it back\n", name, id)
+		fmt.Printf("    it was a copy from %s, and stays off here: tshare peer copy %s brings it back\n", name, id)
 	}
 }
 
-// nodePanicked: nothing shared here is offered any more, and no copy is served.
-func nodePanicked() {
-	os.RemoveAll(nodePath("offers"))
-	if len(loadNode().Takes) > 0 {
-		changeNode(func(n *nodeConf) error { n.Paused = true; return nil })
-		fmt.Println("  ✓ copies from another node stay off: tshare node resume turns them on again")
+// peerPanicked: nothing shared here is offered any more, and no copy is served.
+func peerPanicked() {
+	os.RemoveAll(peerPath("offers"))
+	if len(loadPeers().Takes) > 0 {
+		changePeers(func(n *peerConf) error { n.Paused = true; return nil })
+		fmt.Println("  ✓ copies from another machine stay off: tshare peer resume turns them on again")
 	}
 }
 
 // ---------------------------------------------------------------------------
-// tshare node …
+// tshare peer …
 
-func cmdNode(args []string) {
+func cmdPeer(args []string) {
 	sub := ""
 	if len(args) > 0 {
 		sub, args = args[0], args[1:]
@@ -1468,62 +1468,62 @@ func cmdNode(args []string) {
 	var err error
 	switch sub {
 	case "", "status", "ls", "--json":
-		nodeShow(sub == "--json" || slices.Contains(args, "--json"))
+		peerShow(sub == "--json" || slices.Contains(args, "--json"))
 	case "add":
-		err = nodeAdd()
+		err = peerAdd()
 	case "join":
-		err = nodeJoinTo(args)
+		err = peerJoinTo(args)
 	case "copy", "skip":
-		err = nodeChoose(sub == "copy", args)
+		err = peerChoose(sub == "copy", args)
 	case "apps":
 		if len(args) != 1 || args[0] != "on" && args[0] != "off" {
-			err = errors.New("tshare node apps on, or off: whether apps from another node may be started here")
+			err = errors.New("tshare peer apps on, or off: whether another machine's apps may be started here")
 			break
 		}
-		if err = changeNode(func(n *nodeConf) error { n.Apps = args[0] == "on"; return nil }); err == nil {
-			fmt.Printf("  ✓ apps from another node are %s\n", map[string]string{"on": "started here while it is away", "off": "not started here"}[args[0]])
+		if err = changePeers(func(n *peerConf) error { n.Apps = args[0] == "on"; return nil }); err == nil {
+			fmt.Printf("  ✓ another machine's apps are %s\n", map[string]string{"on": "started here while it is away", "off": "not started here"}[args[0]])
 		}
 	case "resume":
-		if err = changeNode(func(n *nodeConf) error { n.Paused = false; return nil }); err == nil {
-			startNode()
+		if err = changePeers(func(n *peerConf) error { n.Paused = false; return nil }); err == nil {
+			startPeers()
 			fmt.Println("  ✓ copies are served here again")
 		}
 	case "remove", "rm":
-		err = nodeRemove(args)
+		err = peerRemove(args)
 	case "run":
-		nodeRun()
+		peerRun()
 	default:
-		err = fmt.Errorf("there is no `tshare node %s` (tshare help node)", sub)
+		err = fmt.Errorf("there is no `tshare peer %s` (tshare help peer)", sub)
 	}
 	if err != nil {
 		log.Fatalf("tshare: %v", err)
 	}
 }
 
-func nodeAdd() error {
+func peerAdd() error {
 	host, addr, err := tailnetSelf()
 	if err != nil {
 		return fmt.Errorf("tailscale not ready: %v", err)
 	}
 	secret := randToken(24)
-	var conf nodeConf
-	err = changeNode(func(n *nodeConf) error {
+	var conf peerConf
+	err = changePeers(func(n *peerConf) error {
 		if err := n.born(strings.Split(host, ".")[0]); err != nil {
 			return err
 		}
-		n.Invites = []nodeInvite{{Hash: hashKey(secret), Until: time.Now().Add(inviteFor)}} // the last one made is the one that counts
+		n.Invites = []peerInvite{{Hash: hashKey(secret), Until: time.Now().Add(inviteFor)}} // the last one made is the one that counts
 		conf = *n
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	startNode()
+	startPeers()
 	at := net.JoinHostPort(addr, strconv.Itoa(conf.Port))
 	up := false
-	for end, i := time.Now().Add(nodeTick+5*time.Second), 1; !up && time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+	for end, i := time.Now().Add(peerTick+5*time.Second), 1; !up && time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		if i++; i%20 == 0 {
-			startNode() // one that was just ending may have been in the way
+			startPeers() // one that was just ending may have been in the way
 		}
 		if c, err := net.DialTimeout("tcp", at, time.Second); err == nil {
 			c.Close()
@@ -1531,18 +1531,18 @@ func nodeAdd() error {
 		}
 	}
 	if !up {
-		return fmt.Errorf("other nodes can't reach this one at %s: see %s", at, filepath.Join(filepath.Dir(stateDir()), "logs", "node.log"))
+		return fmt.Errorf("a peer couldn't reach this machine at %s: see %s", at, filepath.Join(filepath.Dir(stateDir()), "logs", "peer.log"))
 	}
-	fmt.Printf("\n  On the other machine (same tailnet, tshare installed), run:\n\n    tshare node join %s\n\n", nodeCode{at, conf.pin(), secret})
+	fmt.Printf("\n  On the other machine (same tailnet, tshare installed), run:\n\n    tshare peer join %s\n\n", peerCode{at, conf.pin(), secret})
 	fmt.Println("  Good once, for ten minutes. Whoever runs it gets a copy of everything you share.")
 	if fi, err := os.Stdout.Stat(); err != nil || fi.Mode()&os.ModeCharDevice == 0 {
 		return nil
 	}
 	fmt.Print("  Waiting for it… (Ctrl-C is fine: the code stays good) ")
 	for had := len(conf.Gives); time.Now().Before(conf.Invites[0].Until); time.Sleep(300 * time.Millisecond) {
-		if n := loadNode(); len(n.Gives) > had || len(n.Invites) == 0 {
-			fmt.Printf("\n  ✓ %s keeps copies from now on. What it has: tshare node\n\n", n.Gives[len(n.Gives)-1].Name)
-			nodeAtLogin()
+		if n := loadPeers(); len(n.Gives) > had || len(n.Invites) == 0 {
+			fmt.Printf("\n  ✓ %s keeps copies from now on. What it has: tshare peer\n\n", n.Gives[len(n.Gives)-1].Name)
+			peerAtLogin()
 			return nil
 		}
 	}
@@ -1550,13 +1550,13 @@ func nodeAdd() error {
 	return nil
 }
 
-func nodeJoinTo(args []string) error {
+func peerJoinTo(args []string) error {
 	apps := slices.Contains(args, "--apps")
 	args = slices.DeleteFunc(slices.Clone(args), func(a string) bool { return a == "--apps" })
 	if len(args) != 1 {
-		return errors.New("tshare node join <code>: the code is what `tshare node add` prints on the other machine")
+		return errors.New("tshare peer join <code>: the code is what `tshare peer add` prints on the other machine")
 	}
-	code, err := parseNodeCode(args[0])
+	code, err := parsePeerCode(args[0])
 	if err != nil {
 		return err
 	}
@@ -1564,16 +1564,16 @@ func nodeJoinTo(args []string) error {
 	if err != nil {
 		return fmt.Errorf("tailscale not ready: %v", err)
 	}
-	var me nodeConf
-	if err := changeNode(func(n *nodeConf) error {
+	var me peerConf
+	if err := changePeers(func(n *peerConf) error {
 		err := n.born(strings.Split(host, ".")[0])
 		me = *n
 		return err
 	}); err != nil {
 		return err
 	}
-	b, _ := json.Marshal(nodeJoin{Secret: code.Secret, ID: me.ID, Name: me.Name, Host: host})
-	client := nodeClient(code.Pin)
+	b, _ := json.Marshal(peerJoin{Secret: code.Secret, ID: me.ID, Name: me.Name, Host: host})
+	client := peerClient(code.Pin)
 	resp, err := client.Post("https://"+code.Addr+"/join", "application/json", bytes.NewReader(b))
 	if err != nil {
 		return fmt.Errorf("the other machine doesn't answer: %v\n  is Tailscale up on both, and do your tailnet's access rules let this one reach it?", err)
@@ -1583,33 +1583,33 @@ func nodeJoinTo(args []string) error {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
 		return errors.New(strings.TrimSpace(string(b)))
 	}
-	var first nodeJoin
+	var first peerJoin
 	if err := json.NewDecoder(resp.Body).Decode(&first); err != nil || !filepath.IsLocal(first.ID) || strings.Contains(first.ID, "/") {
 		return fmt.Errorf("the other machine's answer makes no sense: %v", err)
 	}
-	p := nodePeer{ID: first.ID, Name: nodeName(first.Name), Host: first.Host, Addr: code.Addr, Pin: code.Pin, Key: first.Key, Since: time.Now().Round(0)}
-	if err := changeNode(func(n *nodeConf) error {
-		n.Takes = append(slices.DeleteFunc(n.Takes, func(q nodePeer) bool { return q.ID == p.ID }), p)
+	p := peerRec{ID: first.ID, Name: peerName(first.Name), Host: first.Host, Addr: code.Addr, Pin: code.Pin, Key: first.Key, Since: time.Now().Round(0)}
+	if err := changePeers(func(n *peerConf) error {
+		n.Takes = append(slices.DeleteFunc(n.Takes, func(q peerRec) bool { return q.ID == p.ID }), p)
 		n.Apps, n.Paused = n.Apps || apps, false
 		return nil
 	}); err != nil {
 		return err
 	}
 	fmt.Printf("  ✓ this machine keeps copies of what %s shares\n", p.Name)
-	nodeAtLogin()
-	startNode()
-	for end := time.Now().Add(nodeTick + 10*time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
-		startNode()
-		if st := loadNodeStatus().Takes[p.ID]; st != nil && !st.Seen.IsZero() && !slices.ContainsFunc(st.Copies, func(c copyStatus) bool { return c.State == "copying" }) {
+	peerAtLogin()
+	startPeers()
+	for end := time.Now().Add(peerTick + 10*time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		startPeers()
+		if st := loadPeerReport().Takes[p.ID]; st != nil && !st.Seen.IsZero() && !slices.ContainsFunc(st.Copies, func(c copyStatus) bool { return c.State == "copying" }) {
 			break
 		}
 	}
-	nodeShow(false)
+	peerShow(false)
 	return nil
 }
 
-// nodeAtLogin: after a restart something has to start this again.
-func nodeAtLogin() {
+// peerAtLogin: after a restart something has to start this again.
+func peerAtLogin() {
 	switch {
 	case loginAgent != nil && loginAgent.Installed():
 	case runtime.GOOS != "darwin" || loginAgent == nil:
@@ -1623,15 +1623,15 @@ func nodeAtLogin() {
 	}
 }
 
-// nodeChoose is copy and skip: for shares of this node, or copies on it.
-func nodeChoose(yes bool, args []string) error {
+// peerChoose is copy and skip: for shares of this machine, or copies on it.
+func peerChoose(yes bool, args []string) error {
 	word := map[bool]string{true: "copy", false: "skip"}[yes]
 	if len(args) == 0 {
-		return fmt.Errorf("tshare node %s <share>: by name or id, as tshare node lists them", word)
+		return fmt.Errorf("tshare peer %s <share>: by name or id, as tshare peer lists them", word)
 	}
 	var all []stateRec
 	listed, never := map[string]bool{}, map[string]string{} // why one can't be copied by saying so here
-	st := loadNodeStatus()
+	st := loadPeerReport()
 	for _, sp := range st.Shares {
 		all, listed[sp.ID] = append(all, stateRec{ID: sp.ID, Token: sp.Token, Title: sp.Title, URL: sp.URL}), true
 		if sp.Why != "" && !sp.Ask && !sp.Hold {
@@ -1643,9 +1643,9 @@ func nodeChoose(yes bool, args []string) error {
 			all = append(all, r)
 		}
 	}
-	for _, p := range loadNode().Takes {
+	for _, p := range loadPeers().Takes {
 		var there []copySpec
-		if b, err := os.ReadFile(nodePath("copies", p.ID, "last.json")); err == nil {
+		if b, err := os.ReadFile(peerPath("copies", p.ID, "last.json")); err == nil {
 			json.Unmarshal(b, &there)
 		}
 		for _, sp := range there {
@@ -1668,7 +1668,7 @@ func nodeChoose(yes bool, args []string) error {
 		}
 		picked = append(picked, r)
 	}
-	err := changeNode(func(n *nodeConf) error {
+	err := changePeers(func(n *peerConf) error {
 		if n.Copy == nil {
 			n.Copy = map[string]bool{}
 		}
@@ -1689,10 +1689,10 @@ func nodeChoose(yes bool, args []string) error {
 	if err != nil {
 		return err
 	}
-	startNode()
+	startPeers()
 	for _, r := range picked {
 		if yes {
-			fmt.Printf("  ✓ %s is copied from now on (tshare node shows how far it is)\n", cmp.Or(r.Title, r.ID))
+			fmt.Printf("  ✓ %s is copied from now on (tshare peer shows how far it is)\n", cmp.Or(r.Title, r.ID))
 		} else {
 			fmt.Printf("  ✓ %s isn't copied any more, and its copy goes\n", cmp.Or(r.Title, r.ID))
 		}
@@ -1700,30 +1700,30 @@ func nodeChoose(yes bool, args []string) error {
 	return nil
 }
 
-func nodeRemove(args []string) error {
-	n := loadNode()
+func peerRemove(args []string) error {
+	n := loadPeers()
 	all := append(slices.Clone(n.Gives), n.Takes...)
 	if len(all) == 0 {
-		return errors.New("there is no other node (tshare node add makes one)")
+		return errors.New("there is no peer (tshare peer add makes one)")
 	}
 	pick := all[0]
 	if len(args) > 0 || len(all) > 1 {
-		i := slices.IndexFunc(all, func(p nodePeer) bool { return len(args) > 0 && strings.EqualFold(p.Name, args[0]) })
+		i := slices.IndexFunc(all, func(p peerRec) bool { return len(args) > 0 && strings.EqualFold(p.Name, args[0]) })
 		if i < 0 {
 			var names []string
 			for _, p := range all {
 				names = append(names, p.Name)
 			}
-			return fmt.Errorf("which one? tshare node remove %s", strings.Join(slices.Compact(names), " | "))
+			return fmt.Errorf("which one? tshare peer remove %s", strings.Join(slices.Compact(names), " | "))
 		}
 		pick = all[i]
 	}
-	gone := func(p nodePeer) bool { return p.ID == pick.ID }
+	gone := func(p peerRec) bool { return p.ID == pick.ID }
 	took := slices.IndexFunc(n.Takes, gone)
 	heard := false
 	if took >= 0 { // the first is told, if it is there
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		r := &nodeRemote{peer: n.Takes[took], client: nodeClient(n.Takes[took].Pin)}
+		r := &peerRemote{peer: n.Takes[took], client: peerClient(n.Takes[took].Pin)}
 		if resp, err := r.do(ctx, "POST", "/leave", nil, 0); err == nil {
 			resp.Body.Close()
 			heard = true
@@ -1732,7 +1732,7 @@ func nodeRemove(args []string) error {
 		}
 		cancel()
 	}
-	if err := changeNode(func(n *nodeConf) error {
+	if err := changePeers(func(n *peerConf) error {
 		for _, p := range n.Gives {
 			if gone(p) {
 				p.Since = time.Now()
@@ -1747,18 +1747,18 @@ func nodeRemove(args []string) error {
 	}
 	bansFrom(pick.Name, nil)
 	if took < 0 {
-		startNode() // to tell it
+		startPeers() // to tell it
 	}
 	if took >= 0 {
 		// the process that runs sees it within a tick; if none does, it is done here
-		if f := nodeLock(); f != nil {
+		if f := peerLock(); f != nil {
 			f.Close()
-			os.Setenv("TSHARE_NODE", "1") // it isn't the single share that isn't wanted (nodeStopped)
+			os.Setenv("TSHARE_PEER", "1") // it isn't the single share that isn't wanted (peerStopped)
 			newTaker(pick).end()
 		}
 		fmt.Printf("  ✓ no more copies from %s: the ones here are stopped and deleted\n", pick.Name)
 		if !heard {
-			fmt.Printf("    it doesn't answer now, so tell it there:  tshare node remove %s\n", n.Name)
+			fmt.Printf("    it doesn't answer now, so tell it there:  tshare peer remove %s\n", n.Name)
 		}
 	} else {
 		fmt.Printf("  ✓ %s gets no more copies. Those it has are stopped and deleted there as soon as it asks again\n", pick.Name)
@@ -1766,8 +1766,8 @@ func nodeRemove(args []string) error {
 	return nil
 }
 
-func nodeShow(asJSON bool) {
-	n, st := loadNode(), loadNodeStatus()
+func peerShow(asJSON bool) {
+	n, st := loadPeers(), loadPeerReport()
 	if asJSON {
 		type peer struct {
 			Name  string    `json:"name"`
@@ -1797,19 +1797,19 @@ func nodeShow(asJSON bool) {
 		return
 	}
 	if len(n.Gives)+len(n.Takes) == 0 {
-		fmt.Println("  no second node. With one, your links have a double on another machine of your tailnet,")
-		fmt.Println("  which works while this one is asleep or offline:  tshare node add")
+		fmt.Println("  no peer. With one, your links have a double on another machine of your tailnet,")
+		fmt.Println("  which works while this one is asleep or offline:  tshare peer add")
 		return
 	}
-	if f := nodeLock(); f != nil {
+	if f := peerLock(); f != nil {
 		f.Close()
-		startNode()
+		startPeers()
 	}
 	ago := func(t time.Time) string {
 		if t.IsZero() {
 			return "not seen yet"
 		}
-		if d := time.Since(t); d < awayTicks*nodeTick {
+		if d := time.Since(t); d < awayTicks*peerTick {
 			return "in touch"
 		} else {
 			return "last seen " + humanDur(d) + " ago"
@@ -1879,8 +1879,8 @@ func nodeShow(asJSON bool) {
 	}
 	sort.Strings(dirs)
 	for _, dir := range dirs {
-		fmt.Printf("\n  ⚠ %s was changed here while the other node was away. What changed: %s\n", changed[dir], dir)
+		fmt.Printf("\n  ⚠ %s was changed here while the first machine was away. What changed: %s\n", changed[dir], dir)
 		fmt.Println("    take over there what you need, then delete that folder")
 	}
-	fmt.Println("\n  tshare node copy|skip <share> · remove · add another")
+	fmt.Println("\n  tshare peer copy|skip <share> · remove · add another")
 }

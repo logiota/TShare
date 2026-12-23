@@ -127,7 +127,7 @@ func (s *share) launchServer(sp srvSpec) (*serverProc, error) {
 		cmd.Dir = sp.dir
 		base := withoutEnv(os.Environ(), daemonEnv)
 		if s.cfg.copyOf != "" { // a copy is given its password that way: that is not the app's business
-			base = withoutEnv(withoutEnv(base, "TSHARE_PASSWORD"), "TSHARE_NODE")
+			base = withoutEnv(withoutEnv(base, "TSHARE_PASSWORD"), "TSHARE_PEER")
 		}
 		cmd.Env = append(base, env...)
 		cmd.Stdout, cmd.Stderr = out, out

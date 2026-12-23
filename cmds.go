@@ -36,12 +36,12 @@ func init() {
 	register(func([]string) { cmdDoctor() }, "doctor")
 }
 
-// nodeHooks is what the rest of tshare tells the second node's module (node.go),
-// and asks of it; secondNode is nil in a build without it.
-type nodeHooks struct {
-	Also     func(*share) string // the share's address on the second node, "" for none
-	Spec     func(*share) any    // the share as another node needs to know it
-	Start    func()              // go on with it, if there is a second node
+// peerHooks is what the rest of tshare tells the module for peers (peer.go), and
+// asks of it; peering is nil in a build without it.
+type peerHooks struct {
+	Also     func(*share) string // the share's address on the peer, "" for none
+	Spec     func(*share) any    // the share as a peer needs to know it
+	Start    func()              // go on with it, if there is a peer
 	Ended    func(id string)     // a share was stopped on purpose ("": every one)
 	Stopped  func(stateRec)      // somebody stopped this one here
 	Panicked func()
@@ -49,13 +49,13 @@ type nodeHooks struct {
 	Check    func() (ok bool, line string)
 }
 
-var secondNode *nodeHooks
+var peering *peerHooks
 
 func cmdLs(args []string) {
 	recs := loadStates()
 	for i := range recs {
-		if secondNode != nil {
-			recs[i].Also = secondNode.Link(recs[i])
+		if peering != nil {
+			recs[i].Also = peering.Link(recs[i])
 		}
 	}
 	for _, a := range args {
@@ -93,7 +93,7 @@ func cmdLs(args []string) {
 		fmt.Printf("  %-8s %-6s %-6s %-5s %-9s %s\n", r.ID, r.Mode, state, dl, exp, r.URL)
 		fmt.Printf("  %-8s → %s\n", "", r.Target)
 		if p := strings.SplitN(r.CopyOf, "/", 3); len(p) == 3 {
-			fmt.Printf("  %-8s ⧉ a copy from %s (tshare node)\n", "", p[2])
+			fmt.Printf("  %-8s ⧉ a copy from %s (tshare peer)\n", "", p[2])
 		}
 		if r.Also != "" {
 			fmt.Printf("  %-8s ⧉ also at %s\n", "", r.Also)
@@ -165,8 +165,8 @@ func cmdRm(args []string) {
 	// rm all: also sweep every resume record and stale control socket, so the
 	// keepalive/resume loop can't resurrect any of them 60s later.
 	if all {
-		if secondNode != nil {
-			secondNode.Ended("")
+		if peering != nil {
+			peering.Ended("")
 		}
 		if des, err := os.ReadDir(persistDir()); err == nil {
 			for _, de := range des {
@@ -270,9 +270,9 @@ func stopShares(targets []stateRec) {
 		os.Remove(filepath.Join(ctlDir(), r.ID+".sock"))
 		os.Remove(sideDoorOf(r.ID))
 		fmt.Printf("  ✓ stopped %s (%s)\n", r.ID, r.URL)
-		if secondNode != nil {
-			secondNode.Ended(r.ID)
-			secondNode.Stopped(r)
+		if peering != nil {
+			peering.Ended(r.ID)
+			peering.Stopped(r)
 		}
 	}
 	// The last share to go gives the root of the node back (the guard, in
@@ -393,8 +393,8 @@ func reapProcs(procs []procRec, sig syscall.Signal) {
 // drain), tear down every funnel mount, and wipe all local state — share
 // records, resume/persist records and control sockets — so no token survives.
 func cmdPanic() {
-	if secondNode != nil {
-		secondNode.Panicked() // first, or it starts again what is killed here
+	if peering != nil {
+		peering.Panicked() // first, or it starts again what is killed here
 	}
 	recs := loadStates()
 	guards := map[int]*config{} // where the root may be left with a guard that is gone
@@ -428,8 +428,8 @@ func cmdPanic() {
 		}
 	}
 	wipeDir(stateDir())
-	if secondNode != nil {
-		secondNode.Ended("")
+	if peering != nil {
+		peering.Ended("")
 	}
 	for _, c := range guards {
 		releaseGuard(c, nil, false)
@@ -532,8 +532,8 @@ func cmdDoctor() {
 	if n := len(loadBans()); n > 0 {
 		fmt.Printf("  ✓ banned: %d %s (tshare ban)\n", n, plural(n, "address or range", "addresses and ranges"))
 	}
-	if secondNode != nil {
-		if ok, line := secondNode.Check(); line != "" {
+	if peering != nil {
+		if ok, line := peering.Check(); line != "" {
 			fmt.Printf("  %s %s\n", okm(ok), line)
 		}
 	}
@@ -641,8 +641,8 @@ func (s *share) ctlServe() {
 		b, _ := json.Marshal(map[string]any{"ok": true, "changed": changed})
 		w.Write(b)
 	})
-	if secondNode != nil {
-		mux.HandleFunc("/copy", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(secondNode.Spec(s)) })
+	if peering != nil {
+		mux.HandleFunc("/copy", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(peering.Spec(s)) })
 	}
 	mux.HandleFunc("/guest", ctlGuest) // does this visitor hold a link of ours? (bans.go)
 	// local unix socket, but a header timeout still keeps a wedged client

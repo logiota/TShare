@@ -150,8 +150,8 @@ type stateRec struct {
 	FellBack  bool      `json:"fell_back,omitempty"`  // tailnet-only because Funnel can't be had here
 	RootMount bool      `json:"root_mount,omitempty"` // we hold the funnel/serve root path
 	Guard     bool      `json:"guard,omitempty"`      // can take over the guard at the root (silence.go) when the share that keeps it ends
-	CopyOf    string    `json:"copy_of,omitempty"`    // a copy of another node's share (node.go): "<node>/<its id there>/<the node's name>"
-	Also      string    `json:"also,omitempty"`       // where a second node has a copy of it
+	CopyOf    string    `json:"copy_of,omitempty"`    // a copy of another machine's share (peer.go): "<machine>/<its id there>/<the machine's name>"
+	Also      string    `json:"also,omitempty"`       // where a peer has a copy of it
 	LAN       string    `json:"lan_url,omitempty"`    // the same share reached directly on the local network
 	GameJoin  string    `json:"game_join,omitempty"`  // --gamelink: the JOIN link (child's live session id)
 	GameHost  string    `json:"game_host,omitempty"`  // --gamelink: the auto-host (#gnhost) link

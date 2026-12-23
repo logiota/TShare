@@ -53,7 +53,7 @@ type ban struct {
 	Until time.Time    `json:"until"` // zero: until somebody lifts it
 	Why   string       `json:"why"`
 	Auto  bool         `json:"auto"`           // counted, not set by hand
-	From  string       `json:"from,omitempty"` // the second node it was made on (node.go), "" for this one
+	From  string       `json:"from,omitempty"` // the other machine it was made on (peer.go), "" for this one
 }
 
 func (b ban) over(now time.Time) bool { return !b.Until.IsZero() && !now.Before(b.Until) }

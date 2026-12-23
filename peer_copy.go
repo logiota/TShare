@@ -1,8 +1,8 @@
-//go:build unix && !nonode
+//go:build unix && !nopeer
 
 package main
 
-// What a second node copies (node.go says why and when): how a share is
+// What a peer copies (peer.go says why and when): how a share is
 // described so that it can be started again elsewhere, what can't be in two
 // places, the list of its files, and bringing a copy up to date.
 
@@ -30,7 +30,7 @@ import (
 	"time"
 )
 
-// copySpec is a share as another node needs to know it.
+// copySpec is a share as a peer needs to know it.
 type copySpec struct {
 	ID       string     `json:"id"`
 	Token    string     `json:"token"`
@@ -47,7 +47,7 @@ type copySpec struct {
 	Up       bool       `json:"up"`              // running there now
 	Why      string     `json:"why,omitempty"`   // why it isn't copied
 	Hold     bool       `json:"hold,omitempty"`  // …for the moment: a copy that is there stays
-	Ask      bool       `json:"ask,omitempty"`   // …until somebody says so: tshare node copy
+	Ask      bool       `json:"ask,omitempty"`   // …until somebody says so: tshare peer copy
 	Hash     string     `json:"hash,omitempty"`  // of the list of its files
 	Files    int        `json:"files,omitempty"`
 	Bytes    int64      `json:"bytes,omitempty"`
@@ -116,7 +116,7 @@ func wordSet(s string) map[string]bool {
 	return m
 }
 
-// copySpec describes this share for another node, or says why it can't be there.
+// copySpec describes this share for a peer, or says why it can't be there.
 func (s *share) copySpec() copySpec {
 	c := s.cfg
 	sp := copySpec{ID: s.id, Token: s.token, Title: s.title(), Mode: s.mode, URL: s.prettyURL(),
@@ -368,7 +368,7 @@ var errChanged = errors.New("it changed meanwhile")
 const diskReserve = 5 << 30
 
 // sync makes the copy what the share is now. Nothing of it is seen before all
-// of it is there: a node that dies halfway leaves the copy as it was.
+// of it is there: a machine that dies halfway leaves the copy as it was.
 func (d copyDir) sync(ctx context.Context, src copySource, sp copySpec, progress func(done, total int64)) (note string, err error) {
 	if err := os.MkdirAll(d.at("part"), 0o700); err != nil {
 		return "", err
@@ -581,7 +581,7 @@ func (d copyDir) commit(sp copySpec, files []copyFile) error {
 }
 
 // keepChanges puts by what an app changed in its copy while it ran here: the
-// next sync brings back what the first node has, and nobody's notes are to be
+// next sync brings back what the first machine has, and nobody's notes are to be
 // lost to that. The copy itself stays as it is until then, should the first go
 // away again, but counts as out of date. It returns the folder the changes are
 // in, "" if there are none.
@@ -594,7 +594,7 @@ func (d copyDir) keepChanges(title string) (string, error) {
 	for _, f := range t.Files {
 		was[f.P] = f
 	}
-	to := nodePath("changed", sanitizeName(title)+"-"+time.Now().Format("2006-01-02-150405"))
+	to := peerPath("changed", sanitizeName(title)+"-"+time.Now().Format("2006-01-02-150405"))
 	kept := false
 	err := filepath.WalkDir(d.at("files"), func(p string, e fs.DirEntry, err error) error {
 		if err != nil || !e.Type().IsRegular() {
@@ -651,15 +651,15 @@ func copyTo(from, to string) error {
 // ---------------------------------------------------------------------------
 // over the tailnet
 
-// nodeRemote asks the node whose shares are copied here.
-type nodeRemote struct {
-	peer   nodePeer
+// peerRemote asks the machine whose shares are copied here.
+type peerRemote struct {
+	peer   peerRec
 	client *http.Client
 }
 
-var errUnpaired = errors.New("that node doesn't copy to this one any more")
+var errUnpaired = errors.New("that machine doesn't copy to this one any more")
 
-func (r *nodeRemote) do(ctx context.Context, method, path string, body io.Reader, from int64) (*http.Response, error) {
+func (r *peerRemote) do(ctx context.Context, method, path string, body io.Reader, from int64) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, "https://"+r.peer.Addr+path, body)
 	if err != nil {
 		return nil, err
@@ -688,7 +688,7 @@ func (r *nodeRemote) do(ctx context.Context, method, path string, body io.Reader
 	return resp, nil
 }
 
-func (r *nodeRemote) tree(ctx context.Context, id string) ([]copyFile, error) {
+func (r *peerRemote) tree(ctx context.Context, id string) ([]copyFile, error) {
 	resp, err := r.do(ctx, "GET", "/files?id="+url.QueryEscape(id), nil, 0)
 	if err != nil {
 		return nil, err
@@ -699,7 +699,7 @@ func (r *nodeRemote) tree(ctx context.Context, id string) ([]copyFile, error) {
 	return t.Files, err
 }
 
-func (r *nodeRemote) file(ctx context.Context, id string, f copyFile, from int64) (io.ReadCloser, error) {
+func (r *peerRemote) file(ctx context.Context, id string, f copyFile, from int64) (io.ReadCloser, error) {
 	q := url.Values{"id": {id}, "p": {f.P}, "s": {strconv.FormatInt(f.S, 10)}, "m": {strconv.FormatInt(f.M, 10)}}
 	ctx, cancel := context.WithCancel(ctx)
 	resp, err := r.do(ctx, "GET", "/file?"+q.Encode(), nil, from)
@@ -715,7 +715,7 @@ func (r *nodeRemote) file(ctx context.Context, id string, f copyFile, from int64
 	return &stallBody{ReadCloser: resp.Body, cancel: cancel, t: time.AfterFunc(stallAfter, cancel)}, nil
 }
 
-// stallBody gives up on a download that stops coming: a node that fell off the
+// stallBody gives up on a download that stops coming: a machine that fell off the
 // network doesn't say goodbye.
 type stallBody struct {
 	io.ReadCloser
@@ -737,7 +737,7 @@ func (b *stallBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// ownFlags is what of a spec's options this node follows: those it would have
+// ownFlags is what of a spec's options this machine follows: those it would have
 // sent itself. They come from another machine, and end up in a command.
 func ownFlags(flags []string) (out []string) {
 	for _, f := range flags {
