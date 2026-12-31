@@ -415,7 +415,7 @@ The code is good once, for ten minutes. From then on each share shows both links
 | | On the peer |
 |---|---|
 | files, folders, zips, websites | up all the time; changes follow within about ten seconds (a folder with very many files: a little later), and passwords, expiry and `tshare rm` do too |
-| apps (`tshare run`, `tshare host`) | after `tshare peer copy <share>` on the first machine and `tshare peer apps on` on the peer: the folder is copied, and the app starts there only while the first is away (about half a minute), and stops when it is back |
+| apps (`tshare run`, `tshare host`) | after `tshare peer copy <share>` on the first machine and `tshare peer apps on` on the peer: the folder is copied, and the app starts there only while the first is away (it takes over within about a minute), and stops when it is back |
 | more than 20 GB | after `tshare peer copy <share>` |
 | inboxes and anything that takes uploads, `--once` / `-n` / `--max-bytes`, `--k-lock`, `-s`, rooms, calls, Kuma, Ollama, Syncthing, `-l` | not copied: they can't be in two places, and `tshare peer` says why |
 
