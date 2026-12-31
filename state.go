@@ -389,8 +389,8 @@ func savePersist(s *share) error {
 func init() { register(cmdResume, "resume") }
 
 func cmdResume(args []string) {
-	if peering != nil {
-		peering.Start()
+	for _, rs := range residents {
+		rs.start()
 	}
 	des, err := os.ReadDir(persistDir())
 	if err != nil || len(des) == 0 {

@@ -53,6 +53,9 @@ import (
 func init() {
 	shareKinds = append(shareKinds, setupSyncthing)
 	register(cmdSyncthing, "syncthing")
+	computerSources = append(computerSources, stComputers)
+	computerID = stMyID
+	computerJoin = &joinHooks{Ready: stReady, Folders: stFoldersToGive}
 }
 
 // cmdSyncthing: `tshare syncthing [flags] [folder…]` is `tshare --syncthing …`,
@@ -376,6 +379,20 @@ type stInviteDoc struct {
 	Name       string    `json:"name"`
 	Folders    []stOffer `json:"folders"`
 	Introducer bool      `json:"introducer"`
+
+	// Computers is set instead of Version when a folder is one that tshare
+	// itself uses on every computer (specialFolder). It has to go where tshare
+	// looks for it, so a tshare that doesn't know of those has to refuse.
+	Computers int `json:"tshare_computers,omitempty"`
+}
+
+func (d stInviteDoc) special() bool {
+	for _, f := range d.Folders {
+		if specialByID(f.ID) != nil {
+			return true
+		}
+	}
+	return false
 }
 
 type stInvite struct {
@@ -409,6 +426,9 @@ func setupSyncthing(c *config, s *share) (bool, error) {
 		return true, err
 	}
 	inv := &stInvite{s: s, st: st, doc: stInviteDoc{Version: 1, Device: id, Name: name, Folders: offers, Introducer: !c.SyncthingSolo}}
+	if inv.doc.special() {
+		inv.doc.Version, inv.doc.Computers = 0, 1
+	}
 	s.roots = []rootEnt{{Name: name, Abs: "Syncthing invite · " + inv.folderWords()}}
 	s.srvProxy = inv
 	s.afterAnnounce = inv.announce
@@ -426,11 +446,19 @@ func stOffers(st *stClient, c *config, me string) ([]stOffer, error) {
 	if c.ReadOnly {
 		kind = "receiveonly" // --ro: devices that join get a copy they can't change for the others
 	}
-	offer := func(f stObj) stOffer { return stOffer{ID: stStr(f, "id"), Label: stStr(f, "label"), Type: kind} }
+	offer := func(f stObj) stOffer {
+		o := stOffer{ID: stStr(f, "id"), Label: stStr(f, "label"), Type: kind}
+		if specialByID(o.ID) != nil {
+			o.Type = "sendreceive" // every computer writes its own part of it
+		}
+		return o
+	}
 	var out []stOffer
 	if len(c.Paths) == 0 {
 		for _, f := range have {
-			if stStr(f, "type") != "receiveencrypted" { // it holds what it can't read, and can't hand that on
+			// not one that holds what it can't read, and so can't hand on; nor tshare's
+			// own, which are for your own computers (tshare computers add)
+			if stStr(f, "type") != "receiveencrypted" && specialByID(stStr(f, "id")) == nil {
 				out = append(out, offer(f))
 			}
 		}
@@ -456,6 +484,11 @@ func stOffers(st *stClient, c *config, me string) ([]stOffer, error) {
 		}
 		if found == nil { // new to Syncthing: add it here first
 			found = stObj{"id": stFolderID(), "label": filepath.Base(abs)}
+			for _, sf := range specialFolders {
+				if stSamePath(sf.Dir(), abs) {
+					found = stObj{"id": sf.Prefix + stFolderID(), "label": sf.Label}
+				}
+			}
 			if err := st.addFolder(stStr(found, "id"), stStr(found, "label"), abs, "sendreceive"); err != nil {
 				return nil, err
 			}
@@ -563,6 +596,14 @@ func (inv *stInvite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rel == "invite.json" && get:
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(inv.doc)
+	case get && rel == "tshare" && inv.doc.special(): // for a computer that has none (stScriptTshare)
+		exe, err := os.Executable()
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		http.ServeFile(w, r, exe)
 	case get && (rel == "join.sh" || rel == "" && !strings.Contains(r.Header.Get("Accept"), "text/html")):
 		// the link itself, asked for by curl, is the script too: curl <link> | sh
 		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
@@ -639,6 +680,7 @@ func (inv *stInvite) join(w http.ResponseWriter, r *http.Request) {
 			inv.s.trigger(fmt.Sprintf("the invite was used %d time(s)", n))
 		}
 	}
+	writeJSON(joinedFile(), joinedRec{Share: inv.s.id, Name: name, ID: id, At: time.Now()}) // for whoever waits for it (computers.go)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "device": inv.doc.Device, "name": inv.doc.Name, "folders": len(inv.doc.Folders)})
 }
@@ -711,6 +753,11 @@ func (inv *stInvite) script(link string) string {
 	// it carries it, to say who joined with
 	fmt.Fprintf(&b, "LINK=%s\nPASSWORD=%s\nHOST_ID=%s\nHOST_NAME=%s\n", shQuote(link), shQuote(inv.s.getPassword()),
 		shQuote(d.Device), shQuote(stCleanName(d.Name)))
+	if d.special() {
+		fmt.Fprintf(&b, "OS=%s\nARCH=%s\n", shQuote(runtime.GOOS), shQuote(runtime.GOARCH))
+		b.WriteString(stScriptTshare)
+		return b.String()
+	}
 	fmt.Fprintf(&b, "DEVICE_JSON=%s\n", shQuote(js(stObj{
 		"deviceID": d.Device, "name": d.Name, "addresses": []string{"dynamic"}, "introducer": d.Introducer})))
 	b.WriteString(stScriptBody)
@@ -735,6 +782,28 @@ const stScriptHead = `# It adds that device to the Syncthing on this one, adds t
 #   … | sh              folders go under your home folder
 #   … | sh -s -- ~/Sync …or under ~/Sync
 set -eu
+`
+
+// stScriptTshare is the script when a folder is tshare's own: tshare has to be
+// there, so it is put there if it is missing, and does the rest itself.
+const stScriptTshare = `say() { printf '%s\n' "$*"; }
+die() { printf 'tshare: %s\n' "$*" >&2; exit 1; }
+command -v curl >/dev/null 2>&1 || die "curl is needed"
+bin=$HOME/.local/bin/tshare
+if command -v tshare >/dev/null 2>&1; then
+  bin=$(command -v tshare)
+elif [ ! -x "$bin" ]; then
+  os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m)
+  case $arch in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
+  [ "$os/$arch" = "$OS/$ARCH" ] || die "this needs tshare on this computer, and $HOST_NAME's is for another kind ($OS/$ARCH, not $os/$arch). Build it from https://github.com/logiota/TShare, then run this again"
+  say "1 putting tshare on this computer: $bin, the same one as on $HOST_NAME"
+  mkdir -p "$HOME/.local/bin"
+  curl -fsS ${PASSWORD:+-u ":$PASSWORD"} -o "$bin.new" "${LINK}tshare" || { rm -f "$bin.new"; die "the invite isn't answering — has the link expired?"; }
+  chmod 755 "$bin.new" && mv "$bin.new" "$bin"
+fi
+(cd / && "$bin" computers --json >/dev/null 2>&1) || die "the tshare on this computer ($bin) is too old for this: update it, then run this again"
+say "2 joining $HOST_NAME"
+if [ -n "$PASSWORD" ]; then "$bin" syncthing join "$LINK" "$@" -p "$PASSWORD"; else "$bin" syncthing join "$LINK" "$@"; fi
 `
 
 const stScriptBody = `BASE=${1:-$HOME}
@@ -914,6 +983,96 @@ $('send').onclick=function(){
 `))
 
 // ---------------------------------------------------------------------------
+// the computers it syncs with (computers.go)
+
+// stQuick is this computer's Syncthing for a question on the side: one that
+// takes long to answer isn't waited for.
+func stQuick() (*stClient, error) {
+	c := defaultConfig()
+	applyConfig(c, nil)
+	st, err := stLocal(c)
+	if err != nil {
+		return nil, err
+	}
+	st.hc.Timeout = 4 * time.Second
+	return st, nil
+}
+
+func stMyID() string {
+	if st, err := stQuick(); err == nil {
+		id, _, _ := st.who()
+		return id
+	}
+	return ""
+}
+
+func stReady() error {
+	st, err := stQuick()
+	if err != nil {
+		return errors.New("adding a computer goes by Syncthing, which isn't on this one yet: brew install syncthing && brew services start syncthing")
+	}
+	_, _, err = st.who()
+	return err
+}
+
+// stFoldersToGive is what a computer that is added can be given: what tshare
+// keeps on all of them, then the folders Syncthing has.
+func stFoldersToGive() (out []joinFolder, err error) {
+	for i, sf := range specialFolders {
+		out = append(out, joinFolder{Label: sf.Label, Path: sf.Dir(), Special: &specialFolders[i]})
+	}
+	st, err := stQuick()
+	if err != nil {
+		return out, err
+	}
+	have, err := st.list("folders")
+	for _, f := range have {
+		if stStr(f, "type") != "receiveencrypted" && specialByID(stStr(f, "id")) == nil {
+			out = append(out, joinFolder{Label: stCleanName(stOffer{ID: stStr(f, "id"), Label: stStr(f, "label")}.title()), Path: expandHome(stStr(f, "path"))})
+		}
+	}
+	return out, err
+}
+
+// stComputers is every device this Syncthing knows, and the folders each has.
+func stComputers() (out []computerRow) {
+	st, err := stQuick()
+	if err != nil {
+		return nil
+	}
+	me, _, err := st.who()
+	if err != nil {
+		return []computerRow{{Self: true, Part: computerPart{Icon: "🔄", Todo: "its Syncthing isn't running: the computers can't hear from each other"}}}
+	}
+	devices, _ := st.list("devices")
+	folders, _ := st.list("folders")
+	var conns struct {
+		Connections map[string]struct{ Connected bool }
+	}
+	st.do("GET", "/rest/system/connections", nil, &conns)
+	seen := map[string]struct{ LastSeen time.Time }{}
+	st.do("GET", "/rest/stats/device", nil, &seen)
+	for _, d := range devices {
+		id := stStr(d, "deviceID")
+		r := computerRow{ID: id, Names: []string{stCleanName(stStr(d, "name"))}, Named: true, Self: id == me, Seen: seen[id].LastSeen, Here: conns.Connections[id].Connected}
+		if r.Names[0] == "" {
+			r.Names[0] = stCleanName(id[:min(7, len(id))])
+		}
+		var has []string
+		for _, f := range folders {
+			if specialByID(stStr(f, "id")) == nil && (r.Self || stHasDevice(f, id)) {
+				has = append(has, stCleanName(stOffer{ID: stStr(f, "id"), Label: stStr(f, "label")}.title()))
+			}
+		}
+		if len(has) > 0 {
+			r.Part = computerPart{Icon: "🔄", Does: "syncs " + someOf(has, 3)}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
 // taking an invite: tshare syncthing join <link> [dir]
 
 func stJoinCmd(c *config, out io.Writer) error {
@@ -970,7 +1129,7 @@ func stJoinCmd(c *config, out io.Writer) error {
 		return err
 	}
 	var doc stInviteDoc
-	if json.Unmarshal(b, &doc) != nil || doc.Version == 0 || doc.Device == "" {
+	if json.Unmarshal(b, &doc) != nil || doc.Version == 0 && doc.Computers == 0 || doc.Device == "" {
 		return errors.New("that link isn't a tshare Syncthing invite")
 	}
 	st, err := stLocal(c)
@@ -986,6 +1145,11 @@ func stJoinCmd(c *config, out io.Writer) error {
 		return fmt.Errorf("added here, but %s couldn't be told (%v). Add this device there by hand: %s", doc.Name, err, me)
 	}
 	fmt.Fprintf(out, "  ✓ %s has this device now: they sync as soon as they find each other\n", doc.Name)
+	for _, f := range doc.Folders {
+		if sf := specialByID(f.ID); sf != nil {
+			sf.Joined(func(f string, a ...any) { fmt.Fprintf(out, "  "+f+"\n", a...) })
+		}
+	}
 	return nil
 }
 
@@ -1003,6 +1167,22 @@ func stTake(st *stClient, doc stInviteDoc, base string, out io.Writer) (me, name
 	if host == me {
 		return "", "", errors.New("that invite is from this device itself")
 	}
+	have, err := st.list("folders")
+	if err != nil {
+		return "", "", err
+	}
+	place := map[string]string{} // where each folder goes
+	for _, f := range doc.Folders {
+		place[f.ID] = filepath.Join(base, stDirName(f))
+		if sf := specialByID(f.ID); sf != nil { // where tshare looks for it
+			place[f.ID] = sf.Dir()
+			for _, h := range have {
+				if stStr(h, "id") != f.ID && stSamePath(stStr(h, "path"), sf.Dir()) {
+					return "", "", fmt.Errorf("this computer has its own %q with others already: add %s from here instead (tshare computers add)", f.title(), stCleanName(doc.Name))
+				}
+			}
+		}
+	}
 	added, err := st.addDevice(host, stCleanName(doc.Name), doc.Introducer)
 	if err != nil {
 		return "", "", err
@@ -1011,10 +1191,6 @@ func stTake(st *stClient, doc stInviteDoc, base string, out io.Writer) (me, name
 		fmt.Fprintf(out, "  ✓ added the device %s\n", doc.Name)
 	} else {
 		fmt.Fprintf(out, "  · %s is a device here already\n", doc.Name)
-	}
-	have, err := st.list("folders")
-	if err != nil {
-		return "", "", err
 	}
 	for _, f := range doc.Folders {
 		if f.ID == "" {
@@ -1042,7 +1218,10 @@ func stTake(st *stClient, doc stInviteDoc, base string, out io.Writer) (me, name
 		if kind != "receiveonly" {
 			kind = "sendreceive" // an invite doesn't get to pick anything else
 		}
-		path := filepath.Join(base, stDirName(f))
+		path := place[f.ID]
+		if sf := specialByID(f.ID); sf != nil {
+			sf.Make()
+		}
 		if err := st.addFolder(f.ID, f.Label, path, kind, host); err != nil {
 			return "", "", err
 		}

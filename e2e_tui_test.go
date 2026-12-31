@@ -144,8 +144,9 @@ func TestE2ETUI(t *testing.T) {
 	tm.waitText("NEW SHARE")
 	tm.waitText("[✓] local network only") // flags given on the command line come ticked
 	tm.waitText("$ tshare --local --no-notify /")
-	// the rule above the command spans the window: 32 rows, the last three the footer
-	tm.wait("a 112-column frame", func(s *screen) bool { return displayWidth(s.line(30)) == 112 })
+	tm.waitText("⏎ Shares hello.txt · for this network only · for 15 days") // what ⏎ would do, in words
+	// the rule above that spans the window: 32 rows, the last four the footer
+	tm.wait("a 112-column frame", func(s *screen) bool { return displayWidth(s.line(29)) == 112 })
 
 	// a checkbox, by mouse: tick it, see the command change, untick it
 	tm.click("[ ] one download")

@@ -37,6 +37,8 @@ var subcommands = map[string][]string{
 	"kuma":       {"install", "status"},
 	"syncthing":  {"join"},
 	"peer":       {"add", "join", "copy", "skip", "apps", "resume", "remove"},
+	"computers":  {"add"},
+	"ios":        {"add", "record", "renew", "remove", "bridge", "phone"},
 }
 
 // completions is what fits where the cursor is: words are the arguments typed

@@ -168,6 +168,12 @@ claude mcp add tshare -- /usr/local/bin/tshare mcp --allow ~/Shared
 
 A bar on top shows the three all the time: which one this is, and what each holds so far (`🔒 tailnet 🏠 📡` · `🚀 npm start` · `-p •••••• -e 1d`). In steps 1 and 2 every row has a letter, and the letter ticks it: the letter of its flag where that is one (`t` is tailnet, `l` LAN only, `s` a server, `u` an inbox), `r` or `k` and a letter for the mesh and the passkeys (`k` `t` is `--k-trust`), and one of its own otherwise (`i` internet, `f` files, `b` a website, `a` an app, `d` a download, `m` a room). Any other letter is its flag in all three, so `p` sets a password from anywhere. ⌫ is the step before, and ⏎ shares what the three add up to from any of them (`!` runs it in this terminal, `C` copies the command). Once it is shared, the screen shows it among the shares. Flags given after `-w` come ticked, and a folder with a site in it starts as a website. With no terminal (`tshare -w | cat`) the three steps are printed as text.
 
+Above the command, a line says in words what ⏎ will do (`⏎ Shares report.pdf · for anyone with the link · for 15 days`), and while something is being done, the last line says what, and for how long already.
+
+### Your computers: `P`
+
+`P` on either screen shows [your computers](#your-computers-tshare-computers): a line for each, what it does for the others, and in ⚠ what is left to do. `a` adds one in three steps (what it is for, the one command to run there, and what happens as it joins), and `u` updates the iPhone's apps now, each step on the screen as it happens. ⌫ goes back.
+
 The option list keeps no copy of its own: the rows come from tshare's real flag set, the explanations from `--help` and the keys from the flag names, so it can't fall out of date, and a test fails if an option ever ships without an explanation.
 
 ## Share a running server (`-s`)
@@ -421,6 +427,38 @@ The code is good once, for ten minutes. From then on each share shows both links
 
 The two talk directly over the tailnet, never through Funnel: the first machine listens on its tailnet address only, with TLS 1.3, a certificate the code pinned, and a key the peer got when it was paired. The peer holds copies of your files, your links and their passwords, so pair only machines you trust as much as this one. If your tailnet has access rules, the peer must be allowed to reach the first machine (its port is in `~/.tshare/peer/peer.json`). Joining installs the login agent on macOS, so that it goes on after a restart; on Linux, run `tshare resume` at login.
 
+## Your computers (`tshare computers`)
+
+One list of your computers, with what each does for the others: which folders [Syncthing](#pair-syncthing-devices-with-one-command-tshare-syncthing) syncs with it, whether it is a [peer](#peers-copies-on-another-machine-tshare-peer), whether it keeps your [iPhone's apps](#iphone-apps-you-build-yourself-tshare-ios) signed, and what is left to do there. `tshare -w`, then `P`, is the same on a screen, with the steps to add one.
+
+```sh
+tshare computers                        # who is in touch, and what each does
+tshare computers add ~/Notes            # another computer syncs this folder
+tshare computers add --iphone ~/Notes   # …and helps to keep the iPhone's apps signed
+```
+
+`add` prints one command, `curl -fsS https://<node>.ts.net/<token>/join.sh | sh`, to run on the other computer. It is good once, for an hour, and there is nothing to accept on either side. It is a Syncthing invite, so Syncthing has to be running on both computers. For `--iphone` it also puts tshare in `~/.local/bin` there if it is missing, which works when both have the same system and chip; otherwise it says what to install.
+
+## iPhone apps you build yourself (`tshare ios`)
+
+An app you install from Xcode stops opening after 7 days with a free Apple ID, and after a year with a paid one. `tshare ios` signs and installs it again before that, from this Mac or another of yours, whether the iPhone is on this network or reachable over Tailscale.
+
+```sh
+tshare ios add ~/dev/MyApp     # build it, install it, and renew it from now on
+tshare ios                     # which apps, until when they open, and what is in the way
+tshare ios renew               # build and install now: how a change to the source gets there early
+tshare ios bridge -- <cmd>     # any command of Xcode's tools, with a far iPhone within its reach
+```
+
+It takes a Mac with Xcode, signed in to your Apple ID, and an iPhone that was connected to that Mac by cable once, with Developer Mode on. An install script of your own can end in `tshare ios record "$APP" "$UDID" "$PWD/install.sh"`; tshare then runs that script with `BUILD_ONLY=1` to build the app.
+
+- **When.** Three days before an app stops opening, it is built from its source as it is then, and installed. If the source doesn't build, the version you have is signed again. A change to the source reaches the iPhone at that point, or when you run `tshare ios renew`.
+- **What is in the way is said** by a notification, `tshare ios`, `tshare computers` and `tshare doctor`: Xcode is signed out, the iPhone is locked, off or full (a free Apple ID allows three such apps on a device). It goes on trying, and carries on by itself once that is right.
+- **Several Macs.** `tshare computers add --iphone` adds one. The finished apps are kept the same on all of them by Syncthing; the source and the build command stay where they are. The Mac with the source goes first, the next one steps in at two days left if it hasn't, and only one installs.
+- **After a restart** it goes on by the same login agent as `--persist`. No app, no process.
+
+**Through Tailscale.** Xcode finds an iPhone by its announcement on the local network, and Tailscale doesn't carry those. When the iPhone isn't here, tshare announces it in its place for as long as the install takes, and passes the connections on to its tailnet address. Only this Mac can use that. Tailscale has to be on on the iPhone, and `tshare ios phone <name>` says which device of your tailnet it is if tshare can't tell. This part leans on how Xcode's tools behave today, and an update to Xcode or iOS can break it. **It is tested against a stand-in iPhone; an install on a real one on another network hasn't been tried yet.** The method is from [RoamRun](https://github.com/mh-mobile/RoamRun) (MIT) and Kevin Paterson's write-up of it; the code here is tshare's own.
+
 ## Uptime Kuma monitor (`tshare kuma`)
 
 Expose your [Uptime Kuma](https://github.com/louislam/uptime-kuma) status monitor over the funnel with one command:
@@ -634,6 +672,7 @@ Every other file is a module that registers what it adds when it's built in. The
 | Reticulum | `-tags norns` | `tshare r`, `--r-send`, `--r-notify`, `--r-trust` |
 | passkeys | `-tags nokeys` | `tshare k`, `--k-lock`, `--k-only`, `--k-trust` |
 | peers | `-tags nopeer` | `tshare peer` |
+| iPhone apps | `-tags noios` | `tshare ios`, `tshare computers add --iphone` |
 | cleanup | `-tags nocleanup` | `tshare cleanup` |
 | the login agent | `-tags noagent` | `tshare agent`, and `--persist` installing it for you |
 
@@ -650,7 +689,7 @@ make mrns      # Reticulum against microReticulum's own interop programs (after 
 make vectors   # remake the Reticulum test vectors from the reference
 ```
 
-`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, an app, a folder and a service on demand (put to sleep, then woken by a browser and by a script; behind a door by default, and not with `-d never`), strangers who get not one byte back and guessers who are banned (through a stand-in for Tailscale's proxy, with shares killed under it), Ollama, a Syncthing invite taken by three devices (with `tshare syncthing join`, and with `curl … | sh`), the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), a peer that keeps copies (the first machine shut down, killed, brought back, unpaired and panicked), two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages, and an address swap by code), and passkeys with a software authenticator standing in for a phone (a trust link used up, sign-in in front of a file, an app and a server at the root, `--k-only`, `untrust`). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard, yt-dlp and Syncthing, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent, your Syncthing or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
+`make check` builds the real binary with the race detector and drives it the way people do: every kind of share over real HTTP, `--persist` surviving a simulated reboot, yt-dlp downloads, an app, a folder and a service on demand (put to sleep, then woken by a browser and by a script; behind a door by default, and not with `-d never`), strangers who get not one byte back and guessers who are banned (through a stand-in for Tailscale's proxy, with shares killed under it), Ollama, a Syncthing invite taken by three devices (with `tshare syncthing join`, and with `curl … | sh`), the GUI, the MCP server, the terminal UI in a real pseudo-terminal (mouse clicks, copying by emoji, stopping a share), a peer that keeps copies (the first machine shut down, killed, brought back, unpaired and panicked), two tshare installs on a loopback Reticulum link (a message, a file, remote `ls` and `stop`, a link and a download alert sent as messages, and an address swap by code), iPhone apps against a stand-in Xcode and a stand-in iPhone (renewed when due, signed again when the source is broken, waiting while Xcode is signed out, installed through the Tailscale detour, and taken over by a second Mac that was added with the one command), and passkeys with a software authenticator standing in for a phone (a trust link used up, sign-in in front of a file, an app and a server at the root, `--k-only`, `untrust`). Every test, unit or end to end, runs in a throwaway home folder with stand-ins for Tailscale, launchctl, notifications, the clipboard, yt-dlp and Syncthing, so it touches nothing on your machine (not your shares, your Funnel mounts, your login agent, your Syncthing or your `rnsd`) and needs no network; no test broadcasts on the LAN. A test checks that the stand-ins are the ones found. It ends by building every optional module left out, alone and together, plus Linux, plus `main.go` on its own. Any data race, panic or crash in any share's log fails the run.
 
 Reticulum is held to the reference implementation three ways, and to microReticulum one. Unit tests reproduce vectors made by the Python reference byte for byte (keys, announces, packets, a Link handshake, interface access codes, LXMF messages and stamps), and fuzz every parser. Two tshare nodes run the whole stack against each other in memory, including a medium that drops 8% of packets. `make interop` runs tshare against the reference itself over UDP, in both directions: packets and proofs, a Link's whole life, requests, Resources (compressed too), and LXMF as a packet, over a Link and as a Resource with a file, with the reference demanding stamps and ratchets. `make mrns` puts tshare where the four native test programs of [microReticulum](https://github.com/attermann/microReticulum) expect their peer (a packet each way, a Link closed once from each end, a request, a Resource); all four pass. They need a clone and a C++ build, so they aren't part of `make check`, and they must be built with `make mrns-build`: built plainly, they announce to the whole local network.
 
@@ -665,6 +704,7 @@ Reticulum is held to the reference implementation three ways, and to microReticu
 - Funnel/serve traffic is proxied in by the local tailscaled over loopback; only those loopback requests are trusted to arrive token-less (tailscaled already matched the mount). Any direct connection — every LAN peer, and everything in `--local` — must present the token in the path.
 - `--k-lock` adds a passkey (WebAuthn) check after the token and password: the signature, the origin it was made for and the use counter are verified against public keys in `~/.tshare/passkeys.json`; sessions are HMAC-signed cookies (HttpOnly, SameSite=Lax, Secure over https) that end when the share restarts or the passkey is untrusted. A trust link is a one-time-by-default secret: treat it like a password until it's used.
 - A Syncthing invite lets whoever has the link put their device on the folders it offers, and (without `--syncthing-solo`) makes this machine that device's introducer: treat the link like a password, and narrow it with `-n 1`, `-e` or `-p`. A device ID is checked by Syncthing itself before it is added, and tshare only adds — it never replaces a device or a folder Syncthing has.
+- An invite made by `tshare computers add --iphone` also serves this computer's own `tshare` program, which the command runs on the other one; it is good for one computer and one hour. Computers added this way can put apps on your iPhone, so add only your own. None of them follows a path or a command another one wrote: the build commands stay on the Mac they are for.
 - Path traversal blocked (clean + symlink-resolved confinement); dotfiles inside shared folders are never listed, served, or zipped; upload names sanitized, collisions auto-renamed, size-capped.
 - `noindex` headers everywhere; access log shows every request live (404/401/410 and unanswered ones flagged with ⚠; under a valid link also raised as desktop notifications with IP + URL); `tailscale serve` requests show the tailnet identity.
 - Requests without a valid link get no answer, and whoever keeps guessing is banned from every share here ([how, and what can't be hidden](#strangers-get-no-answer-and-guessers-are-banned)). The address a visitor is banned by is the one Tailscale reports, and only Tailscale's word is taken for it: a header sent by anybody else is ignored.

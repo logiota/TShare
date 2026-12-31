@@ -114,6 +114,15 @@ var helpTopics = []helpTopic{
 		"tshare peer add              pair another machine: prints what to run there",
 		"tshare peer                  what it has, and what it can't have",
 	}},
+	{"computers", "COMPUTERS", "your other computers, and adding one", []string{"computer", "control"}, []string{
+		"tshare computers             what each of them does for the others",
+		"tshare computers add ~/Notes   one command for another computer: it syncs this folder",
+	}},
+	{"ios", "IPHONE APPS", "apps you built, kept signed on your iPhone", []string{"iphone", "xcode"}, []string{
+		"tshare ios add ~/dev/MyApp   build it, install it, and renew it from now on",
+		"tshare ios renew             build and install all of them now",
+		"tshare computers add --iphone   another Mac that takes over when this one can't",
+	}},
 	{"output", "OUTPUT & LIFECYCLE", "background, persist, QR, clipboard, JSON", []string{"lifecycle", "background"}, []string{
 		"tshare -b big.iso            in the background: tshare ls, set, rm",
 		"tshare --persist ~/Public    comes back, same link, after a reboot",
@@ -448,7 +457,8 @@ USAGE
   tshare tui [path]                   terminal UI: every share (click an emoji to copy its
                                       link), and a new one started right there
   tshare -w [path]                    any share in three steps, a screen each: the platform,
-                                      the type of share, its options — space is next
+                                      the type of share, its options — space is next.
+                                      P there is your computers, and adding one
   tshare gui                          point-and-click in your browser: pick, tick, share, manage
   tshare mcp [--allow dir]            MCP server so AI agents can share and manage (see AI.md)
   tshare host [dir]                   auto-detect the stack in a folder & host it
@@ -490,6 +500,11 @@ USAGE
   tshare unban <addr|range>... --all  let them in again (--all: everybody)
   tshare peer [add | join <code>]     another machine of your tailnet keeps copies of what
                                       you share, at its own address (tshare help peer)
+  tshare computers [add]              your computers and what each does for the others;
+                                      add: one command to run on another one
+                                      (tshare help computers)
+  tshare ios [add <project>]          keep the iPhone apps you build signed and installed,
+                                      also through Tailscale (tshare help ios)
   tshare template save/ls/rm          manage reusable flag presets (templates)
   tshare resume                       restart shares saved with --persist
   tshare decrypt [-p pw] <f.enc>...   decrypt files received by an --encrypt inbox
@@ -524,6 +539,42 @@ PEER
   aside in ~/.tshare/peer/changed when the first is back. Not copied: inboxes and
   anything else that takes uploads, links with a download limit, passkey locks,
   servers shared with -s, rooms, calls. Bans count on both.
+
+COMPUTERS
+  tshare computers                    each of your computers, whether it is in touch, what
+                                      it does for the others, and what is left to do there
+  tshare computers add [--iphone] [folder…]
+                                      prints one command to run on the other computer. It is
+                                      good once, for an hour, and there is nothing to accept
+                                      on either side. --iphone: it helps to keep your
+                                      iPhone's apps signed; a folder: Syncthing syncs it
+  tshare computers --json             the same list for scripts
+  Computers are added by a Syncthing invite, so Syncthing has to run on both. With
+  --iphone the command also puts tshare there if it is missing, which works when
+  both have the same system and chip.
+  The same on a screen of its own: tshare -w, then P.
+
+IPHONE APPS (macOS, with Xcode)
+  An app you build yourself stops opening after 7 days with a free Apple ID, and
+  after a year with a paid one. tshare signs and installs it again three days
+  before that, from its source as it is then.
+  tshare ios                          which apps, until when they open, and what is wrong
+  tshare ios add <project> [--scheme name] [--phone name] [--team id]
+                                      build and install it now, and renew it from now on
+  tshare ios record <App.app> <UDID> <script>
+                                      the last line of an install script of your own: that
+                                      script builds it from then on (run with BUILD_ONLY=1)
+  tshare ios renew [app]…             build and install now, without waiting for the date
+  tshare ios remove <app>             don't renew it any more; it stays on the iPhone
+  tshare ios bridge [iPhone] [-- cmd…]
+                                      Xcode's tools reach an iPhone that is elsewhere, over
+                                      Tailscale, while this (or the command) runs
+  tshare ios phone [iPhone] <name>    which device of your tailnet the iPhone is
+  It takes Xcode signed in to your Apple ID, and the iPhone paired with this Mac by
+  cable once, with Developer Mode on. If the source doesn't build, the version you
+  have gets a new signature. If something is in the way (Xcode signed out, the
+  iPhone locked or off), it says so and goes on trying. More than one Mac: tshare
+  computers add --iphone, and whichever can does it.
 
 MEDIA
   Images/video/audio play in the browser (streamable, seekable); every folder

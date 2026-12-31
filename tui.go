@@ -40,6 +40,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -187,9 +188,14 @@ type tui struct {
 	pasting    bool
 	pasteBuf   string
 
+	comp  compScreen // the computers screen (tui_computers.go)
+	seams compSeams
+	alarm []newsLine // what is wrong on it, for the shares screen
+
 	status string
 	busy   string
-	action string // set to leave the loop: "run", "quit"
+	since  time.Time // …and since when
+	action string    // set to leave the loop: "run", "quit"
 	post   chan func()
 
 	keyOf  map[*option]shortcut // what to type for each option (catalog.go)
@@ -235,7 +241,7 @@ func newTUI(b *builder, wizard bool) *tui {
 		osc52: os.Getenv("SSH_TTY") != "" || os.Getenv("SSH_CONNECTION") != "",
 		out:   os.Stdout, size: termSize, copyFn: copyClipboard, openFn: openBrowser, launchFn: launchShare, liveFn: liveShares,
 		meshFn: func() []meshMsg { return recentMesh(3) }, hinted: map[string]bool{}}
-	u.dashFn = u.dash.set
+	u.dashFn, u.seams = u.dash.set, realSeams()
 	u.agentFn = func(on bool) error {
 		if on {
 			return loginAgent.Install()
@@ -282,6 +288,7 @@ func (u *tui) reload() {
 	}
 	u.dashAt, u.dashPW, u.dashOn = u.dash.running()
 	u.mesh = u.meshFn()
+	u.alarm = slices.DeleteFunc(computerNews(), func(n newsLine) bool { return n.Mark != "⚠" })
 }
 
 // meshMsg is one line of ~/.tshare/rns/messages.jsonl, where tshare rns
@@ -428,6 +435,9 @@ func (u *tui) shown(o *option) string {
 // building a frame
 
 func (u *tui) buildHead() []row {
+	if u.comp.on {
+		return u.compHead()
+	}
 	if u.step > 0 {
 		return u.buildStepper()
 	}
@@ -458,6 +468,9 @@ func (u *tui) buildHead() []row {
 // rows: the shares and the start of a new one — or, once that is being built
 // in earnest, the step it has reached.
 func (u *tui) buildBody() []row {
+	if u.comp.on {
+		return u.compBody()
+	}
 	if u.step > 0 {
 		return u.buildStep()
 	}
@@ -505,7 +518,12 @@ func (u *tui) buildBody() []row {
 	rows = append(rows, spread(W, []cell{title, u.widget("target", style, tv, tw, u.editTarget), key}, mode))
 	rows = append(rows, u.flow(u.quickCells(), 1)...)
 	steps := "▸ any share in three steps: platform, type of share, options"
-	return append(rows, row{u.text("", " "), u.widget("all", "", steps, min(displayWidth(steps), max(1, W-4)), u.toggleSteps), u.text("2", " w")})
+	rows = append(rows, row{u.text("", " "), u.widget("all", "", steps, min(displayWidth(steps), max(1, W-4)), u.toggleSteps), u.text("2", " w")},
+		u.computersRow("▸ your computers: what each does for the others, and add one"))
+	for _, n := range u.alarm {
+		rows = append(rows, u.para([]cell{u.text(markStyle[n.Mark], "   "+n.Mark+" ")}, "1;33", n.Text)...)
+	}
+	return rows
 }
 
 // optName is an option as its row shows it: its box, its flag, and its value
@@ -702,9 +720,13 @@ func (u *tui) buildFoot(bodyH int) []row {
 		from, to, of := u.scroll+1, min(u.scroll+bodyH, len(u.body)), len(u.body)
 		note = u.fit(W-rowWidth(buttons)-2, fmt.Sprintf(" %d–%d of %d · scroll for more ", from, to, of), fmt.Sprintf(" %d–%d of %d ", from, to, of))
 	}
-	rule := append(row{u.text("2", strings.Repeat("─", max(0, W-displayWidth(note)-rowWidth(buttons)))), u.text("2", note)}, buttons...)
 	cmdW := max(1, W-4)
 	cmd := row{u.text("1;32", " $ "), u.widget("cmd", "", fitW(u.commandLine(true), cmdW), cmdW, u.editCmd)}
+	if u.comp.on { // there is no share to start there
+		buttons = []cell{u.text("2", "─ "), u.widget("copycmd", "", "[C copy cmd]", 12, func() { u.compKey("C") }), u.text("2", " ─")}
+		cmd = row{u.text("1;32", " $ "), u.textW("", u.compCommand(), cmdW)}
+	}
+	rule := append(row{u.text("2", strings.Repeat("─", max(0, W-displayWidth(note)-rowWidth(buttons)))), u.text("2", note)}, buttons...)
 
 	// The line being typed shows its END when it's longer than the window:
 	// that's where the cursor is. After it, the longest of the tails that fits.
@@ -760,12 +782,14 @@ func (u *tui) buildFoot(bodyH int) []row {
 	case u.mode == "confirm":
 		line = row{u.textW("1;33", " "+u.prompt, W)}
 	case u.busy != "":
-		line = row{u.textW("33", " ⏳ "+u.busy, W)}
+		line = row{u.textW("33", " ⏳ "+u.busy+"… "+seconds(time.Since(u.since)), W)}
 	case u.status != "":
 		line = row{u.textW("", " "+u.status, W)}
 		if more := "? keys · esc quit "; displayWidth(u.status)+displayWidth(more)+4 <= W {
 			line = spread(W, []cell{u.text("", " "+u.status)}, []cell{u.text("2", more)})
 		}
+	case u.comp.on:
+		line = row{u.textW("2", u.compLegend(), W)}
 	case u.step == lastStep: // nothing has happened yet: how the keys of this step work
 		line = row{u.textW("2", u.fit(W, " ⏎ share · ⌫ back · a letter is its flag: p is -p, -pe --persist, k t --k-trust · ? every key · esc quit",
 			" ⏎ share · ⌫ back · a letter is its flag: p is -p · ? keys · esc quit",
@@ -778,7 +802,31 @@ func (u *tui) buildFoot(bodyH int) []row {
 		line = row{u.textW("2", u.fit(W, " letters are flags: p is -p, -pe --persist, k t --k-trust · ? every key · esc quit",
 			" letters are flags: p is -p · ? every key · esc quit"), W)}
 	}
+	if says, ready := u.saying(); says != "" {
+		style := "1;33"
+		if ready {
+			style = "1;32"
+		}
+		return []row{rule, append(row{u.text(style, " ⏎ ")}, u.textW("", capital(says), W-4)), cmd, line}
+	}
 	return []row{rule, cmd, line}
+}
+
+// saying is plainly, where there is a share being built.
+func (u *tui) saying() (string, bool) {
+	if u.comp.on {
+		return "", false
+	}
+	return u.plainly()
+}
+
+// footRows: a rule, what ⏎ does when there is something to say of that, the
+// command, and one line of what just happened.
+func (u *tui) footRows() int {
+	if says, _ := u.saying(); says != "" {
+		return tuiFootRows + 1
+	}
+	return tuiFootRows
 }
 
 // layout builds the frame for the current state and terminal size, and
@@ -818,7 +866,7 @@ func (u *tui) fit(w int, texts ...string) string {
 	return ""
 }
 
-func (u *tui) bodyH() int { return max(1, u.H-len(u.head)-tuiFootRows) }
+func (u *tui) bodyH() int { return max(1, u.H-len(u.head)-u.footRows()) }
 
 func (u *tui) index(id string) int {
 	for i := range u.widgets {
@@ -990,6 +1038,9 @@ func (u *tui) key(k string) {
 		}
 		return
 	}
+	if u.comp.on && u.compKey(k) {
+		return
+	}
 	armed, picked := u.armed, u.picked
 	u.armed, u.picked = "", ""
 	if k == u.again.key {
@@ -1096,6 +1147,8 @@ func (u *tui) screenKey(k string) bool {
 		u.copyCmd()
 	case "M":
 		u.copyMesh()
+	case "P":
+		u.openComputers()
 	default:
 		return false
 	}
@@ -1666,7 +1719,7 @@ func (u *tui) async(label string, work func() func()) {
 		u.status = "one thing at a time — still " + u.busy
 		return
 	}
-	u.busy = label
+	u.busy, u.since = strings.TrimSuffix(label, "…"), time.Now()
 	go func() {
 		done := work()
 		u.post <- func() { u.busy = ""; done() }
@@ -1694,7 +1747,7 @@ func (u *tui) share() {
 	if o := u.find("password"); o != nil && o.on && u.genPW != "" && o.value == u.genPW {
 		pw = u.genPW
 	}
-	u.async("starting the share…", func() func() {
+	u.async(u.waitsFor(), func() func() {
 		rec, err := u.launchFn(argv)
 		return func() {
 			if err != nil {
@@ -1826,6 +1879,8 @@ func (u *tui) help() {
 		"         D  the dashboard on or off · 0 copies its link, again its password",
 		"         A  restore shares after a reboot (the login agent) on or off",
 		"         M  copy who sent the newest mesh message, again for the one before",
+		"COMPUTERS  P  what each of your computers does, and add one: it syncs, or",
+		"         keeps your iPhone's own apps signed and up to date",
 		"SCREEN   $  edit the command, or paste a whole one    C  copy the command",
 		"         /  filter the options    ?  this    esc  quit",
 		"         ↑ ↓ PgUp PgDn Home End  scroll: nothing is ever selected",
@@ -1909,7 +1964,7 @@ func (u *tui) run() (action string, err error) {
 	sigs := make(chan os.Signal, 4)
 	signal.Notify(sigs, syscall.SIGWINCH, syscall.SIGTERM, syscall.SIGHUP)
 	defer signal.Stop(sigs)
-	tick := time.NewTicker(2 * time.Second)
+	tick, ticks := time.NewTicker(time.Second), 0
 	defer tick.Stop()
 
 	u.reload()
@@ -1933,7 +1988,10 @@ func (u *tui) run() (action string, err error) {
 		case done := <-u.post:
 			done()
 		case <-tick.C:
-			u.reload()
+			if ticks++; ticks%2 == 0 {
+				u.reload()
+			}
+			u.compTick()
 		}
 		u.render()
 	}

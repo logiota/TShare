@@ -252,7 +252,7 @@ func (u *tui) toggleSteps() {
 		return
 	}
 	u.step, u.scroll = max(1, u.stepWas), 0
-	u.status = "any share in three steps: platform, type of share, options · space is next · w shows your shares"
+	u.status = "any share in three steps · space is the next one · ⏎ shares · w your shares"
 }
 
 // next is space. Before leaving step 2 it asks, once, for what the type of
@@ -289,24 +289,34 @@ func (u *tui) missing() bool {
 // the bar on top: the three steps, and what each holds so far
 
 func (u *tui) buildStepper() []row {
-	lead, end := " tshare ", "⏎ share "
-	segW := (u.W - displayWidth(lead) - displayWidth(end)) / lastStep
+	return u.stepBar(" tshare ", "⏎ share ", !u.missing(), u.step, lastStep, func(n int) string { return steps[n].name }, u.stepSummary, u.goStep)
+}
+
+// stepBar draws steps side by side, each with what it holds under its name.
+// The lead and the end give way in a narrow window; goTo is nil where a step
+// can't be picked.
+func (u *tui) stepBar(lead, end string, ready bool, at, last int, name func(int) string, summary func(int) []cell, goTo func(int)) []row {
+	segW := (u.W - displayWidth(lead) - displayWidth(end)) / last
 	if segW < 21 { // a narrow window: the steps matter more than the name
 		lead, end = " ", ""
-		segW = (u.W - 1) / lastStep
+		segW = (u.W - 1) / last
 	}
 	top, sub := row{u.text("1;36", lead)}, row{cell{w: displayWidth(lead)}}
-	for n := 1; n <= lastStep; n++ {
+	for n := 1; n <= last; n++ {
 		mark, style, line, lineStyle := "○", "2", "─", "2"
 		switch {
-		case n == u.step:
+		case n == at:
 			mark, style, line, lineStyle = "▶", "1;36", "━", "36"
-		case n < u.step:
+		case n < at:
 			mark, style, line, lineStyle = "✓", "32", "━", "32"
 		}
-		label := fmt.Sprintf("%s %d %s", mark, n, steps[n].name)
+		label := fmt.Sprintf("%s %d %s", mark, n, name(n))
 		lw := min(displayWidth(label), max(1, segW-1))
-		top = append(top, u.widget(fmt.Sprintf("step:%d", n), style, label, lw, func() { u.goStep(n) }))
+		if goTo != nil {
+			top = append(top, u.widget(fmt.Sprintf("step:%d", n), style, label, lw, func() { goTo(n) }))
+		} else {
+			top = append(top, u.textW(style, label, lw))
+		}
 		switch fw := segW - lw; {
 		case fw > 2:
 			top = append(top, u.text(lineStyle, " "+strings.Repeat(line, fw-2)+" "))
@@ -314,12 +324,12 @@ func (u *tui) buildStepper() []row {
 			top = append(top, cell{w: fw})
 		}
 		sub = append(sub, cell{w: 2})
-		sub = append(sub, u.clip(u.stepSummary(n), max(0, segW-3))...)
+		sub = append(sub, u.clip(summary(n), max(0, segW-3))...)
 		sub = append(sub, cell{w: 1})
 	}
 	if end != "" {
 		style := "2"
-		if !u.missing() {
+		if ready {
 			style = "1;32"
 		}
 		top = append(top, u.text(style, end))
@@ -421,6 +431,99 @@ func (u *tui) optionsSummary() string {
 	return strings.Join(parts, " ")
 }
 
+// computersRow is the way to the other route (tui_computers.go).
+func (u *tui) computersRow(text string) row {
+	return row{u.text("", " "), u.widget("computers", "", text, min(displayWidth(text), max(1, u.W-4)), u.openComputers), u.keyHint("P")}
+}
+
+// plainly says in words what ⏎ does with everything that is set so far: of
+// what, for whom and for how long. "" when nothing has been picked yet.
+func (u *tui) plainly() (says string, ready bool) {
+	k, s := u.kind(), u.subject()
+	if u.missing() {
+		if u.step == 0 {
+			return "", false
+		}
+		return "nothing to share yet: " + k.name + " needs " + k.ask, false
+	}
+	name := shortPath(s)
+	if displayWidth(name) > 34 && (k.want == "path" || k.want == "dir") {
+		name = filepath.Base(s)
+	}
+	name = fitW(name, min(34, displayWidth(name)))
+	var what string
+	switch k.id {
+	case "files":
+		what = "shares " + name
+		if s == "" {
+			what = "makes a trust link, and shares nothing"
+		}
+	case "site":
+		what = "puts " + name + " online as a website"
+	case "server":
+		what = "opens the server at " + name
+	case "app":
+		what = "starts " + name + " and opens it"
+	case "download":
+		what = "fetches " + name + ", then shares it"
+	case "inbox":
+		what = "makes a link others upload to"
+	case "hub":
+		what = "makes a two-way remote for your phone"
+	case "room", "call":
+		what = "opens a video " + k.name
+	case "ollama":
+		what = "opens the Ollama on this machine"
+	case "syncthing":
+		what = "makes an invite to your Syncthing"
+	default:
+		what = "opens the " + k.name
+	}
+	who, and := "anyone with the link", " and "
+	switch {
+	case u.isOn("local"):
+		who, and = "this network only", ", with "
+	case u.isOn("tailnet") && u.lanToo():
+		who, and = "your tailnet and this network", ", with "
+	case u.isOn("tailnet"):
+		who, and = "your tailnet", ", with "
+	}
+	switch {
+	case u.isOn("k-lock") || u.isOn("k-only"):
+		who += and + "a trusted passkey"
+	case u.isOn("password"):
+		who += and + "the password"
+	}
+	long := "15 days"
+	switch e := u.find("expires"); {
+	case e != nil && e.on && e.value == "never", e != nil && !e.on && (k.id == "site" || k.id == "hub"):
+		long = ""
+	case e != nil && e.on:
+		long = e.value
+	}
+	says = what + " · for " + who
+	if long != "" {
+		says += " · for " + long
+	} else {
+		says += " · until you stop it"
+	}
+	if u.isOn("persist") {
+		says += ", also after a reboot"
+	}
+	return says, true
+}
+
+// waitsFor is what the start of a share goes through, for whoever waits.
+func (u *tui) waitsFor() string {
+	switch u.kind().id {
+	case "download":
+		return "fetching it, then making the link"
+	case "app", "room", "kuma", "site", "game":
+		return "starting it, then making the link"
+	}
+	return "making the link"
+}
+
 // ---------------------------------------------------------------------------
 // a step's screen
 
@@ -430,6 +533,7 @@ func (u *tui) buildStep() []row {
 	case 1:
 		rows = append(rows, u.drawRows(u.platformRows())...)
 		rows = append(rows, u.reachPicture()...)
+		rows = append(rows, u.computersRow("▸ not a share? your computers: sync, copies, iPhone apps"))
 	case 2:
 		var lettered, rarer []stepRow
 		for _, r := range u.kindRows() {

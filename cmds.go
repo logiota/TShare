@@ -41,12 +41,10 @@ func init() {
 type peerHooks struct {
 	Also     func(*share) string // the share's address on the peer, "" for none
 	Spec     func(*share) any    // the share as a peer needs to know it
-	Start    func()              // go on with it, if there is a peer
 	Ended    func(id string)     // a share was stopped on purpose ("": every one)
 	Stopped  func(stateRec)      // somebody stopped this one here
 	Panicked func()
 	Link     func(stateRec) string // where its copy is now, "" for none
-	Check    func() (ok bool, line string)
 }
 
 var peering *peerHooks
@@ -532,8 +530,8 @@ func cmdDoctor() {
 	if n := len(loadBans()); n > 0 {
 		fmt.Printf("  ✓ banned: %d %s (tshare ban)\n", n, plural(n, "address or range", "addresses and ranges"))
 	}
-	if peering != nil {
-		if ok, line := peering.Check(); line != "" {
+	for _, rs := range residents {
+		if ok, line := rs.Check(); line != "" {
 			fmt.Printf("  %s %s\n", okm(ok), line)
 		}
 	}

@@ -92,6 +92,7 @@ The first build had a cursor as well: Tab and the arrows moved a highlight, Spac
 | `A` | Restore shares after a reboot (the login agent) on or off |
 | `M` | Copy who sent the newest mesh message; again, the one before |
 | `w` | The three steps of a new share, or back to the shares (`tshare -w` starts at the steps) |
+| `P` | Your computers, and back (section 9) |
 | `/` | Filter the option list (step 3) |
 | ↑ ↓ PgUp PgDn Home End | Scroll. Nothing is selected. |
 | `?` | Help |
@@ -112,7 +113,7 @@ Every option is a checkbox, every preset a chip, Share a button. This is in plac
 The first build had a rule under the header, blank rows between its parts, and six rows under the list: a rule, two rows explaining whatever was last touched, the command, a status line and a legend. Each option's row carried its whole `--help` text, cut off with an ellipsis at the window's edge. On a 24-row terminal that left a dozen rows for 98 options.
 
 - **One header row**, then the shares, then `NEW SHARE` and its target on one row. No blank rows anywhere.
-- **Three rows under the list**: a rule (it carries the scroll position and, since section 8, the three buttons), the command, and one line that is whatever was just typed or done. Before anything has happened, that line is the legend.
+- **Three rows under the list**: a rule (it carries the scroll position and, since section 8, the three buttons), the command, and one line that is whatever was just typed or done. Before anything has happened, that line is the legend. *Since section 10 there is a fourth, between the rule and the command, whenever there is a share to describe: what ⏎ will do, in words.*
 - **An option is one line**: its key, its box and flag, and the first clause of its `--help` row. The rows of `tshare help` are written so that clause says what the flag does in at most 42 characters, which is what is left beside the longest key and flag at 80 columns; the particulars follow it there, and only there. Turning a flag on says the same few words on the last line.
 - **Nothing twice.** The favourites are on the shares screen and the full list is in the steps (section 8), not one above the other.
 - `tshare -w | cat` prints the same lines, with no blank ones.
@@ -149,6 +150,20 @@ After the target is set, counting every key:
 | Website at the root, tailnet only, survives reboots | about 12, with a filter | 10 (`-root` `t` `-pe` ⏎) | 4 |
 | Ollama, two models, 50k-token budget | about 40 | 14 + the values (`-ol⏎` `-om⏎`small,big⏎ `-ot`50000⏎ ⏎) | 6 + the values |
 
+### 9. The other route: your computers
+
+`P` opens a screen that isn't about a share: every computer of yours that some part of tshare knows (Syncthing devices, peers, Macs that sign the iPhone's apps), one line each, what it does for the others under it, and in ⚠ what is left to do there. The news that matters comes first ("Demo opens until Thu 31 Dec 12:43: Xcode is signed out").
+
+`a` adds one, in three steps that look and work like the three of a share: **what it is for** (letters tick rows, Space is next), **one command there** (shown in full, already copied, with what it will do and how long it is good for), and **it joins** (found, in touch, and what is still to do there, each line ticked as it happens). Leaving a step ends nothing: `a` comes back to it, and only `x` ends the invite. `u` updates the iPhone's apps and shows each step as it is done.
+
+A computer is added by a Syncthing invite, so this route adds no pairing of its own. The parts register what they know (`computers.go`: `computerSources`, `specialFolders`, `updateNow`); the screen names none of them, and leaving one out of the build leaves out its rows.
+
+### 10. It is always obvious what is happening
+
+- **⏎ in words.** `⏎ Shares report.pdf · for anyone with the link and the password · for 1d`. The command says it exactly, this line says it plainly, and both come from the same settings (`steps.go`: `plainly`).
+- **Whatever takes time says what it is, and for how long already**: `⏳ making the command… 3s`. Whatever waits for somebody says for whom.
+- **Every end says what comes next**: an error names the fix, a finished step names the next key.
+
 ## How it's built
 
 1. **Shortcuts in the catalogue** (`catalog.go`: `abbreviates`, `finder`, `shortcuts`, and `groupShortcuts` for `r` and `k`). Computed from the real flag set like everything else there, so a new flag gets keys with no list to update.
@@ -159,6 +174,7 @@ After the target is set, counting every key:
 6. **Short descriptions** (`catalog.go`: `gist`, `option.short`; `tui.go`: `optCols`, `optName`). Nothing to keep in step: they are cut from the `--help` rows.
 
 7. **The three steps** (`steps.go`: `platformRows`, `kindRows`, `buildStepper`, `reachPicture`, `next`; `catalog.go`: `shareTypes`). The rows of step 1 are flags and the three reaches; the rows of step 2 are the types, most of them a flag.
+8. **Your computers** (`tui_computers.go`; the list itself is `computers.go`, which `tshare computers` prints too). What it asks and starts goes through `compSeams`, so its tests need no other computer.
 
 `wizard_test.go` checks that typing every option's shortcut on a fresh screen takes exactly that option and nothing else, pins the totals above (so a new flag that makes others slower is noticed), and runs each row of the cost table with its key budget. `tui_test.go` presses every widget of a full screen by its key, so one added without a key fails. The end-to-end test drives the same keys in a real terminal.
 

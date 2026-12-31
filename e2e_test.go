@@ -78,6 +78,10 @@ func buildE2EBinary() (teardown func()) {
 
 var fakeTools = []string{"tailscale", "launchctl", "pbcopy", "open", "xdg-open", "osascript", "notify-send", "yt-dlp", "webapp", "npm"}
 
+// fakeRoles are the fake tools of one module's tests, in a file of their own.
+// A file adds to them where it declares its variables: init is too late.
+var fakeRoles = map[string]func(dir string, args []string) int{}
+
 const fakeHost = "node.fake.ts.net"
 
 func fakeTool(role string, args []string) int {
@@ -141,6 +145,9 @@ func fakeTool(role string, args []string) int {
 			fmt.Fprintf(w, "copyparty lists %s", r.URL.Path)
 		}))
 	default:
+		if do := fakeRoles[role]; do != nil {
+			return do(dir, args)
+		}
 		return 127
 	}
 	return 0
@@ -326,7 +333,11 @@ func newEnv(t *testing.T) *env {
 	for _, d := range []string{e.home, e.fakes, e.work} {
 		os.MkdirAll(d, 0o755)
 	}
-	for _, tool := range fakeTools {
+	tools := fakeTools[:len(fakeTools):len(fakeTools)]
+	for tool := range fakeRoles {
+		tools = append(tools, tool)
+	}
+	for _, tool := range tools {
 		script := fmt.Sprintf("#!/bin/sh\nTSHARE_FAKE=%s exec '%s' \"$@\"\n", tool, e2eSelf)
 		os.WriteFile(filepath.Join(e.fakes, tool), []byte(script), 0o755)
 	}
@@ -335,6 +346,7 @@ func newEnv(t *testing.T) *env {
 		"TAILSCALE=" + filepath.Join(e.fakes, "tailscale"), "FAKE_DIR=" + e.fakes,
 		"TMPDIR=" + root, "TERM=xterm-256color", "LANG=en_US.UTF-8", "NO_COLOR=1",
 		"TSHARE_RNS_SHARED=127.0.0.1:1", "TSHARE_RNS_NO_DEFAULTS=1",
+		"GORACE=atexit_sleep_ms=100", // a second by default, at the end of every single tshare
 		// Syncthing is looked for under these: keep them inside the test's home
 		"STCONFDIR=", "STHOMEDIR=", "XDG_STATE_HOME=" + filepath.Join(e.home, ".local", "state"),
 		"XDG_CONFIG_HOME=" + filepath.Join(e.home, ".config"),
@@ -864,6 +876,9 @@ func TestE2EPersistSurvivesARestart(t *testing.T) {
 		t.Fatal("--persist should write a resume record")
 	}
 	if runtime.GOOS == "darwin" { // the first --persist share installs the login agent itself
+		loaded := func() bool { return strings.Contains(e.recorded("launchctl"), "bootstrap") }
+		for end := time.Now().Add(5 * time.Second); !loaded() && time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		} // -b doesn't wait for that
 		plist, err := os.ReadFile(filepath.Join(e.home, "Library", "LaunchAgents", "com.tshare.agent.plist"))
 		if err != nil || !strings.Contains(string(plist), "<string>resume</string>") || !strings.Contains(e.recorded("launchctl"), "bootstrap") {
 			t.Errorf("--persist should install and load the login agent: %v\nlaunchctl: %s", err, e.recorded("launchctl"))
@@ -1155,7 +1170,7 @@ func TestBuildMatrix(t *testing.T) {
 			t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
 		}
 	}
-	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns", "nokeys", "nosyncthing", "nopeer"}
+	modules := []string{"nogui", "nomcp", "notui", "nocleanup", "noagent", "noollama", "norns", "nokeys", "nosyncthing", "nopeer", "noios"}
 	for _, tags := range append(modules, strings.Join(modules, " ")) {
 		t.Run("without "+strings.ReplaceAll(tags, "no", ""), func(t *testing.T) {
 			t.Parallel()

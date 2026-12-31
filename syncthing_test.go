@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1223,5 +1224,57 @@ func TestSyncthingNames(t *testing.T) {
 	}
 	if !stSamePath("~/x/", filepath.Join(os.Getenv("HOME"), "x")) || stSamePath("", "/") || stSamePath("/a", "/b") {
 		t.Error("stSamePath")
+	}
+}
+
+// The script for one of your own computers goes by tshare: it brings it along
+// where there is none, uses the one that is there, and says so when that one is
+// too old or this machine's wouldn't run there.
+func TestSyncthingScriptBringsTshare(t *testing.T) {
+	for _, tool := range []string{"sh", "curl"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip("no " + tool)
+		}
+	}
+	const mine = "#!/bin/sh\necho \"[$0 $*]\"\n"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, mine) }))
+	defer srv.Close()
+	for name, tc := range map[string]struct {
+		there, arch string
+		want        []string
+		not         string
+		fails       bool
+	}{
+		"none there":        {"", runtime.GOARCH, []string{"1 putting tshare on this computer", "2 joining desk", "/.local/bin/tshare syncthing join " + srv.URL + "/x/ ~/Sync]"}, "too old", false},
+		"one there":         {mine, runtime.GOARCH, []string{"2 joining desk", "syncthing join " + srv.URL + "/x/ ~/Sync]"}, "putting tshare", false},
+		"too old a one":     {"#!/bin/sh\nexit 1\n", runtime.GOARCH, []string{"is too old for this: update it"}, "joining", true},
+		"a kind of its own": {"", "other", []string{"desk's is for another kind"}, "joining", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			bin := filepath.Join(home, ".local", "bin", "tshare")
+			if tc.there != "" {
+				os.MkdirAll(filepath.Dir(bin), 0o755)
+				os.WriteFile(bin, []byte(tc.there), 0o755)
+			}
+			script := fmt.Sprintf("LINK=%s\nPASSWORD=\nHOST_NAME=desk\nOS=%s\nARCH=%s\n", shQuote(srv.URL+"/x/"), runtime.GOOS, tc.arch) + stScriptTshare
+			cmd := exec.Command("sh", "-s", "--", "~/Sync")
+			cmd.Stdin, cmd.Env = strings.NewReader(script), []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+			b, err := cmd.CombinedOutput()
+			if (err != nil) != tc.fails {
+				t.Errorf("exit: %v\n%s", err, b)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(string(b), want) {
+					t.Errorf("it should say %q:\n%s", want, b)
+				}
+			}
+			if strings.Contains(string(b), tc.not) {
+				t.Errorf("it shouldn't say %q:\n%s", tc.not, b)
+			}
+			if fileExists(bin + ".new") {
+				t.Error("half a download was left behind")
+			}
+		})
 	}
 }

@@ -59,26 +59,33 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
 func init() {
 	register(cmdPeer, "peer", "peers")
-	peering = &peerHooks{Also: peerAlso, Spec: func(s *share) any { return s.copySpec() }, Start: startPeers,
-		Ended: peerEnded, Stopped: peerStopped, Panicked: peerPanicked, Link: peerLink, Check: peerCheck}
+	peering = &peerHooks{Also: peerAlso, Spec: func(s *share) any { return s.copySpec() },
+		Ended: peerEnded, Stopped: peerStopped, Panicked: peerPanicked, Link: peerLink}
+	residents = append(residents, peerRuns)
+	computerSources = append(computerSources, peerComputers)
+	computerNames = append(computerNames, func() string { return loadPeers().Name })
 	shareStarted = append(shareStarted, func(s *share) {
 		if !s.cfg.Local {
-			startPeers()
+			peerRuns.start()
 		}
 	})
 }
+
+// peerRuns is the process that asks and answers: `tshare peer run`.
+var peerRuns = &resident{Name: "peer", Check: peerCheck, Wanted: func() bool {
+	n := loadPeers()
+	return len(n.Gives)+len(n.Takes)+len(n.Invites)+len(n.Left) > 0
+}}
 
 // peerTick is how often a peer asks the first machine.
 var peerTick = func() time.Duration {
@@ -1165,65 +1172,13 @@ func bansFrom(name string, list []ban) {
 // ---------------------------------------------------------------------------
 // the process that does it
 
-// startPeers sees to it that `tshare peer run` runs, if there is anything to do.
-func startPeers() {
-	n := loadPeers()
-	if len(n.Gives)+len(n.Takes)+len(n.Invites)+len(n.Left) == 0 {
-		return
-	}
-	if f := peerLock(); f == nil {
-		return // it does
-	} else {
-		f.Close()
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		return
-	}
-	dir := filepath.Join(filepath.Dir(stateDir()), "logs")
-	os.MkdirAll(dir, 0o700)
-	file := filepath.Join(dir, "peer.log")
-	if fi, err := os.Stat(file); err == nil && fi.Size() > 1<<20 {
-		os.Rename(file, file+".old")
-	}
-	out, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer out.Close()
-	cmd := exec.Command(exe, "peer", "run")
-	cmd.Dir, cmd.Stdout, cmd.Stderr = peerPath(), out, out
-	cmd.Env = withoutEnv(withoutEnv(os.Environ(), daemonEnv), "TSHARE_PASSWORD") // whoever starts it: it is nobody's child
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if cmd.Start() == nil {
-		go cmd.Wait()
-	}
-}
-
-// peerLock is held by the one process; nil while another has it.
-func peerLock() *os.File {
-	f, err := os.OpenFile(peerPath("lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil
-	}
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		f.Close()
-		return nil
-	}
-	return f
-}
-
 func peerRun() {
-	lock := peerLock()
+	lock := peerRuns.begin()
 	if lock == nil {
 		return
 	}
 	defer lock.Close()
-	lock.Truncate(0)
-	lock.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
 	os.Setenv("TSHARE_PEER", "1") // what it stops wasn't stopped by a person (peerStopped)
-	log.SetFlags(log.LstdFlags)
-	log.Printf("peer: started, pid %d", os.Getpid())
 	g := &peerGiver{trees: map[string]*copyTree{}, seen: map[string]time.Time{}, peers: map[string]peerStatus{}, told: map[string]time.Time{}, born: time.Now()}
 	takers := map[string]*peerTaker{}
 	listening, me := "", programMark()
@@ -1294,28 +1249,9 @@ func peerRun() {
 			os.Remove(peerPath("status.json"))
 			return
 		}
-		if now := programMark(); now != me && now != "" { // tshare was updated: go on as the new one
-			if time.Sleep(time.Second); programMark() == now {
-				if exe, err := os.Executable(); err == nil {
-					log.Printf("peer: tshare was updated, starting the new one")
-					syscall.Exec(exe, os.Args, os.Environ())
-				}
-			}
-		}
+		peerRuns.follow(me)
 		time.Sleep(max(peerTick-time.Since(began), peerTick/5))
 	}
-}
-
-func programMark() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	fi, err := os.Stat(exe)
-	if err != nil {
-		return ""
-	}
-	return fmt.Sprint(fi.Size(), fi.ModTime().UnixNano())
 }
 
 func writePeerReport(g *peerGiver, takers map[string]*peerTaker) {
@@ -1485,7 +1421,7 @@ func cmdPeer(args []string) {
 		}
 	case "resume":
 		if err = changePeers(func(n *peerConf) error { n.Paused = false; return nil }); err == nil {
-			startPeers()
+			peerRuns.start()
 			fmt.Println("  ✓ copies are served here again")
 		}
 	case "remove", "rm":
@@ -1518,12 +1454,12 @@ func peerAdd() error {
 	if err != nil {
 		return err
 	}
-	startPeers()
+	peerRuns.start()
 	at := net.JoinHostPort(addr, strconv.Itoa(conf.Port))
 	up := false
 	for end, i := time.Now().Add(peerTick+5*time.Second), 1; !up && time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		if i++; i%20 == 0 {
-			startPeers() // one that was just ending may have been in the way
+			peerRuns.start() // one that was just ending may have been in the way
 		}
 		if c, err := net.DialTimeout("tcp", at, time.Second); err == nil {
 			c.Close()
@@ -1542,7 +1478,7 @@ func peerAdd() error {
 	for had := len(conf.Gives); time.Now().Before(conf.Invites[0].Until); time.Sleep(300 * time.Millisecond) {
 		if n := loadPeers(); len(n.Gives) > had || len(n.Invites) == 0 {
 			fmt.Printf("\n  ✓ %s keeps copies from now on. What it has: tshare peer\n\n", n.Gives[len(n.Gives)-1].Name)
-			peerAtLogin()
+			peerRuns.atLogin()
 			return nil
 		}
 	}
@@ -1596,31 +1532,16 @@ func peerJoinTo(args []string) error {
 		return err
 	}
 	fmt.Printf("  ✓ this machine keeps copies of what %s shares\n", p.Name)
-	peerAtLogin()
-	startPeers()
+	peerRuns.atLogin()
+	peerRuns.start()
 	for end := time.Now().Add(peerTick + 10*time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
-		startPeers()
+		peerRuns.start()
 		if st := loadPeerReport().Takes[p.ID]; st != nil && !st.Seen.IsZero() && !slices.ContainsFunc(st.Copies, func(c copyStatus) bool { return c.State == "copying" }) {
 			break
 		}
 	}
 	peerShow(false)
 	return nil
-}
-
-// peerAtLogin: after a restart something has to start this again.
-func peerAtLogin() {
-	switch {
-	case loginAgent != nil && loginAgent.Installed():
-	case runtime.GOOS != "darwin" || loginAgent == nil:
-		fmt.Println("  ⚠ to go on after a restart, run `tshare resume` at login (systemd --user, .profile, …)")
-	default:
-		if err := loginAgent.Install(); err != nil {
-			fmt.Printf("  ⚠ to go on after a restart it needs the login agent, and installing that failed: %v\n", err)
-			return
-		}
-		fmt.Println("  ✓ installed the login agent, so this goes on after a restart (undo: tshare agent uninstall)")
-	}
 }
 
 // peerChoose is copy and skip: for shares of this machine, or copies on it.
@@ -1689,7 +1610,7 @@ func peerChoose(yes bool, args []string) error {
 	if err != nil {
 		return err
 	}
-	startPeers()
+	peerRuns.start()
 	for _, r := range picked {
 		if yes {
 			fmt.Printf("  ✓ %s is copied from now on (tshare peer shows how far it is)\n", cmp.Or(r.Title, r.ID))
@@ -1747,12 +1668,11 @@ func peerRemove(args []string) error {
 	}
 	bansFrom(pick.Name, nil)
 	if took < 0 {
-		startPeers() // to tell it
+		peerRuns.start() // to tell it
 	}
 	if took >= 0 {
 		// the process that runs sees it within a tick; if none does, it is done here
-		if f := peerLock(); f != nil {
-			f.Close()
+		if !peerRuns.running() {
 			os.Setenv("TSHARE_PEER", "1") // it isn't the single share that isn't wanted (peerStopped)
 			newTaker(pick).end()
 		}
@@ -1764,6 +1684,33 @@ func peerRemove(args []string) error {
 		fmt.Printf("  ✓ %s gets no more copies. Those it has are stopped and deleted there as soon as it asks again\n", pick.Name)
 	}
 	return nil
+}
+
+// peerComputers is what each peer does here (computers.go).
+func peerComputers() (out []computerRow) {
+	n, st := loadPeers(), loadPeerReport()
+	row := func(p peerRec, s peerStatus, does string) {
+		out = append(out, computerRow{Names: []string{p.Name}, Seen: s.Seen, Here: time.Since(s.Seen) < awayTicks*peerTick,
+			Part: computerPart{Icon: "🪞", Does: does, Todo: s.Error}})
+	}
+	for _, p := range n.Gives {
+		s := st.Gives[p.ID]
+		up := 0
+		for _, c := range s.Copies {
+			if c.State == "up" || c.State == "ready" {
+				up++
+			}
+		}
+		row(p, s, fmt.Sprintf("keeps copies of what is shared here: %d of %d", up, len(s.Copies)))
+	}
+	for _, p := range n.Takes {
+		s := peerStatus{}
+		if x := st.Takes[p.ID]; x != nil {
+			s = *x
+		}
+		row(p, s, "what it shares is copied here")
+	}
+	return out
 }
 
 func peerShow(asJSON bool) {
@@ -1801,10 +1748,7 @@ func peerShow(asJSON bool) {
 		fmt.Println("  which works while this one is asleep or offline:  tshare peer add")
 		return
 	}
-	if f := peerLock(); f != nil {
-		f.Close()
-		startPeers()
-	}
+	peerRuns.start()
 	ago := func(t time.Time) string {
 		if t.IsZero() {
 			return "not seen yet"

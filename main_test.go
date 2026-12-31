@@ -29,6 +29,8 @@ var testSetup []func() (teardown func())
 var standIns = map[string]string{
 	"launchctl": "0", "osascript": "0", "notify-send": "0", "open": "0", "xdg-open": "0",
 	"pbcopy": "0", "xclip": "0", "wl-copy": "0", "tailscale": "1",
+	// and whatever would reach the real Xcode, an iPhone or this network
+	"xcrun": "1", "xcodebuild": "1", "security": "1", "defaults": "1", "dns-sd": "1", "pkill": "1",
 }
 
 // TestMain gives every test run its own throwaway HOME, so no test can read or

@@ -486,6 +486,11 @@ func TestTUIEverythingHasItsOwnKey(t *testing.T) {
 			if r.key("w"); r.step != 1 {
 				fail("w should open the three steps, at the first: step %d", r.step)
 			}
+		case id == "computers":
+			if r.key("P"); !r.comp.on {
+				fail("P should show the computers")
+			}
+			done(r)
 		case part[0] == "step": // a step of the bar: space and ⌫ walk to it
 			n, _ := strconv.Atoi(part[1])
 			for i := 0; i < lastStep && r.step < n; i++ {
@@ -742,12 +747,12 @@ func TestTUIIsCompact(t *testing.T) {
 	check := func(when string) {
 		t.Helper()
 		r.frame()
-		head := 1
+		head, foot := 1, 3 // a rule, the command, and what just happened
 		if r.step > 0 {
-			head = 2
+			head, foot = 2, 4 // …and, once a share is being built, what ⏎ does
 		}
-		if len(r.head) != head || len(r.foot) != tuiFootRows || tuiFootRows != 3 {
-			t.Errorf("%s: %d header rows and %d footer rows; there should be %d and 3", when, len(r.head), len(r.foot), head)
+		if len(r.head) != head || len(r.foot) != foot {
+			t.Errorf("%s: %d header rows and %d footer rows; there should be %d and %d", when, len(r.head), len(r.foot), head, foot)
 		}
 		for i, row := range r.body {
 			if strings.TrimSpace(rowText(row)) == "" {
