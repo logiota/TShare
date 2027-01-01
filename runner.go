@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -60,14 +61,15 @@ const tmuxSession = "tshare"
 
 // srvSpec describes a server to launch.
 type srvSpec struct {
-	name string        // label: log file, tmux window, messages
-	dir  string        // working dir ("" = inherit)
-	env  []string      // extra environment (KEY=VAL)
-	argv []string      // command + args
-	port int           // >0: bind/health-check this port (also passed as $PORT); 0: auto-detect
-	wait time.Duration // readiness deadline (0 = 60s)
-	tmux bool          // user-facing server: may run in the shared tmux session (--tmux)
-	tee  bool          // also echo its output to our stderr (unless --quiet)
+	name string            // label: log file, tmux window, messages
+	dir  string            // working dir ("" = inherit)
+	env  []string          // extra environment (KEY=VAL)
+	argv []string          // command + args
+	port int               // >0: bind/health-check this port (also passed as $PORT); 0: auto-detect
+	wait time.Duration     // readiness deadline (0 = 60s)
+	tmux bool              // user-facing server: may run in the shared tmux session (--tmux)
+	tee  bool              // also echo its output to our stderr (unless --quiet)
+	born func(*serverProc) // called with the server as soon as it exists, before it is ready (-d)
 }
 
 // serverProc is a launched server tshare owns and must stop on share exit.
@@ -124,7 +126,11 @@ func (s *share) launchServer(sp srvSpec) (*serverProc, error) {
 		}
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = sp.dir
-		cmd.Env = append(withoutEnv(os.Environ(), daemonEnv), env...)
+		base := withoutEnv(os.Environ(), daemonEnv)
+		if s.cfg.copyOf != "" { // a copy is given its password that way: that is not the app's business
+			base = withoutEnv(withoutEnv(base, "TSHARE_PASSWORD"), "TSHARE_PEER")
+		}
+		cmd.Env = append(base, env...)
 		cmd.Stdout, cmd.Stderr = out, out
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // spawns children → kill the group
 		if err := cmd.Start(); err != nil {
@@ -135,6 +141,9 @@ func (s *share) launchServer(sp srvSpec) (*serverProc, error) {
 		go func() { p.err = cmd.Wait(); lf.Close(); close(p.done) }()
 	}
 
+	if sp.born != nil {
+		sp.born(p)
+	}
 	if err := s.awaitReady(p, sp.wait); err != nil {
 		p.stop()
 		return nil, err
@@ -142,15 +151,14 @@ func (s *share) launchServer(sp srvSpec) (*serverProc, error) {
 	return p, nil
 }
 
-// awaitReady polls until p listens, backing off 50ms→400ms, and wakes at once
-// if the child exits (the done channel is nil for tmux, so that case never fires).
+// awaitReady asks until p listens (see nextLook), and returns at once if the
+// child exits (the done channel is nil for tmux, so that case never fires).
 func (s *share) awaitReady(p *serverProc, limit time.Duration) error {
 	if limit <= 0 {
 		limit = 60 * time.Second
 	}
-	deadline := time.Now().Add(limit)
-	delay := 50 * time.Millisecond
-	for {
+	for began := time.Now(); ; {
+		looked := time.Now()
 		if p.exited() {
 			return fmt.Errorf("%s exited during startup (%v)%s", p.name, p.err, logTail(p.logPath, 400))
 		}
@@ -162,17 +170,24 @@ func (s *share) awaitReady(p *serverProc, limit time.Duration) error {
 			p.port = port
 			return nil
 		}
-		if time.Now().After(deadline) {
+		if time.Since(began) > limit {
 			return fmt.Errorf("%s did not open a port within %s — see %s", p.name, limit, p.logPath)
 		}
 		select {
 		case <-p.done:
-		case <-time.After(delay):
-		}
-		if delay < 400*time.Millisecond {
-			delay *= 2
+		case <-s.halt: // SIGINT or SIGTERM while starting: the caller stops p and undoes the rest
+			return s.halted()
+		case <-time.After(nextLook(began, looked)):
 		}
 	}
+}
+
+// nextLook is the pause before asking again whether a server is up: a
+// fiftieth of the time it has taken so far, so that asking adds next to
+// nothing to a start, short or long. It is never less than the last look took
+// (finding a port by process runs two commands), nor more than 250 ms.
+func nextLook(began, looked time.Time) time.Duration {
+	return min(max(time.Since(began)/50, time.Since(looked), 5*time.Millisecond), 250*time.Millisecond)
 }
 
 func (p *serverProc) exited() bool {
@@ -224,10 +239,7 @@ func (s *share) adopt(p *serverProc) {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.procs = append(s.procs, p)
-	if !s.lastStateWrite.IsZero() {
-		s.stateDirty = true
-		s.flushStateLocked()
-	}
+	s.recordLocked()
 }
 
 // stopAll stops servers concurrently, so shutdown costs the slowest one's
@@ -417,6 +429,27 @@ func brewSuggest(cmd string) string {
 	}
 }
 
+// ownRedirect makes a redirect to the server's own address a relative one. An
+// app builds it from the Host it was asked by, and that is where tshare finds
+// it: http://127.0.0.1:8096/web/ would send visitors to their own machine.
+// Relative, it is right under /<token>/, at the root and on the LAN alike.
+func ownRedirect(resp *http.Response, host, base string) {
+	to, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || to.Host != host {
+		return
+	}
+	asked := strings.TrimPrefix(resp.Request.URL.EscapedPath(), base)
+	up := strings.Repeat("../", max(0, strings.Count(asked, "/")-1))
+	loc := "./" + up + strings.TrimPrefix(strings.TrimPrefix(to.EscapedPath(), base), "/")
+	if to.RawQuery != "" {
+		loc += "?" + to.RawQuery
+	}
+	if to.Fragment != "" {
+		loc += "#" + to.EscapedFragment()
+	}
+	resp.Header.Set("Location", loc)
+}
+
 // newProxy builds the reverse proxy tshare puts in front of any upstream — -s,
 // `run`/`host`, and the copyparty backend. keepHost=false presents the
 // upstream's own Host (dev-server host checks pass); keepHost=true forwards
@@ -427,7 +460,7 @@ func newProxy(u *url.URL, c *config, what string, keepHost bool) *httputil.Rever
 		Director: func(req *http.Request) {
 			req.URL.Scheme = u.Scheme
 			req.URL.Host = u.Host
-			if !keepHost {
+			if !keepHost && !bySideDoor(req) {
 				req.Host = u.Host
 			}
 			if base != "" {
@@ -440,6 +473,13 @@ func newProxy(u *url.URL, c *config, what string, keepHost bool) *httputil.Rever
 				req.Header.Set("User-Agent", "") // don't inject Go's default UA
 			}
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			if !bySideDoor(resp.Request) {
+				ownRedirect(resp, u.Host, base)
+			}
+			return nil
+		},
+		Transport:     proxyTransport,
 		FlushInterval: 250 * time.Millisecond, // stream downloads
 		BufferPool:    proxyBufPool,           // reuse 64 KiB buffers (less GC)
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) {
@@ -461,6 +501,17 @@ type bufPool struct{ p sync.Pool }
 func (b *bufPool) Get() []byte  { return b.p.Get().([]byte) }
 func (b *bufPool) Put(x []byte) { b.p.Put(x) }
 
+// proxyTransport is how every proxy here reaches the server behind it. Go's
+// default keeps two connections to it open between requests and makes a new
+// one for every other: a page with many parts, or a few dozen visitors, ran
+// the machine out of local ports, and they saw a 502. And an answer goes
+// through as the server gave it, not unpacked on the way.
+var proxyTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns, t.MaxIdleConnsPerHost, t.DisableCompression = 0, 256, true
+	return t
+}()
+
 var proxyBufPool = &bufPool{p: sync.Pool{New: func() any { return make([]byte, 64<<10) }}}
 
 func setupServer(c *config, s *share) error {
@@ -471,7 +522,33 @@ func setupServer(c *config, s *share) error {
 	s.mode = "server"
 	s.srvURL = c.Paths[0]
 	s.roots = []rootEnt{{Name: u.Host, Abs: c.Paths[0]}} // placeholder for shared code
-	s.srvProxy = newProxy(u, c, "upstream", false)
+	rp := newProxy(u, c, "upstream", false)
+	rp.Transport = serverTransport(u)
+	s.srvProxy = rp
+	if c.DStart != "" || c.DStop != "" { // -d: a server these commands start and stop
+		if c.demandOff() {
+			return errNeverWithCommands
+		}
+		if c.DStart == "" || c.DStop == "" {
+			return errors.New("on demand needs both: --d-start '<cmd>' to start that server and --d-stop '<cmd>' to stop it")
+		}
+		if c.Background && !c.daemonChild { // -b: the detached child does this
+			return nil
+		}
+		z, err := s.onDemand(serviceNap(c, u))
+		if err != nil {
+			return err
+		}
+		s.srvProxy = z
+		return nil
+	}
+	if keeper, _, ok := keeperOf(portOf(u)); ok && rp.Transport != proxyTransport {
+		s.keptBy = keeper.ID
+		if !c.Quiet {
+			log.Printf("  ▷ reverse-proxying %s — share %s runs that server: this link wakes it too, and keeps it up", s.srvURL, keeper.ID)
+		}
+		return nil
+	}
 	// best-effort: warn (don't fail) if nothing is listening yet
 	d := net.Dialer{Timeout: 800 * time.Millisecond}
 	if conn, derr := d.Dial("tcp", hostPort(u)); derr == nil {
@@ -493,7 +570,7 @@ func setupRun(c *config, s *share) error {
 	if dir == "" {
 		dir, _ = os.Getwd()
 	}
-	// --name is an explicit label and must win over the auto-derived name
+	// --s-name is an explicit label and must win over the auto-derived name
 	// (host-<dirname> from `tshare host`, or run-<id>).
 	name := c.Name
 	if name == "" {
@@ -505,7 +582,7 @@ func setupRun(c *config, s *share) error {
 	// In run mode --port is the UPSTREAM (node) port; tshare's own backend
 	// listener must NOT reuse it, so free c.Port for auto-pick after capturing.
 	wantPort := c.Port
-	c.Port = 0
+	c.Port, c.wantPort = 0, wantPort
 	// -b: the detached child re-runs this and owns the server. Launching here
 	// too would double-start it (a port clash with --port) and orphan ours.
 	if c.Background && !c.daemonChild {
@@ -513,13 +590,20 @@ func setupRun(c *config, s *share) error {
 		s.roots = []rootEnt{{Name: name, Abs: strings.Join(c.RunCmd, " ")}}
 		return nil
 	}
-	if !c.Quiet {
+	launching := func() {
+		if c.Quiet {
+			return
+		}
 		how := "as a child process"
 		if s.haveTmux() {
 			how = "in tmux (attach: tmux attach -t " + tmuxSession + ")"
 		}
 		log.Printf("  ▶ launching %s %s …", strings.Join(c.RunCmd, " "), how)
 	}
+	if c.onDemand() {
+		return setupRunOnDemand(c, s, name, dir, wantPort, launching)
+	}
+	launching()
 	p, err := s.launchServer(srvSpec{name: name, dir: dir, argv: c.RunCmd, port: wantPort, tmux: true})
 	if err != nil {
 		return err
@@ -532,6 +616,52 @@ func setupRun(c *config, s *share) error {
 	s.roots = []rootEnt{{Name: name, Abs: s.srvURL}}
 	if !c.Quiet {
 		log.Printf("  ▷ %s listening on :%d — proxied over the funnel", name, p.port)
+	}
+	return nil
+}
+
+// setupRunOnDemand is `tshare run` as it is unless -d never: the command is
+// stopped when nobody is left, and started again when the link is opened.
+// (With -d, one that has been timed isn't started until then.) Its port is
+// looked for again at every start, so an app that picks its own may pick
+// another.
+func setupRunOnDemand(c *config, s *share, name, dir string, wantPort int, launching func()) error {
+	if _, err := exec.LookPath(c.RunCmd[0]); err != nil { // asleep or not, say so now
+		return fmt.Errorf("%s not found on PATH — install it (e.g. brew install %s)", c.RunCmd[0], brewSuggest(c.RunCmd[0]))
+	}
+	if !c.demandAsked() {
+		launching() // it starts now, as it always did
+	}
+	label := demandName(c.RunCmd, filepath.Base(dir), false)
+	if c.RunName != "" {
+		label = strings.TrimPrefix(c.RunName, "host-")
+	}
+	z, err := s.onDemand(napSpec{
+		name: label, key: "run " + dir + " " + strings.Join(c.RunCmd, " "), port: wantPort,
+		launch: func(born func(*serverProc)) (*serverProc, *url.URL, error) {
+			p, err := s.launchServer(srvSpec{name: name, dir: dir, argv: c.RunCmd, port: wantPort, tmux: true, born: born})
+			if err != nil {
+				return nil, nil, err
+			}
+			return p, &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", p.port)}, nil
+		},
+		proxy: func(u *url.URL) http.Handler { return newProxy(u, c, "upstream", false) },
+	})
+	if err != nil {
+		return err
+	}
+	s.mode = "server"
+	s.srvProxy = z
+	s.srvURL = strings.Join(c.RunCmd, " ") // what is behind the link: its port is only known while it is up
+	at := z.where()
+	if wantPort > 0 {
+		s.srvURL = fmt.Sprintf("http://127.0.0.1:%d", wantPort)
+	} else if at != nil && !z.asked { // started with the share: where it is now
+		s.srvURL = at.String()
+	}
+	s.roots = []rootEnt{{Name: name, Abs: s.srvURL}}
+	if at != nil && !z.asked && !c.Quiet {
+		log.Printf("  ▷ %s listening on :%s — proxied over the funnel", name, at.Port()) // when it stops is in the share's block
 	}
 	return nil
 }
@@ -553,7 +683,7 @@ func funnelUnavailable(out string) bool {
 // rest are the command (so `tshare run --port 3000 node app.js` works too).
 // Share flags may also be placed AFTER the command: a trailing run of tshare
 // flags is lifted back onto the share, so `tshare run -- node app.js --tmux
-// --name demo` behaves the same as the flags-before form.
+// --s-name demo` behaves the same as the flags-before form.
 func splitRunArgs(args []string) (flags, cmd []string) {
 	for i, a := range args {
 		if a == "--" {
@@ -588,7 +718,7 @@ func splitRunArgs(args []string) (flags, cmd []string) {
 }
 
 // trailingShareFlags detects a trailing run of tshare flags on a run command
-// (e.g. "-- node app.js --tmux --name demo") and returns them. Nothing is
+// (e.g. "-- node app.js --tmux --s-name demo") and returns them. Nothing is
 // lifted unless the run includes a flag that is unmistakably tshare's (tmux,
 // -b, --persist, …), so an app's own trailing options are left alone.
 func trailingShareFlags(cmd []string) []string {
@@ -843,3 +973,373 @@ func cmdTmux(args []string) {
 	fmt.Printf("  tmux session %q — attach with:  tmux attach -t %s\n\n", tmuxSession, tmuxSession)
 	fmt.Print(string(out))
 }
+
+// ---------------------------------------------------------------------------
+// native Node apps: --room (MiroTalk) and --kuma (Uptime Kuma). Both are
+// installed from GitHub (git clone + npm) and run NATIVELY through the shared
+// managed-server engine, so they start on demand and shut down with the share
+// (an instance already listening on the app's port is reused, never stopped).
+// Each is exposed at the funnel ROOT (they're root-path SPAs). No Docker.
+
+type nodeApp struct {
+	key, name, repo, health string
+	port                    int
+	run, env                []string
+	templates               [][2]string // src→dst copied post-clone (never clobbered)
+	setup                   [][]string  // post-clone install steps, run in the checkout
+	flag, sub               string      // how you invoke it (start flag, install subcommand)
+}
+
+var mirotalkApp = &nodeApp{
+	key: "mirotalk", name: "MiroTalk", repo: "https://github.com/miroslavpejic85/mirotalk",
+	health: "mirotalk", port: 7701, run: []string{"npm", "start"}, env: []string{"NODE_ENV=production"},
+	templates: [][2]string{{".env.template", ".env"}, {"app/src/config.template.js", "app/src/config.js"}},
+	setup:     [][]string{{"npm", "ci", "--omit=dev"}},
+	flag:      "--room", sub: "room",
+}
+
+var kumaApp = &nodeApp{
+	key: "kuma", name: "Uptime Kuma", repo: "https://github.com/louislam/uptime-kuma",
+	health: "uptime kuma", port: 7702, run: []string{"node", "server/server.js"}, env: []string{"NODE_ENV=production"},
+	// upstream's `npm run setup` = `git checkout <tag> && npm ci … && npm run download-dist`;
+	// the git checkout needs a tag our shallow clone doesn't have (and just re-pins the version
+	// we already cloned), so run the two real steps directly.
+	setup: [][]string{{"npm", "ci", "--omit=dev", "--no-audit"}, {"npm", "run", "download-dist"}},
+	flag:  "kuma", sub: "kuma",
+}
+
+// sleeps: it can be on demand (-d). A monitor can't: asleep, it watches nothing.
+func (a *nodeApp) sleeps() bool { return a.key != "kuma" }
+
+func (a *nodeApp) dir(c *config) string {
+	if a.key == "mirotalk" && c != nil && c.MirotalkDir != "" {
+		return c.MirotalkDir
+	}
+	if a.key == "kuma" && c != nil && c.KumaDir != "" {
+		return c.KumaDir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = os.TempDir()
+	}
+	return filepath.Join(home, ".tshare", a.key)
+}
+
+func (a *nodeApp) portOf(c *config) int {
+	if a.key == "mirotalk" && c.MirotalkPort > 0 {
+		return c.MirotalkPort
+	}
+	if a.key == "kuma" && c.KumaPort > 0 {
+		return c.KumaPort
+	}
+	return a.port
+}
+
+func (a *nodeApp) installed(c *config) bool {
+	return fileExists(filepath.Join(a.dir(c), "package.json"))
+}
+
+// alive classifies :port — "app" (it), "other" (busy with something else), "" (free).
+func (a *nodeApp) alive(port int) string {
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if strings.Contains(strings.ToLower(string(body)), a.health) {
+		return "app"
+	}
+	return "other"
+}
+
+// roomKey is what the local MiroTalk checks a sealed join link with, or "" for
+// one that takes the room in the link, as MiroTalk does as it comes: only a
+// server.js changed for it reads the room from the token. The key is the one
+// given, else the one in its .env, else — where that is the example everybody
+// can read — one of this machine's own, which start hands to it.
+func roomKey(c *config) string {
+	dir := mirotalkApp.dir(c)
+	src, err := os.ReadFile(filepath.Join(dir, "app", "src", "server.js"))
+	switch {
+	case err != nil: // it runs from somewhere else: go by what we were told
+		return c.MirotalkJWTKey
+	case !strings.Contains(string(src), "decoded.room"):
+		if c.MirotalkJWTKey != "" && !c.Quiet {
+			log.Printf("  ⚠ --mirotalk-jwt-key: this MiroTalk doesn't read sealed links, so the room is in the link")
+		}
+		return ""
+	case c.MirotalkJWTKey != "":
+		return c.MirotalkJWTKey
+	}
+	example := cmp.Or(envValue(filepath.Join(dir, ".env.template"), "JWT_KEY"), "mirotalk_jwt_secret")
+	key := cmp.Or(envValue(filepath.Join(dir, ".env"), "JWT_KEY"), example)
+	if key != example {
+		return key
+	}
+	own := ownRoomKey()
+	if port := mirotalkApp.portOf(c); portListening(port) && !opensRoom(port, own) { // up already, and not by us
+		if !c.Quiet {
+			log.Printf("  ⚠ the MiroTalk that is running signs with its example key, so anybody can make a link into it: set JWT_KEY in %s", filepath.Join(dir, ".env"))
+		}
+		return example
+	}
+	return own
+}
+
+// ownRoomKey is made once and kept, so a join link outlives a restart.
+func ownRoomKey() string {
+	file := filepath.Join(filepath.Dir(stateDir()), "mirotalk.key")
+	if b, err := os.ReadFile(file); err == nil && len(b) >= 32 {
+		return string(b)
+	}
+	key := randToken(43)
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		f.WriteString(key)
+		f.Close()
+	}
+	return key
+}
+
+// opensRoom: the MiroTalk on this port takes a link sealed with key.
+func opensRoom(port int, key string) bool {
+	link, err := (&share{roomName: "tshare", mirotalkJWTKey: key, roomOrigin: fmt.Sprintf("http://127.0.0.1:%d", port)}).joinURL("")
+	if err != nil {
+		return false
+	}
+	cl := &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := cl.Get(link)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return strings.HasPrefix(resp.Header.Get("Location"), "/join/params")
+}
+
+// envValue reads one value from a .env file: NAME=value, quoted or not, with
+// or without a comment after it. "" if it isn't there.
+func envValue(file, name string) string {
+	b, _ := os.ReadFile(file)
+	for _, line := range strings.Split(string(b), "\n") {
+		v, ok := strings.CutPrefix(strings.TrimSpace(line), name+"=")
+		if !ok {
+			continue
+		}
+		if v != "" && strings.ContainsRune("'\"`", rune(v[0])) {
+			if end := strings.IndexByte(v[1:], v[0]); end >= 0 {
+				return v[1 : 1+end]
+			}
+		}
+		v, _, _ = strings.Cut(v, "#")
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// preflight fails fast (before any funnel mount) if the app can't be brought up.
+func (a *nodeApp) preflight(c *config) error {
+	switch a.alive(a.portOf(c)) {
+	case "app":
+		return nil
+	case "other":
+		return fmt.Errorf("port %d is serving something that isn't %s — free it or change its port", a.portOf(c), a.name)
+	}
+	if a.installed(c) {
+		return nil
+	}
+	return fmt.Errorf("%s isn't installed. one-time setup:  tshare %s install", a.name, a.sub)
+}
+
+// start reuses a running instance or launches the checkout natively (managed by
+// the server engine → stopped with the share). Adds the proc to s.procs.
+func (a *nodeApp) start(s *share) error {
+	c := s.cfg
+	port := a.portOf(c)
+	switch a.alive(port) {
+	case "app":
+		if !c.Quiet {
+			log.Printf("  ▷ reusing %s already running on :%d", a.name, port)
+			if c.demandAsked() && a.sleeps() {
+				log.Printf("  ⚠ -d: this share didn't start it, so it stays up")
+			}
+		}
+		return nil
+	case "other":
+		return fmt.Errorf("port %d is busy with a non-%s service", port, a.name)
+	}
+	if !a.installed(c) {
+		return fmt.Errorf("%s isn't installed — run: tshare %s install", a.name, a.sub)
+	}
+	env := append([]string{}, a.env...)
+	if a.key == "kuma" {
+		env = append(env, fmt.Sprintf("UPTIME_KUMA_PORT=%d", port)) // Kuma's own port var
+	}
+	if a.key == "mirotalk" {
+		// its pages would load a script that reports their address, and so the room, to MiroTalk's maker
+		env = append(env, "STATS_ENABLED=false")
+		if s.mirotalkJWTKey != "" {
+			env = append(env, "JWT_KEY="+s.mirotalkJWTKey)
+		}
+	}
+	spec := srvSpec{name: a.key + "-" + s.id, dir: a.dir(c), env: env, argv: a.run, port: port, tmux: true}
+	if c.onDemand() && a.sleeps() { // stopped when nobody is there, started by who opens the link (see the front door, ondemand.go)
+		at := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
+		z, err := s.onDemand(napSpec{
+			name: a.name, key: a.key, port: port,
+			launch: func(born func(*serverProc)) (*serverProc, *url.URL, error) {
+				sp := spec
+				sp.born = born
+				p, err := s.launchServer(sp)
+				return p, at, err
+			},
+			// the visitor's Host goes through, as it does when Tailscale mounts the app itself
+			proxy: func(u *url.URL) http.Handler { return newProxy(u, c, a.name, true) },
+		})
+		if err != nil {
+			return err
+		}
+		if p := z.running(); p != nil && !z.asked && !c.Quiet { // started with the share, and said as it always was
+			where := "log " + p.logPath
+			if p.tmuxWin != "" {
+				where = "tmux attach -t " + tmuxSession
+			}
+			log.Printf("  ▷ %s up on :%d (native, %s)", a.name, port, where)
+		}
+		return nil
+	}
+	p, err := s.launchServer(spec)
+	if err != nil {
+		return err
+	}
+	s.adopt(p)
+	if !c.Quiet {
+		where := "log " + p.logPath
+		if p.tmuxWin != "" {
+			where = "tmux attach -t " + tmuxSession
+		}
+		log.Printf("  ▷ %s up on :%d (native, %s)", a.name, port, where)
+	}
+	return nil
+}
+
+// install clones the app from GitHub and runs its native setup (git + node/npm).
+func (a *nodeApp) install(c *config) error {
+	if !haveExec("git") {
+		return errors.New("git is required (brew install git)")
+	}
+	if !haveExec("node") || !haveExec("npm") {
+		return errors.New("node + npm are required for the native app — brew install node, then re-run")
+	}
+	dir := a.dir(c)
+	if fileExists(filepath.Join(dir, "package.json")) {
+		fmt.Printf("  ✓ already installed: %s (updating)\n", dir)
+		if out, err := exec.Command("git", "-C", dir, "pull", "--ff-only").CombinedOutput(); err != nil {
+			fmt.Printf("  ⚠ update skipped: %s\n", strings.TrimSpace(string(out)))
+		}
+	} else {
+		fmt.Printf("  ⇣ cloning %s → %s\n", a.repo, dir)
+		if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+			return err
+		}
+		cmd := exec.Command("git", "clone", "--depth", "1", a.repo, dir)
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("git clone failed: %w", err)
+		}
+	}
+	for _, cp := range a.templates {
+		src, dst := filepath.Join(dir, cp[0]), filepath.Join(dir, cp[1])
+		if fileExists(dst) || !fileExists(src) {
+			continue
+		}
+		if b, err := os.ReadFile(src); err == nil && os.WriteFile(dst, b, 0o644) == nil {
+			fmt.Printf("  ✓ %s → %s\n", cp[0], cp[1])
+		}
+	}
+	for _, step := range a.setup {
+		fmt.Printf("  ⇣ %s …\n", strings.Join(step, " "))
+		cmd := exec.Command(step[0], step[1:]...)
+		cmd.Dir = dir
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%s failed: %w", strings.Join(step, " "), err)
+		}
+	}
+	// remember where it lives so `tshare` finds it next time.
+	if err := appendConfigKeys(map[string]string{a.key + "-dir": dir}); err == nil {
+		fmt.Printf("  ✓ recorded %s-dir in %s\n", a.key, configPath())
+	}
+	fmt.Printf("\n  ✓ %s ready — start it:  tshare %s\n", a.name, a.flag)
+	return nil
+}
+
+func (a *nodeApp) status(c *config) {
+	fmt.Printf("  install dir: %s (installed: %v)\n", a.dir(c), a.installed(c))
+	st := a.alive(a.portOf(c))
+	if st == "" {
+		st = "not running"
+	}
+	fmt.Printf("  port %d:   %s\n", a.portOf(c), st)
+}
+
+// handleSetup handles the `tshare <app> install|status` subcommands shared by
+// every managed node app. Returns false when args ask for something else.
+func (a *nodeApp) handleSetup(args []string, c *config) bool {
+	sub := ""
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	switch sub {
+	case "install", "setup":
+		parseArgs(args[1:], c) // honor --<app>-dir / --<app>-port
+		if err := a.install(c); err != nil {
+			log.Fatalf("tshare: %v", err)
+		}
+	case "status":
+		parseArgs(args[1:], c)
+		a.status(c)
+	default:
+		return false
+	}
+	return true
+}
+
+func init() {
+	register(cmdRoom, "room")
+	register(cmdKuma, "kuma", "uptime-kuma")
+}
+
+func cmdKuma(args []string) {
+	c := defaultConfig()
+	applyConfig(c, args)
+	if kumaApp.handleSetup(args, c) {
+		return
+	}
+	if err := parseArgs(args, c); err != nil {
+		os.Exit(2)
+	}
+	c.Kuma, c.Paths = true, nil
+	if err := runShare(c); err != nil {
+		log.Fatalf("tshare: %v", err)
+	}
+}
+
+// cmdRoom implements `tshare room install|status` — the one-time local setup.
+func cmdRoom(args []string) {
+	c := defaultConfig()
+	applyConfig(c, args)
+	if !mirotalkApp.handleSetup(args, c) {
+		fmt.Println("usage: tshare room install | status   (start a room with: tshare --room)")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// local MiroTalk engine (--room without --mirotalk-url)
+//
+// One-time setup: `tshare room install` clones github.com/miroslavpejic85/mirotalk
+// into ~/.tshare/mirotalk, copies its .env / config templates and installs deps
+// (npm). After that `tshare --room <name>` starts it on demand, health-checks
+// it, exposes it at the funnel/serve ROOT path (MiroTalk
+// is a root-path SPA — it breaks under /<token>/), and stops it again on exit.
+// Signaling stays on your node; the actual call media is WebRTC peer-to-peer.

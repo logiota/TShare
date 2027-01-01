@@ -68,6 +68,8 @@ func dashIcon(mode, name string) string {
 		return "☎️"
 	case "kuma":
 		return "📊"
+	case "syncthing":
+		return "🔄"
 	default:
 		return "🔗"
 	}
@@ -330,7 +332,7 @@ func dashDetail(r stateRec) string {
 		if t != "" {
 			return t
 		}
-	case "hub", "inbox", "room", "call", "kuma":
+	case "hub", "inbox", "room", "call", "kuma", "syncthing":
 		// title already names these; no extra mode word
 		return ""
 	}

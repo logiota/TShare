@@ -133,7 +133,7 @@ func (s *share) siteNotFound(w *respRec, r *http.Request, root, rel string) {
 		s.sendSiteFile(w, r, p, http.StatusNotFound)
 		return
 	}
-	if isNavigation(r) && path.Ext(rel) == "" {
+	if isNavigation(r) && path.Ext(rel) == "" && !probing(rel) {
 		if idx := filepath.Join(root, s.siteIndex); fileExists(idx) {
 			s.sendSiteFile(w, r, idx, http.StatusOK)
 			return

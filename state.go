@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -26,29 +28,70 @@ func (s *share) stateRec(port int) stateRec {
 		procs = append(procs, procRec{Pid: p.pid(), Tmux: p.tmuxWin})
 	}
 	gameJoin, gameHost := s.gameLinks()
+	mesh, meshCode := s.getMesh()
+	demand, startup, serverPort := s.demandLocked()
+	target += demandNote(demand)
 	return stateRec{
 		ID: s.id, PID: os.Getpid(), Token: s.token, Mode: s.mode, Title: s.title(),
 		URL: s.prettyURL(), Target: target, Tailnet: s.cfg.Tailnet, Local: s.cfg.Local,
 		HTTPSPort: s.cfg.HTTPSPort, Port: port, Password: s.getPassword() != "",
 		MaxDL: s.maxDL.Load(), Downloads: s.dl.Load(), Uploads: s.upCount.Load(),
 		Created: s.createdAt, Expires: s.getExpires(),
-		Procs: procs, RootMount: s.mtRootMounted,
+		Procs: procs, RootMount: s.mtRootMounted, Guard: s.guard != nil, FellBack: s.fellBack, CopyOf: s.cfg.copyOf, Also: s.also,
 		LAN:      s.lanLink(),
 		GameJoin: gameJoin, GameHost: gameHost,
+		Locked: s.cfg.locked(), Trust: s.trust(), Mesh: mesh, MeshCode: meshCode,
+		Demand: demand, StartMS: startup.Milliseconds(), ServerPort: serverPort,
 	}
+}
+
+// setMesh records the Reticulum address and code a share is offering to swap
+// (--r-trust), so `tshare ls` and the terminal UI can show them.
+func (s *share) setMesh(lxma, code string) {
+	s.mu.Lock()
+	s.mesh = [2]string{lxma, code}
+	s.mu.Unlock()
+	s.updateState()
+}
+
+func (s *share) getMesh() (lxma, code string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.mesh[0], s.mesh[1]
+}
+
+// trust is the link that enrolls a passkey for this share, "" once it's used up.
+func (s *share) trust() string {
+	if s.trustLink == nil {
+		return ""
+	}
+	return s.trustLink()
 }
 
 func (s *share) saveState(port int) error {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	s.lastPort = port
-	if s.id == "" { // a share with no id has no record (only tests build one)
+	if s.id == "" || s.stateGone { // a share with no id has no record (only tests build one)
 		return nil
 	}
 	err := writeJSON(stateFile(s.id), s.stateRec(port))
 	s.lastStateWrite = time.Now()
 	s.stateDirty = false
 	return err
+}
+
+// dropState removes the share's record for good. Whatever is still winding
+// down — a server that was starting, a download that just ended — can't write
+// it back: a record that reappeared after its share was gone made `tshare ls`
+// show a share that wasn't there.
+func (s *share) dropState() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.stateGone = true
+	if s.id != "" {
+		os.Remove(stateFile(s.id))
+	}
 }
 
 // updateState keeps the on-disk state fresh for `ls`/`info` but throttles the
@@ -65,7 +108,7 @@ func (s *share) updateState() {
 
 // flushStateLocked writes the state file; caller must hold stateMu.
 func (s *share) flushStateLocked() {
-	if !s.stateDirty || s.id == "" {
+	if !s.stateDirty || s.id == "" || s.stateGone {
 		return
 	}
 	writeJSON(stateFile(s.id), s.stateRec(s.lastPort))
@@ -187,9 +230,18 @@ func daemonize(s *share) error {
 	// a share that launches a server first (run/host/--room/--kuma) only writes
 	// state once that server is up; a child that dies is detected immediately
 	// below, so a healthy-but-slow start is never reported as a failure.
+	// Looked for often at first: a file share is up in a few milliseconds, and
+	// a fixed tenth of a second made every background share cost that much.
 	sf := stateFile(s.id)
-	for i := 0; i < 600; i++ {
-		time.Sleep(100 * time.Millisecond)
+	delay, deadline := 2*time.Millisecond, time.Now().Add(60*time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case <-exited:
+		case <-time.After(delay):
+		}
+		if delay < 100*time.Millisecond {
+			delay *= 2
+		}
 		b, err := os.ReadFile(sf)
 		var rec stateRec
 		// only state published by THIS child means it's up — a leftover file
@@ -207,19 +259,53 @@ func daemonize(s *share) error {
 			continue
 		}
 		if s.cfg.Quiet {
-			if rec.GameJoin != "" { // game share: the JOIN link is the artifact you pipe/send
+			switch {
+			case rec.GameJoin != "": // game share: the JOIN link is the artifact you pipe/send
 				fmt.Println(rec.GameJoin)
-			} else {
+			case rec.Mode == "trust" && rec.Trust != "":
+				fmt.Println(rec.Trust)
+			default:
 				fmt.Println(rec.URL)
 			}
 		} else if s.cfg.JSON {
 			fmt.Println(string(b)) // state JSON includes game_join/game_host for -g shares
 		} else {
+			if rec.Mode == "trust" { // --k-trust on its own: nothing is shared
+				fmt.Printf("\n  ✓ trust link open in the background  (id %s, pid %d)\n", rec.ID, pid)
+				fmt.Printf("  link     %s\n", rec.Trust)
+				fmt.Printf("           ↑ show this in person: whoever opens it makes a passkey, and that device is trusted from then on\n")
+				if l, err := parseTrustLimit(s.cfg.KTrust); err == nil {
+					fmt.Printf("  good for %s\n", l)
+				}
+				fmt.Printf("  close it tshare rm %s\n\n", rec.ID)
+				linkExtras(s.cfg, rec.Trust)
+				return nil
+			}
 			fmt.Printf("\n  ✓ sharing in background  (id %s, pid %d)\n", rec.ID, pid)
 			fmt.Printf("  link     %s\n", rec.URL)
+			if rec.Also != "" {
+				fmt.Printf("  also     %s   (a copy on the peer)\n", rec.Also)
+			}
 			if rec.GameJoin != "" {
 				fmt.Printf("  🎮 join  %s   ← send THIS to the other player\n", rec.GameJoin)
 				fmt.Printf("  🎮 host  %s\n", rec.GameHost)
+			}
+			if rec.Trust != "" {
+				fmt.Printf("  trust    %s   ← show this in person: it makes a device trusted\n", rec.Trust)
+			}
+			if s.cfg.RTrust != "" { // the mesh offer opens a moment after the share does
+				for i := 0; i < 50 && rec.Mesh == ""; i++ {
+					time.Sleep(100 * time.Millisecond)
+					if b, err := os.ReadFile(sf); err == nil {
+						json.Unmarshal(b, &rec)
+					}
+				}
+				if rec.Mesh != "" {
+					fmt.Printf("  mesh     %s\n", rec.Mesh)
+					fmt.Printf("  code     %s   ← whoever sends this to that address is trusted, and gets the link\n", rec.MeshCode)
+				} else {
+					fmt.Printf("  mesh     --r-trust isn't open yet: see the log\n")
+				}
 			}
 			if !rec.Expires.IsZero() {
 				fmt.Printf("  expires  %s (use -e never to keep)\n", rec.Expires.Format("Jan 2 15:04"))
@@ -236,6 +322,8 @@ func daemonize(s *share) error {
 				fmt.Fprintf(os.Stderr, "  🎮 host page opened — send the join link (already on your clipboard)\n")
 				openBrowser(rec.GameHost)
 			}
+		} else if rec.Trust != "" {
+			linkExtras(s.cfg, rec.Trust)
 		} else {
 			linkExtras(s.cfg, rec.URL)
 		}
@@ -302,6 +390,9 @@ func savePersist(s *share) error {
 func init() { register(cmdResume, "resume") }
 
 func cmdResume(args []string) {
+	for _, rs := range residents {
+		rs.start()
+	}
 	des, err := os.ReadDir(persistDir())
 	if err != nil || len(des) == 0 {
 		fmt.Println("no persisted shares to resume")
@@ -361,6 +452,11 @@ func cmdResume(args []string) {
 			break
 		}
 	}
+
+	// Public shares first: a tailnet-only one keeps off their port (ownPort), so
+	// they have the port they had whichever is recorded first.
+	tailnet := func(r persistRec) bool { return hasArg(r.Args, "-t") || hasArg(r.Args, "--tailnet") }
+	sort.SliceStable(recs, func(i, j int) bool { return !tailnet(recs[i]) && tailnet(recs[j]) })
 
 	exe, _ := os.Executable()
 	n := 0
@@ -423,16 +519,156 @@ func waitTailscale(limit time.Duration) {
 	fmt.Println("  ⚠ tailscale still not ready — resuming anyway")
 }
 
-// persistName extracts the --name/-n token from a persisted record's args, if
-// any, so resume can detect that the name is already served by a live share.
+// persistName extracts the --s-name value (or --name, as it used to be) from a
+// persisted record's args, if any, so resume can detect that the name is
+// already served by a live share.
 func persistName(args []string) string {
 	for i, a := range args {
-		if (a == "--name" || a == "-n") && i+1 < len(args) {
-			return args[i+1]
+		flag := strings.TrimLeft(a, "-")
+		if flag == a {
+			continue
 		}
-		if strings.HasPrefix(a, "--name=") {
-			return strings.TrimPrefix(a, "--name=")
+		name, val, eq := strings.Cut(flag, "=")
+		if name != "s-name" && name != "name" {
+			continue
+		}
+		if eq {
+			return val
+		}
+		if i+1 < len(args) {
+			return args[i+1]
 		}
 	}
 	return ""
+}
+
+// ---------------------------------------------------------------------------
+// residents: what tshare keeps running besides the shares
+//
+// An optional module may need a process of its own in the background: the one
+// that talks to peers (peer.go), the one that keeps iPhone apps signed
+// (iphone.go). They all live the same way. The module's own commands start it,
+// `tshare resume` does at login (so the one login agent is enough for all of
+// them), a lock sees to it that there is only one, and it ends by itself when
+// nothing is left to do.
+
+type resident struct {
+	Name   string                        // its command: `tshare <Name> run` is the process
+	Wanted func() bool                   // there is something for it to do
+	Check  func() (ok bool, line string) // a line for tshare doctor, "" for nothing to say
+}
+
+var residents []*resident
+
+// path is in its own folder, ~/.tshare/<Name>.
+func (rs *resident) path(parts ...string) string {
+	return filepath.Join(append([]string{filepath.Dir(stateDir()), rs.Name}, parts...)...)
+}
+
+// start sees to it that the process runs, if there is anything for it to do.
+func (rs *resident) start() {
+	if !rs.Wanted() || rs.running() {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	dir := filepath.Join(filepath.Dir(stateDir()), "logs")
+	os.MkdirAll(dir, 0o700)
+	file := filepath.Join(dir, rs.Name+".log")
+	if fi, err := os.Stat(file); err == nil && fi.Size() > 1<<20 {
+		os.Rename(file, file+".old")
+	}
+	out, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer out.Close()
+	cmd := exec.Command(exe, rs.Name, "run")
+	cmd.Dir, cmd.Stdout, cmd.Stderr = rs.path(), out, out
+	cmd.Env = withoutEnv(withoutEnv(os.Environ(), daemonEnv), "TSHARE_PASSWORD") // whoever starts it: it is nobody's child
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if cmd.Start() == nil {
+		go cmd.Wait()
+	}
+}
+
+// running reports whether the process is there.
+func (rs *resident) running() bool {
+	f := rs.lock()
+	if f != nil {
+		f.Close()
+	}
+	return f == nil
+}
+
+// lock is held by the one process; nil while another has it.
+func (rs *resident) lock() *os.File {
+	os.MkdirAll(rs.path(), 0o700)
+	f, err := os.OpenFile(rs.path("lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil
+	}
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		f.Close()
+		return nil
+	}
+	return f
+}
+
+// begin is what the process does first: nil when there is one already, or else
+// the lock, with its pid in it.
+func (rs *resident) begin() *os.File {
+	f := rs.lock()
+	if f == nil {
+		return nil
+	}
+	f.Truncate(0)
+	f.WriteAt([]byte(strconv.Itoa(os.Getpid())), 0)
+	log.SetFlags(log.LstdFlags)
+	log.Printf("%s: started, pid %d", rs.Name, os.Getpid())
+	return f
+}
+
+// follow goes on as the new tshare when it was updated since me was read.
+func (rs *resident) follow(me string) {
+	now := programMark()
+	if now == me || now == "" {
+		return
+	}
+	if time.Sleep(time.Second); programMark() != now { // still being written
+		return
+	}
+	if exe, err := os.Executable(); err == nil {
+		log.Printf("%s: tshare was updated, starting the new one", rs.Name)
+		syscall.Exec(exe, os.Args, os.Environ())
+	}
+}
+
+func programMark() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	fi, err := os.Stat(exe)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprint(fi.Size(), fi.ModTime().UnixNano())
+}
+
+// atLogin: after a restart something has to start this again.
+func (rs *resident) atLogin() {
+	switch {
+	case loginAgent != nil && loginAgent.Installed():
+	case runtime.GOOS != "darwin" || loginAgent == nil:
+		fmt.Println("  ⚠ to go on after a restart, run `tshare resume` at login (systemd --user, .profile, …)")
+	default:
+		if err := loginAgent.Install(); err != nil {
+			fmt.Printf("  ⚠ to go on after a restart it needs the login agent, and installing that failed: %v\n", err)
+			return
+		}
+		fmt.Println("  ✓ installed the login agent, so this goes on after a restart (undo: tshare agent uninstall)")
+	}
 }

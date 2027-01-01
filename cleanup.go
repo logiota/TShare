@@ -21,9 +21,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
-	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -137,26 +135,10 @@ func planCleanup(tsBinPath string) []cleanupItem {
 	return items
 }
 
-// serveStatus is the part of `tailscale serve status --json` cleanup reads.
-type serveStatus struct {
-	Web map[string]struct {
-		Handlers map[string]struct{ Proxy string }
-	}
-	AllowFunnel map[string]bool
-}
-
 func staleMounts(tsBinPath string, owned, known map[string]bool, deadRoot bool) []cleanupItem {
-	bin, err := tsBin(&config{TSBin: tsBinPath})
+	st, err := tsServing(&config{TSBin: tsBinPath})
 	if err != nil {
-		return nil // no tailscale here: no mounts to check
-	}
-	out, err := exec.Command(bin, "serve", "status", "--json").Output()
-	if err != nil {
-		return nil
-	}
-	var st serveStatus
-	if json.Unmarshal(out, &st) != nil {
-		return nil
+		return nil // no tailscale here, or it isn't running: no mounts to check
 	}
 	var items []cleanupItem
 	for _, hp := range sortedKeys(st.Web) {
@@ -177,7 +159,7 @@ func staleMounts(tsBinPath string, owned, known map[string]bool, deadRoot bool) 
 				continue // a file/text handler, a live share's, or something answers
 			}
 			what := fmt.Sprintf("dead mount %s%s → %s (nothing listening)", origin, mount, target)
-			ours := (name == "" && deadRoot) || (name != "" && (known[name] || tokenLike(name)))
+			ours := (name == "" && (deadRoot || isGuard(port, target))) || (name != "" && (known[name] || tokenLike(name)))
 			if !ours {
 				items = append(items, cleanupItem{what: what + ", not recognisably tshare's",
 					hint: fmt.Sprintf("tailscale %s --https=%d --set-path=%s off", verb(c), port, mount)})
@@ -187,32 +169,6 @@ func staleMounts(tsBinPath string, owned, known map[string]bool, deadRoot bool) 
 		}
 	}
 	return items
-}
-
-// proxyAnswers reports whether a mount's target accepts connections. Anything
-// that isn't a loopback address can't be judged from here, so it counts as
-// answering (and is left alone).
-func proxyAnswers(target string) bool {
-	u, err := url.Parse(target)
-	if err != nil || u.Host == "" {
-		return true
-	}
-	host, port := u.Hostname(), u.Port()
-	if port == "" {
-		port = map[string]string{"https": "443", "https+insecure": "443"}[u.Scheme]
-		if port == "" {
-			port = "80"
-		}
-	}
-	if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-		return true
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 700*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	conn.Close()
-	return true
 }
 
 var tokenAlphabetRe = regexp.MustCompile(`^[A-Za-z0-9_-]{12,64}$`)
@@ -242,7 +198,7 @@ func staleSockets(live map[string]bool) []cleanupItem {
 	}
 	var items []cleanupItem
 	for _, de := range des {
-		id := strings.TrimSuffix(de.Name(), ".sock")
+		id := strings.TrimSuffix(de.Name(), filepath.Ext(de.Name())) // .sock, .door
 		p := filepath.Join(ctlDir(), de.Name())
 		if live[id] || newestChange(p).After(time.Now().Add(-time.Minute)) {
 			continue
