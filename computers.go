@@ -21,7 +21,7 @@ import (
 // Three modules make one computer do something for another: Syncthing
 // (syncthing.go), copies of shares (peer.go) and iPhone apps (iphone.go). Each
 // knows the others in its own way; here they are one list, by computer. The
-// terminal UI shows it too (tui_computers.go), and that is where one is added
+// terminal UI shows it too (tui.go), and that is where one is added
 // most easily: pick what it is for, and run one command there.
 //
 // Adding goes by a Syncthing invite, so a computer that is added syncs like any

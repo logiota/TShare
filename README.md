@@ -676,7 +676,7 @@ Every other file is a module that registers what it adds when it's built in. The
 | cleanup | `-tags nocleanup` | `tshare cleanup` |
 | the login agent | `-tags noagent` | `tshare agent`, and `--persist` installing it for you |
 
-Deleting the file works too. Every combination builds and passes its tests, and the core alone passes its own.
+Each is one file, with its tests in one beside it (Reticulum is two: `rns.go`, and the protocol in `rns_node.go`), and deleting it works too. Every combination builds and passes its tests, and the core alone passes its own.
 
 ## Testing
 

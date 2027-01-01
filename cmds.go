@@ -274,7 +274,7 @@ func stopShares(targets []stateRec) {
 		}
 	}
 	// The last share to go gives the root of the node back (the guard, in
-	// silence.go) — unless it was killed, or Tailscale didn't let it.
+	// strangers.go) — unless it was killed, or Tailscale didn't let it.
 	ports := map[int]bool{}
 	for _, r := range targets {
 		if !r.Local && !ports[r.HTTPSPort] {
@@ -642,7 +642,7 @@ func (s *share) ctlServe() {
 	if peering != nil {
 		mux.HandleFunc("/copy", func(w http.ResponseWriter, r *http.Request) { json.NewEncoder(w).Encode(peering.Spec(s)) })
 	}
-	mux.HandleFunc("/guest", ctlGuest) // does this visitor hold a link of ours? (bans.go)
+	mux.HandleFunc("/guest", ctlGuest) // does this visitor hold a link of ours? (strangers.go)
 	// local unix socket, but a header timeout still keeps a wedged client
 	// from pinning a goroutine forever
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}

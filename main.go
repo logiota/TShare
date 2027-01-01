@@ -149,7 +149,7 @@ type stateRec struct {
 	Procs     []procRec `json:"procs,omitempty"`      // managed servers we own (run/host/room) → reap on rm/panic
 	FellBack  bool      `json:"fell_back,omitempty"`  // tailnet-only because Funnel can't be had here
 	RootMount bool      `json:"root_mount,omitempty"` // we hold the funnel/serve root path
-	Guard     bool      `json:"guard,omitempty"`      // can take over the guard at the root (silence.go) when the share that keeps it ends
+	Guard     bool      `json:"guard,omitempty"`      // can take over the guard at the root (strangers.go) when the share that keeps it ends
 	CopyOf    string    `json:"copy_of,omitempty"`    // a copy of another machine's share (peer.go): "<machine>/<its id there>/<the machine's name>"
 	Also      string    `json:"also,omitempty"`       // where a peer has a copy of it
 	LAN       string    `json:"lan_url,omitempty"`    // the same share reached directly on the local network

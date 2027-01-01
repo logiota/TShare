@@ -9,7 +9,7 @@ package main
 //
 // Stdlib only: a loopback HTTP server on a random port, behind a random secret
 // path, serving one page embedded below. Shares are launched as detached
-// `tshare -b` processes (lifecycle.go), so closing the GUI takes nothing down.
+// `tshare -b` processes (state.go), so closing the GUI takes nothing down.
 // Optional — build with -tags nogui to leave it out.
 //
 // A local server that can publish your files is a target for every website

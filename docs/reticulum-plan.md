@@ -2,15 +2,12 @@
 
 **Status: built, except an RNode on USB and routing for others (phase 5). microReticulum's own four interop programs pass against it (`make mrns`).**
 
-What exists, in five files under `-tags norns`:
+What exists, in two files under `-tags norns`:
 
 | File | What's in it |
 |---|---|
-| `rns_wire.go` | the formats: crypto (Token, HKDF, identities), packets, announces, IFAC, HDLC, MsgPack, LXMF messages and stamps, Resource adverts |
-| `rns_node.go` | the stack: interfaces (UDP, TCP, rnsd's shared instance), paths and path requests, proofs, Links with requests and Resources |
-| `rns.go` | the part that reads as tshare: `tshare r …` (or `tshare rns …`), the listener, LXMF delivery, alerts, send-a-link, remote control, the NomadNet page |
-| `rns_trust.go` | trust swapped in person: `tshare r trust`, `--r-trust`, the addresses you trust and their names |
-| `rns_sys*.go` | one socket option, per OS |
+| `rns_node.go` | the formats: crypto (Token, HKDF, identities), packets, announces, IFAC, HDLC, MsgPack, LXMF messages and stamps, Resource adverts; and the stack: interfaces (UDP, TCP, rnsd's shared instance), paths and path requests, proofs, Links with requests and Resources |
+| `rns.go` | the part that reads as tshare: `tshare r …` (or `tshare rns …`), the listener, LXMF delivery, alerts, send-a-link, remote control, the NomadNet page; and trust swapped in person: `tshare r trust`, `--r-trust`, the addresses you trust and their names |
 
 Every item under "What it does" below is built, including small files (7) and the swap in person (8), which was added after the plan. How it's tested is under "How it's proven", marked with what ran.
 
@@ -90,7 +87,7 @@ Text first, then the features that make the mesh worth having in a file-sharing 
 
 ## How it sits in the code
 
-- **One optional module**, `rns.go`, registered from `init()` like the GUI or Ollama, left out with `-tags norns`. An estimate of its size was 2,500 to 3,000 lines; it came to about 4,500, so the formats went to `rns_wire.go` and the stack to `rns_node.go`, under the same tag, and `rns.go` stays the part that reads as tshare: commands, alerts, remote control.
+- **One optional module**, `rns.go`, registered from `init()` like the GUI or Ollama, left out with `-tags norns`. An estimate of its size was 2,500 to 3,000 lines; it came to about 4,500, so the formats and the stack went to `rns_node.go`, under the same tag, and `rns.go` stays the part that reads as tshare: commands, alerts, remote control.
 - **One new hook in the engine:** notifications fan out to registered sinks, so alerts can go to LXMF as well as the desktop. Everything else the module needs exists: the command registry, and share control in `main.go`.
 - **Its own state**, under `~/.tshare/rns/`: the identity, known destinations and paths.
 

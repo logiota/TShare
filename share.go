@@ -73,7 +73,7 @@ type share struct {
 	haltSig        os.Signal      // which one; read only after halt is closed
 	serving        chan struct{}  // closed when serve has taken the signals over
 	engine         *folderEngine  // copyparty, behind a folder it serves
-	guard          *guard         // its part in answering wrong addresses with nothing (silence.go)
+	guard          *guard         // its part in answering wrong addresses with nothing (strangers.go)
 	doors          []*door        // in front of an app at the root; guarded by stateMu
 	closing        atomic.Bool    // its servers are being stopped: one that fails now has nothing to report
 	stateMu        sync.Mutex
@@ -530,7 +530,7 @@ var shareKinds []func(c *config, s *share) (claimed bool, err error)
 // shareStarted runs in the process serving a share, once its link is out;
 // rnsCheck vets the Reticulum flags (both from rns.go) and keysCheck the
 // passkey ones (passkeys.go). frontGate puts a locked share's passkey gate in
-// front of an app that sits at the root (door, silence.go). bareCommands are flags that do something with nothing to
+// front of an app that sits at the root (door, strangers.go). bareCommands are flags that do something with nothing to
 // share (--r-trust alone swaps addresses): each reports whether it took over.
 var (
 	shareStarted []func(s *share)

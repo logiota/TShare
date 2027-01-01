@@ -3,6 +3,8 @@
 package main
 
 import (
+	"flag"
+	"io"
 	"net/url"
 	"os"
 	"strings"
@@ -199,5 +201,170 @@ func TestApplyChangesIsAllOrNothing(t *testing.T) {
 	}
 	if !s.getExpires().IsZero() {
 		t.Error("-e never")
+	}
+}
+
+// The -b child must always see its daemon markers as tshare flags. When they
+// were appended to argv they landed inside `run … -- cmd`, the child never knew
+// it was the daemon, and re-daemonized itself in an unbounded chain.
+func TestInsertArgsKeepsDaemonMarkersOutOfRunCommand(t *testing.T) {
+	for _, argv := range [][]string{
+		{"run", "-b", "--port", "8766", "--", "python3", "-m", "http.server", "8766"},
+		{"run", "-b", "python3", "-m", "http.server"},
+		{"run", "-b", "--", "node", "app.js", "--name", "demo", "--tmux"},
+	} {
+		got := insertArgs(argv, "--__daemon", "--__id", "abc123")
+		if got[0] != "run" {
+			t.Fatalf("%v: subcommand moved: %v", argv, got)
+		}
+		flags, cmd := splitRunArgs(got[1:])
+		for _, a := range cmd {
+			if strings.HasPrefix(a, "--__") || a == "abc123" {
+				t.Errorf("%v: daemon marker leaked into the command: %v", argv, cmd)
+			}
+		}
+		c := defaultConfig()
+		if err := parseArgs(flags, c); err != nil {
+			t.Fatalf("%v: parse: %v", argv, err)
+		}
+		if !c.daemonChild || c.daemonID != "abc123" {
+			t.Errorf("%v: child wouldn't know it's the daemon (child=%v id=%q)", argv, c.daemonChild, c.daemonID)
+		}
+	}
+}
+
+func TestInsertArgsBareShare(t *testing.T) {
+	got := insertArgs([]string{"-b", "report.pdf"}, "--__daemon", "--__id", "x")
+	want := []string{"--__daemon", "--__id", "x", "-b", "report.pdf"}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// A resumed share is recognised by its name however the flag was spelled —
+// and -n is --max-downloads, never a name.
+func TestPersistName(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--s-name", "blog", "x"}, "blog"},
+		{[]string{"--s-name=blog", "x"}, "blog"},
+		{[]string{"-s-name", "blog"}, "blog"},
+		{[]string{"--name", "old", "x"}, "old"},
+		{[]string{"--name=old"}, "old"},
+		{[]string{"-n", "5", "x"}, ""},
+		{[]string{"name", "x"}, ""},
+		{[]string{"--k-name", "alice", "x"}, ""},
+		{nil, ""},
+	} {
+		if got := persistName(c.args); got != c.want {
+			t.Errorf("persistName(%q) = %q, want %q", c.args, got, c.want)
+		}
+	}
+}
+
+// The arg splitter for `tshare run -- cmd` has to know every flag tshare owns
+// and which ones consume the next token. Hand-written copies of that list drifted
+// (20 value-taking flags were missing, and the --__daemon markers had to be
+// appended by hand), so the sets are derived from registerFlags. This pins that.
+func TestTshareFlagsMatchRegisterFlags(t *testing.T) {
+	fs := flag.NewFlagSet("t", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	registerFlags(fs, defaultConfig())
+
+	n := 0
+	fs.VisitAll(func(f *flag.Flag) {
+		n++
+		if !isTshareFlag("--" + f.Name) {
+			t.Errorf("--%s is a real flag but the run splitter doesn't know it", f.Name)
+		}
+		b, isBool := f.Value.(interface{ IsBoolFlag() bool })
+		wantValue := !(isBool && b.IsBoolFlag())
+		if got := runValueFlag("--" + f.Name); got != wantValue {
+			t.Errorf("runValueFlag(--%s) = %v, want %v", f.Name, got, wantValue)
+		}
+		if strings.HasPrefix(f.Name, "__") && !tshareInternalFlag("--"+f.Name) {
+			t.Errorf("--%s is internal but wasn't detected as such", f.Name)
+		}
+	})
+	if n < 50 {
+		t.Fatalf("only %d flags introspected — registerFlags wiring looks broken", n)
+	}
+}
+
+func TestFlagClassification(t *testing.T) {
+	for _, tc := range []struct {
+		tok        string
+		known, val bool
+	}{
+		{"--name", true, true}, {"--tmux", true, false}, {"-p", true, true},
+		{"--persist", true, false}, {"--__id", true, true}, {"--__daemon", true, false},
+		{"--turn-user", true, true}, // was missing from the old hand-written table
+		{"node", false, false}, {"--not-a-tshare-flag", false, false},
+	} {
+		if got := isTshareFlag(tc.tok); got != tc.known {
+			t.Errorf("isTshareFlag(%q) = %v, want %v", tc.tok, got, tc.known)
+		}
+		if got := runValueFlag(tc.tok); got != tc.val {
+			t.Errorf("runValueFlag(%q) = %v, want %v", tc.tok, got, tc.val)
+		}
+	}
+	if tshareInternalFlag("--name") {
+		t.Error("--name must not count as an internal marker")
+	}
+}
+
+// Each file registers its own subcommands from init(). A lost registration makes
+// `tshare run …` fall through to the share engine and try to SHARE the command —
+// silent and confusing, so assert the table.
+func TestSubcommandsRegistered(t *testing.T) {
+	for _, name := range []string{
+		"ls", "list", "rm", "stop", "set", "extend", "info", "doctor", "panic",
+		"run", "host", "tmux", "room", "kuma", "dash", "dashboard",
+		"resume", "decrypt", "template", "version", "help",
+	} {
+		if commands[name] == nil {
+			t.Errorf("subcommand %q is not registered", name)
+		}
+	}
+	if defaultRun == nil {
+		t.Error("the default share engine is not registered")
+	}
+}
+
+// A value flag's value must never become the start of the run command. The old
+// hand-written table missed 20 value-taking flags, so `tshare run --turn-user
+// bob npm start` treated "bob" as the command.
+func TestSplitRunArgsConsumesValueFlags(t *testing.T) {
+	for _, argv := range [][]string{
+		{"--turn-user", "bob", "python3", "-m", "http.server"},
+		{"--mirotalk-port", "7701", "node", "app.js"},
+		{"--kuma-dir", "/tmp/k", "npm", "start"},
+		{"--token-len", "24", "npm", "start"},
+	} {
+		flags, cmd := splitRunArgs(argv)
+		if len(cmd) == 0 || cmd[0] == argv[1] || strings.HasPrefix(cmd[0], "-") {
+			t.Errorf("%v: value leaked into the command: flags=%v cmd=%v", argv, flags, cmd)
+		}
+	}
+}
+
+// A clean shutdown SIGTERMs every process, and the share's own cleanup runs.
+// Dropping the resume record there would delete exactly the shares --persist
+// exists to bring back, so only a deliberate stop forgets a share.
+func TestKeepsResumeRecord(t *testing.T) {
+	cases := map[string]bool{
+		"terminated":       true,  // SIGTERM — machine going down
+		"interrupt":        false, // Ctrl-C
+		"expired":          false,
+		"stop requested":   false,
+		"byte cap reached": false,
+		"":                 false,
+	}
+	for reason, want := range cases {
+		if got := keepsResumeRecord(reason); got != want {
+			t.Errorf("keepsResumeRecord(%q) = %v, want %v", reason, got, want)
+		}
 	}
 }

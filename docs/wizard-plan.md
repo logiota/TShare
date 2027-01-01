@@ -1,6 +1,6 @@
 # The wizard in the terminal UI
 
-**Status: built.** This was the plan; the numbers below are the measured ones, and `wizard_test.go` holds the code to them.
+**Status: built.** This was the plan; the numbers below are the measured ones, and `tui_test.go` holds the code to them.
 
 Goal: build any share from `tshare tui` in as few keystrokes or clicks as the terminal allows, with every option reachable, and with keys that are the command-line flags you already know.
 
@@ -137,7 +137,7 @@ One screen held everything: the shares, the target, and 98 options in the order 
 - **The command has a row of its own** in every step and on the shares screen; the three buttons moved up into the rule above it.
 - **Nothing is on two steps.** Step 3 leaves out the flags that are rows of steps 1 and 2; a filter (`/`) still looks through all of them.
 
-The type of share is not a new setting: it is read off the command (`catalog.go`: `shareTypes`, `kind`, `setKind`, `aim`), so a command typed into `$` or passed to `tshare -w` sets the steps, and picking a type clears the flags that say another. `steps_test.go` walks the steps by their keys; `tui_test.go` presses every widget of all four screens by the key shown beside it.
+The type of share is not a new setting: it is read off the command (`catalog.go`: `shareTypes`, `kind`, `setKind`, `aim`), so a command typed into `$` or passed to `tshare -w` sets the steps, and picking a type clears the flags that say another. `tui_test.go` walks the steps by their keys, and presses every widget of all four screens by the key shown beside it.
 
 ## What it costs to share, in keys
 
@@ -160,7 +160,7 @@ A computer is added by a Syncthing invite, so this route adds no pairing of its 
 
 ### 10. It is always obvious what is happening
 
-- **⏎ in words.** `⏎ Shares report.pdf · for anyone with the link and the password · for 1d`. The command says it exactly, this line says it plainly, and both come from the same settings (`steps.go`: `plainly`).
+- **⏎ in words.** `⏎ Shares report.pdf · for anyone with the link and the password · for 1d`. The command says it exactly, this line says it plainly, and both come from the same settings (`tui.go`: `plainly`).
 - **Whatever takes time says what it is, and for how long already**: `⏳ making the command… 3s`. Whatever waits for somebody says for whom.
 - **Every end says what comes next**: an error names the fix, a finished step names the next key.
 
@@ -173,10 +173,10 @@ A computer is added by a Syncthing invite, so this route adds no pairing of its 
 5. **Docs and the on-screen legend.** The last line starts as the legend; `?` lists every shortcut.
 6. **Short descriptions** (`catalog.go`: `gist`, `option.short`; `tui.go`: `optCols`, `optName`). Nothing to keep in step: they are cut from the `--help` rows.
 
-7. **The three steps** (`steps.go`: `platformRows`, `kindRows`, `buildStepper`, `reachPicture`, `next`; `catalog.go`: `shareTypes`). The rows of step 1 are flags and the three reaches; the rows of step 2 are the types, most of them a flag.
-8. **Your computers** (`tui_computers.go`; the list itself is `computers.go`, which `tshare computers` prints too). What it asks and starts goes through `compSeams`, so its tests need no other computer.
+7. **The three steps** (`tui.go`: `platformRows`, `kindRows`, `buildStepper`, `reachPicture`, `next`; `catalog.go`: `shareTypes`). The rows of step 1 are flags and the three reaches; the rows of step 2 are the types, most of them a flag.
+8. **Your computers** (`tui.go`; the list itself is `computers.go`, which `tshare computers` prints too). What it asks and starts goes through `compSeams`, so its tests need no other computer.
 
-`wizard_test.go` checks that typing every option's shortcut on a fresh screen takes exactly that option and nothing else, pins the totals above (so a new flag that makes others slower is noticed), and runs each row of the cost table with its key budget. `tui_test.go` presses every widget of a full screen by its key, so one added without a key fails. The end-to-end test drives the same keys in a real terminal.
+`tui_test.go` checks that typing every option's shortcut on a fresh screen takes exactly that option and nothing else, pins the totals above (so a new flag that makes others slower is noticed), and runs each row of the cost table with its key budget. It also presses every widget of a full screen by its key, so one added without a key fails. The end-to-end test drives the same keys in a real terminal.
 
 ## What changes for someone used to the old keys
 
